@@ -1998,6 +1998,11 @@ impl DetachOnce {
 /// running [`ws_handler`]).
 #[must_use]
 #[allow(dead_code)]
+/// Serializes tests that assert exact global [`PTY_SOCKETS`]
+/// counts (registry test + classic-handler socket test below).
+#[cfg(test)]
+pub(super) static PTY_REGISTRY_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
 pub fn pty_socket_count() -> usize {
     lock(&*PTY_SOCKETS).len()
 }
@@ -2130,80 +2135,184 @@ pub async fn ws_handler(mut ws: WebSocket, cmd: Vec<String>, cwd: PathBuf) {
     let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>(INPUT_CHANNEL_CAPACITY);
     spawn_stdin_writer(stdin, input_rx);
 
-    let mut last_size = TerminalSize::default();
-    let mut sent_close_frame = false;
-    loop {
-        tokio::select! {
-            biased;
-            close_code = close_rx.recv() => {
-                if let Some(code) = close_code {
-                    let _ = ws.send(pty_close_frame(code)).await;
-                    sent_close_frame = true;
-                    // Drain the peer's close reply (bounded) so the TCP
-                    // teardown is a clean WebSocket handshake.
-                    let _ = tokio::time::timeout(Duration::from_millis(500), async {
-                        while let Some(Ok(message)) = ws.next().await {
-                            if matches!(message, Message::Close(_)) {
-                                break;
-                            }
-                        }
-                    })
-                    .await;
-                }
-                break;
+    let last_size = Arc::new(Mutex::new(TerminalSize::default()));
+    let script_slave_cache = Arc::new(script_slave_cache);
+    // Two-task pump (r60): same split as ordinary/attached/daemon.
+    // Classic semantics preserved verbatim: binary input is NOT
+    // UTF-8 gated, a client Close ends via the former Close(None)
+    // attempt (tungstenite refuses send-after-closing, as before),
+    // the registry-close peer drain stays, and the post-loop
+    // kill+reap is unchanged.
+    let (mut write_half, read_half) = ws.split();
+    let terminal = Arc::new(PumpTerminal::new());
+
+    let out_terminal = Arc::clone(&terminal);
+    let mut out_task = tokio::spawn(async move {
+        let mut output_rx = output_rx;
+        let mut stopped = out_terminal.subscribe();
+        let outcome = loop {
+            if stopped.borrow().is_some() {
+                break stopped_outcome(&stopped, PumpOutcome::OutputEnded);
             }
-            message = ws.next() => {
-                match message {
-                    Some(Ok(Message::Text(text))) => {
-                        let text = text.to_string();
-                        if let Some(size) = parse_resize(&text) {
-                            last_size = size;
-                            if let Some(master) = &master {
-                                master_resize(master, size);
-                            } else if let Some(pid) = script_fallback_pid {
-                                script_fallback_resize(pid, &script_slave_cache, size);
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => {
+                    break stopped_outcome(&stopped, PumpOutcome::OutputEnded);
+                }
+                output = output_rx.recv() => {
+                    match output {
+                        Some(bytes) => {
+                            match send_unless_stopped(&mut write_half, output_frame(&bytes), &mut stopped).await {
+                                PumpSend::Sent => {}
+                                PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::OutputEnded),
+                                PumpSend::WriteFailed => {
+                                    out_terminal.trigger(PumpOutcome::WriteFailed);
+                                    break PumpOutcome::WriteFailed;
+                                }
                             }
-                            tracing::debug!(
-                                "pty_ws: resize cols={} rows={} (real ioctl on master/`script`-fallback spawn, record-only on stdio)",
-                                size.cols,
-                                size.rows
-                            );
-                            continue;
                         }
-                        if input_tx.send(text.into_bytes()).await.is_err() {
-                            break;
+                        None => {
+                            out_terminal.trigger(PumpOutcome::OutputEnded);
+                            break PumpOutcome::OutputEnded;
                         }
                     }
-                    Some(Ok(Message::Binary(bytes))) => {
-                        if input_tx.send(bytes.to_vec()).await.is_err() {
-                            break;
+                }
+            }
+        };
+        match outcome {
+            PumpOutcome::RegistryClose(code) => {
+                let _ = write_half.send(pty_close_frame(code)).await;
+            }
+            PumpOutcome::ClientClose
+            | PumpOutcome::ReadEnded
+            | PumpOutcome::InputClosed
+            | PumpOutcome::OutputEnded
+            | PumpOutcome::WriteFailed
+            | PumpOutcome::RegistryGone
+            | PumpOutcome::ProcessExited => {
+                let _ = write_half.send(Message::Close(None)).await;
+            }
+        }
+        outcome
+    });
+
+    let in_terminal = Arc::clone(&terminal);
+    let in_tx = input_tx.clone();
+    let in_master = master.clone();
+    let in_script_pid = script_fallback_pid;
+    let in_slave_cache = Arc::clone(&script_slave_cache);
+    let in_last_size = Arc::clone(&last_size);
+    let mut in_task = tokio::spawn(async move {
+        let mut read_half = read_half;
+        let mut stopped = in_terminal.subscribe();
+        let outcome = loop {
+            if let Some(done) = *stopped.borrow() {
+                break done;
+            }
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => {
+                    break stopped_outcome(&stopped, PumpOutcome::ReadEnded);
+                }
+                message = read_half.next() => {
+                    match message {
+                        Some(Ok(Message::Text(text))) => {
+                            let text = text.to_string();
+                            if let Some(size) = parse_resize(&text) {
+                                *lock(&in_last_size) = size;
+                                if let Some(master) = &in_master {
+                                    master_resize(master, size);
+                                } else if let Some(pid) = in_script_pid {
+                                    script_fallback_resize(pid, &in_slave_cache, size);
+                                }
+                                tracing::debug!(
+                                    "pty_ws: resize cols={} rows={} (real ioctl on master/`script`-fallback spawn, record-only on stdio)",
+                                    size.cols,
+                                    size.rows
+                                );
+                                continue;
+                            }
+                            match send_input_unless_stopped(&in_tx, text.into_bytes(), &mut stopped).await {
+                                PumpSend::Sent => {}
+                                PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::InputClosed),
+                                PumpSend::WriteFailed => {
+                                    in_terminal.trigger(PumpOutcome::InputClosed);
+                                    break PumpOutcome::InputClosed;
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Binary(bytes))) => {
+                            match send_input_unless_stopped(&in_tx, bytes.to_vec(), &mut stopped).await {
+                                PumpSend::Sent => {}
+                                PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::InputClosed),
+                                PumpSend::WriteFailed => {
+                                    in_terminal.trigger(PumpOutcome::InputClosed);
+                                    break PumpOutcome::InputClosed;
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        Some(Ok(Message::Close(_))) => {
+                            in_terminal.trigger(PumpOutcome::ClientClose);
+                            break PumpOutcome::ClientClose;
+                        }
+                        None => {
+                            in_terminal.trigger(PumpOutcome::ReadEnded);
+                            break PumpOutcome::ReadEnded;
+                        }
+                        Some(Err(err)) => {
+                            tracing::debug!("pty_ws: websocket receive ended: {err}");
+                            in_terminal.trigger(PumpOutcome::ReadEnded);
+                            break PumpOutcome::ReadEnded;
                         }
                     }
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Err(err)) => {
-                        tracing::debug!("pty_ws: websocket receive ended: {err}");
+                }
+            }
+        };
+        if let PumpOutcome::RegistryClose(_) = outcome {
+            // Former close-arm peer drain: let the client's close
+            // echo arrive (up to 500ms) before the output tail runs.
+            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                while let Some(Ok(message)) = read_half.next().await {
+                    if matches!(message, Message::Close(_)) {
                         break;
                     }
                 }
-            }
-            output = output_rx.recv() => {
-                match output {
-                    Some(bytes) => {
-                        if ws.send(output_frame(&bytes)).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-            }
+            })
+            .await;
         }
-    }
+        outcome
+    });
 
+    tokio::select! {
+        biased;
+        close_code = close_rx.recv() => {
+            terminal.trigger(match close_code {
+                Some(code) => PumpOutcome::RegistryClose(code),
+                None => PumpOutcome::RegistryGone,
+            });
+        }
+        _ = &mut out_task => {}
+        _ = &mut in_task => {}
+    }
+    // First terminal wins: give both pumps a bounded grace to run
+    // their tails, then abort as backstop.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !(out_task.is_finished() && in_task.is_finished()) {
+        if Instant::now() >= deadline {
+            out_task.abort();
+            in_task.abort();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Handles dropped here: tasks are finished (or aborted);
+    // awaiting a JoinHandle already polled to Ready in the
+    // supervisor select would hang.
     unregister_pty_socket(socket_id);
-    tracing::debug!("pty_ws: closing stdio shell cols={} rows={}", last_size.cols, last_size.rows);
-    if !sent_close_frame {
-        let _ = ws.send(Message::Close(None)).await;
+    {
+        let last_size = lock(&last_size);
+        tracing::debug!("pty_ws: closing stdio shell cols={} rows={}", last_size.cols, last_size.rows);
     }
     drop(input_tx);
     // Kill + reap off the async runtime: wait() blocks until the child
@@ -10197,8 +10306,9 @@ mod client_mcp_lifecycle_tests {
 
     #[test]
     fn registry_close_all_signals_registered_sockets_and_count_tracks() {
-        // Single registry-touching test in this module, so exact
-        // counts hold against the global registry baseline.
+        let _serial = lock(&crate::pty_ws::PTY_REGISTRY_TEST_SERIAL);
+        // Serialized against the classic-handler socket test, so
+        // exact counts hold against the global registry baseline.
         let before = client_mcp_socket_count();
 
         let (tx1, mut rx1) = mpsc::unbounded_channel::<u16>();
@@ -10270,5 +10380,188 @@ mod pty_socket_registry_tests {
         assert_eq!(close_all_pty_sockets(1012), before, "dead receiver is skipped");
         unregister_pty_socket(id3);
         assert_eq!(pty_socket_count(), before);
+    }
+}
+
+#[cfg(test)]
+mod classic_handler_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+
+    fn ws_send_frame(stream: &mut TcpStream, first: u8, payload: &[u8]) {
+        let mask = [0x37, 0xfa, 0x21, 0x3d];
+        let mut frame = vec![first];
+        if payload.len() < 126 {
+            frame.push(0x80 | payload.len() as u8);
+        } else if payload.len() <= u16::MAX as usize {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        stream.write_all(&frame).expect("write frame");
+        stream.flush().expect("flush frame");
+    }
+
+    fn ws_recv_frame(stream: &mut TcpStream, timeout: Duration) -> Option<(u8, Vec<u8>)> {
+        stream.set_read_timeout(Some(timeout)).ok()?;
+        let mut head = [0u8; 2];
+        stream.read_exact(&mut head).ok()?;
+        let opcode = head[0] & 0x0f;
+        let masked = head[1] & 0x80 != 0;
+        let len = match head[1] & 0x7f {
+            126 => {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).ok()?;
+                u64::from(u16::from_be_bytes(ext))
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                stream.read_exact(&mut ext).ok()?;
+                u64::from_be_bytes(ext)
+            }
+            low => u64::from(low),
+        };
+        let mut mask = [0u8; 4];
+        if masked {
+            stream.read_exact(&mut mask).ok()?;
+        }
+        let mut payload = vec![0u8; len as usize];
+        stream.read_exact(&mut payload).ok()?;
+        if masked {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+        }
+        Some((opcode, payload))
+    }
+
+    fn recv_until(stream: &mut TcpStream, needle: &[u8], timeout: Duration) -> Vec<u8> {
+        let mut received: Vec<u8> = Vec::new();
+        let deadline = Instant::now() + timeout;
+        while !received.windows(needle.len()).any(|w| w == needle) && Instant::now() < deadline {
+            match ws_recv_frame(stream, Duration::from_secs(1)) {
+                Some((_op, payload)) => received.extend_from_slice(&payload),
+                None => break,
+            }
+        }
+        received
+    }
+
+    /// R60: the classic handler has no route caller, so drive it
+    /// directly over a loopback socket: text echo, ungated binary
+    /// echo (classic forwards raw binary, unlike the ordinary
+    /// handler), resize acceptance, then client-close cleanup
+    /// (connection ends, socket unregistered).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn classic_handler_echoes_and_cleans_up() {
+        let _serial = lock(&PTY_REGISTRY_TEST_SERIAL);
+        let before = pty_socket_count();
+        let cwd = std::env::temp_dir();
+        let app =
+            axum::Router::new().route(
+                "/classic",
+                axum::routing::get(
+                    |ws: axum::extract::ws::WebSocketUpgrade| async move {
+                        let cwd = cwd.clone();
+                        ws.on_upgrade(move |socket| {
+                            ws_handler(
+                                socket,
+                                vec![
+                                    "/bin/sh".to_string(),
+                                    "-c".to_string(),
+                                    "stty -echo; exec cat".to_string(),
+                                ],
+                                cwd,
+                            )
+                        })
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        write!(
+            stream,
+            "GET /classic HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+        .expect("handshake write");
+        let mut raw: Vec<u8> = Vec::new();
+        let mut byte = [0u8; 1];
+        while !raw.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(0) => panic!("handshake EOF: {}", String::from_utf8_lossy(&raw)),
+                Ok(_) => raw.push(byte[0]),
+                Err(e) => panic!("handshake read: {e}; got: {}", String::from_utf8_lossy(&raw)),
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 101"),
+            "101 upgrade expected: {}",
+            String::from_utf8_lossy(&raw)
+        );
+
+        ws_send_frame(&mut stream, 0x81, b"classic-mark\n");
+        let received = recv_until(&mut stream, b"classic-mark", Duration::from_secs(5));
+        assert!(
+            received.windows(12).any(|w| w == b"classic-mark"),
+            "classic text echo: {received:?}"
+        );
+
+        // Resize frame is accepted (recorded/applied, not echoed as
+        // input): the following echo still arrives intact.
+        ws_send_frame(&mut stream, 0x81, br#"{"type":"resize","cols":100,"rows":30}"#);
+        ws_send_frame(&mut stream, 0x81, b"after-resize\n");
+        let received = recv_until(&mut stream, b"after-resize", Duration::from_secs(5));
+        assert!(
+            received.windows(12).any(|w| w == b"after-resize"),
+            "echo survives resize frame: {received:?}"
+        );
+
+        ws_send_frame(&mut stream, 0x82, &[0xff, 0xfe, b'\n']);
+        let received = recv_until(&mut stream, &[0xff, 0xfe], Duration::from_secs(5));
+        assert!(
+            received.windows(2).any(|w| w == [0xff, 0xfe]),
+            "classic forwards invalid-utf8 binary ungated: {received:?}"
+        );
+
+        assert_eq!(pty_socket_count(), before + 1, "classic socket registered");
+
+        ws_send_frame(&mut stream, 0x88, &1000u16.to_be_bytes());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ended = false;
+        while Instant::now() < deadline {
+            match ws_recv_frame(&mut stream, deadline.saturating_duration_since(Instant::now())) {
+                Some((8, _)) => {
+                    ended = true;
+                    break;
+                }
+                Some(_) => {}
+                None => {
+                    ended = Instant::now() < deadline;
+                    break;
+                }
+            }
+        }
+        assert!(ended, "server ends classic connection after client close");
+        drop(stream);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pty_socket_count() != before && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(pty_socket_count(), before, "classic socket unregistered after close");
+        server.abort();
     }
 }

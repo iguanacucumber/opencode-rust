@@ -817,23 +817,36 @@ mod tests {
 
     #[tokio::test]
     async fn wait_for_callback_times_out_and_frees_port() {
-        let (listener, addr) = bound_ephemeral().await;
-        drop(listener);
+        // The port-based wait rebinds by number, so a just-dropped
+        // ephemeral port can be reassigned to another binder (the
+        // parallel suites bind port 0 heavily) before the wait claims
+        // it; retry with a fresh ephemeral port on that collision.
+        // Any other error fails immediately below.
+        for _attempt in 0..10 {
+            let (listener, addr) = bound_ephemeral().await;
+            drop(listener);
 
-        let error = wait_for_callback(addr.port(), Duration::from_millis(50))
-            .await
-            .expect_err("callback wait should time out");
-        assert!(error.contains("timed out"), "error: {error}");
-
-        let mut rebound = None;
-        for _ in 0..400 {
-            if let Ok(listener) = TcpListener::bind(addr).await {
-                rebound = Some(listener);
-                break;
+            let error = match wait_for_callback(addr.port(), Duration::from_millis(50)).await {
+                Ok(_) => panic!("callback wait should time out"),
+                Err(error) => error,
+            };
+            if error.contains("Address already in use") {
+                continue;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert!(error.contains("timed out"), "error: {error}");
+
+            let mut rebound = None;
+            for _ in 0..400 {
+                if let Ok(listener) = TcpListener::bind(addr).await {
+                    rebound = Some(listener);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let _rebound = rebound.expect("port freed after timeout drop");
+            return;
         }
-        let _rebound = rebound.expect("port freed after timeout drop");
+        panic!("callback wait never bound a freed ephemeral port in 10 attempts");
     }
 
     #[tokio::test]
