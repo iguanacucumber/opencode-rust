@@ -745,9 +745,11 @@ fn first_tool_part(server: &Server, session_id: &str) -> Value {
     parts[0].clone()
 }
 
-/// Reply `always` while the prompt is blocked on the ask: the bash tool
-/// then executes (marker written, part completed) and the approval is
-/// persisted from the request's save candidates.
+/// Reply `always` while the prompt is blocked on a managed
+/// `experimental.tool.auto` required ask: the bash tool then executes
+/// (marker written, part completed), but a required ask carries no save
+/// candidates, so nothing is persisted for replay (upstream
+/// `evaluateInput` returns before `save` is forwarded).
 #[test]
 fn permission_reply_always_allows_blocked_prompt_tool_to_execute() {
     let mock = bash_marker_mock();
@@ -769,11 +771,10 @@ fn permission_reply_always_allows_blocked_prompt_tool_to_execute() {
         "allowed\n"
     );
 
-    // "always" persisted the shell save candidate (the whole command).
+    // A required ask has no save candidates, so "always" persists nothing.
     let (status, body) = http_request("GET", server.port, "/api/permission/saved", None);
     assert_eq!(status, 200, "saved list body: {body}");
-    assert!(body.contains("\"action\":\"shell\""), "saved action: {body}");
-    assert!(body.contains("echo allowed > marker.txt"), "saved resource: {body}");
+    assert_eq!(body, r#"{"data":[]}"#, "required asks must not persist approvals: {body}");
     wait_for_no_permission_requests(&server, &session_id);
 }
 
@@ -1039,5 +1040,216 @@ fn save_denied_disables_saved_approval_fallback_and_strips_save() {
     assert_eq!(part["state"]["error"]["type"], "permission.rejected");
     assert_eq!(part["state"]["error"]["message"], "saved replay disabled");
     assert!(!server.directory.join("blocked.txt").exists(), "rejected tool must never execute");
+    wait_for_no_permission_requests(&server, &session_id);
+}
+
+/// Shell tool calls derive per-command resources and reusable prefixes from
+/// the portable scanner: `printf hello | cat > marker.txt` asks for both
+/// commands, and "always" persists the scanner's prefixes so an identical
+/// repeated call runs without another prompt.
+#[test]
+fn shell_scanner_asks_parsed_resources_saves_prefixes_and_replays() {
+    let command = "printf hello | cat > marker.txt";
+    let mock = start_mock_provider(vec![
+        tool_call_response(&[("call_shell_one", "bash", json!({ "command": command }))]),
+        tool_call_response(&[("call_shell_two", "bash", json!({ "command": command }))]),
+        stop_response("Done"),
+    ]);
+    let server = start_server(&mock, json!([]));
+    let session_id = create_session_with(
+        &server,
+        json!({"permissions": [{"action": "shell", "resource": "*", "effect": "ask"}]}),
+    );
+
+    prompt_go(&server, &session_id);
+    let request_id = wait_for_permission_request(&server, &session_id);
+    let pending = permission_requests(&server, &session_id);
+    assert_eq!(pending.len(), 1, "{pending:#?}");
+    assert_eq!(pending[0]["action"], "shell");
+    assert_eq!(pending[0]["resources"], json!(["printf hello", "cat > marker.txt"]));
+    assert_eq!(pending[0]["save"], json!(["printf *", "cat *"]));
+    assert_eq!(pending[0]["metadata"], json!({}));
+
+    let (status, body) = reply_permission(&server, &session_id, &request_id, &json!({"decision": "always"}));
+    assert_eq!(status, 204, "reply body: {body}");
+    let messages = wait_for_finish(&server, &session_id, "shell scanner replay");
+    let steps: Vec<&Value> = messages
+        .iter()
+        .filter(|message| message["type"] == "assistant" && message["finish"] == "tool-calls")
+        .collect();
+    assert_eq!(steps.len(), 2, "{messages:#?}");
+    for step in steps {
+        let parts = tool_parts(step);
+        assert_eq!(parts.len(), 1, "{step:#?}");
+        assert_eq!(parts[0]["state"]["status"], "completed", "{step:#?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(server.directory.join("marker.txt")).expect("marker written"),
+        "hello"
+    );
+    let (status, body) = http_request("GET", server.port, "/api/permission/saved", None);
+    assert_eq!(status, 200, "saved body: {body}");
+    assert!(body.contains("\"resource\":\"printf *\""), "saved body: {body}");
+    assert!(body.contains("\"resource\":\"cat *\""), "saved body: {body}");
+    wait_for_no_permission_requests(&server, &session_id);
+}
+
+/// An opaque shell command asks for the exact command with
+/// `metadata.reason`, carries no save candidates, and therefore cannot be
+/// replayed through "always".
+#[test]
+fn opaque_shell_asks_with_reason_without_save_candidates() {
+    let command = "alias p=true; printf hello > marker.txt";
+    let mock = start_mock_provider(vec![
+        tool_call_response(&[("call_opaque", "bash", json!({ "command": command }))]),
+        stop_response("Done"),
+    ]);
+    let server = start_server(&mock, json!([]));
+    let session_id = create_session_with(
+        &server,
+        json!({"permissions": [
+            {"action": "external_directory", "resource": "*", "effect": "allow"},
+            {"action": "shell", "resource": "*", "effect": "ask"}
+        ]}),
+    );
+
+    prompt_go(&server, &session_id);
+    let request_id = wait_for_permission_request(&server, &session_id);
+    let pending = permission_requests(&server, &session_id);
+    assert_eq!(pending.len(), 1, "{pending:#?}");
+    assert_eq!(pending[0]["action"], "shell");
+    assert_eq!(pending[0]["resources"], json!([command]));
+    assert_eq!(pending[0]["save"], json!([]));
+    assert_eq!(pending[0]["metadata"], json!({"reason": "dynamic-execution"}));
+    assert!(pending[0].pointer("/metadata/required").is_none());
+
+    let (status, body) = reply_permission(&server, &session_id, &request_id, &json!({"decision": "always"}));
+    assert_eq!(status, 204, "reply body: {body}");
+    let messages = wait_for_finish(&server, &session_id, "opaque shell");
+    let first = messages
+        .iter()
+        .find(|message| message["type"] == "assistant" && message["finish"] == "tool-calls")
+        .expect("tool-call step");
+    assert_eq!(tool_parts(first)[0]["state"]["status"], "completed", "{first:#?}");
+    assert!(server.directory.join("marker.txt").exists());
+    let (status, body) = http_request("GET", server.port, "/api/permission/saved", None);
+    assert_eq!(status, 200, "saved body: {body}");
+    assert_eq!(body, r#"{"data":[]}"#, "opaque shell approvals must not persist: {body}");
+    wait_for_no_permission_requests(&server, &session_id);
+}
+
+/// A base shell deny rule makes an unanalyzable command fail as an
+/// unverifiable scanner error instead of asking.
+#[test]
+fn opaque_shell_with_base_deny_is_unverifiable() {
+    let mock = start_mock_provider(vec![
+        tool_call_response(&[("call_opaque_deny", "bash", json!({"command": "alias p=true; printf hello > marker.txt"}))]),
+        stop_response("Done"),
+    ]);
+    let server = start_server(&mock, json!([]));
+    let session_id = create_session_with(
+        &server,
+        json!({"permissions": [
+            {"action": "*", "resource": "*", "effect": "allow"},
+            {"action": "shell", "resource": "rm *", "effect": "deny"}
+        ]}),
+    );
+    prompt_go(&server, &session_id);
+    let messages = wait_for_finish(&server, &session_id, "unverifiable opaque shell");
+    let first = messages
+        .iter()
+        .find(|message| message["type"] == "assistant" && message["finish"] == "tool-calls")
+        .expect("tool-call step");
+    let part = tool_parts(first)[0].clone();
+    assert_eq!(part["state"]["status"], "error", "{part:#?}");
+    let message = part["state"]["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("Portable shell scanner cannot analyze command: dynamic-execution"),
+        "{message}"
+    );
+    assert!(message.contains("A shell deny rule is configured"), "{message}");
+    assert!(!server.directory.join("marker.txt").exists());
+}
+
+/// Managed policy broad shell denies force a required ask (with scanner
+/// `metadata.reason` preserved) for opaque commands.
+#[test]
+fn opaque_shell_managed_policy_broad_deny_requires_approval() {
+    let command = "alias p=true; printf hello > marker.txt";
+    let mock = start_mock_provider(vec![
+        tool_call_response(&[("call_opaque_policy", "bash", json!({ "command": command }))]),
+        stop_response("Done"),
+    ]);
+    let server = start_server(
+        &mock,
+        json!([{"action": "tool.use", "resource": "shell:rm -rf *", "effect": "deny"}]),
+    );
+    let session_id = create_session(&server);
+
+    prompt_go(&server, &session_id);
+    let request_id = wait_for_permission_request(&server, &session_id);
+    let pending = permission_requests(&server, &session_id);
+    assert_eq!(pending.len(), 1, "{pending:#?}");
+    assert_eq!(pending[0]["action"], "shell");
+    assert_eq!(pending[0]["resources"], json!([command]));
+    assert_eq!(pending[0]["save"], json!([]));
+    assert_eq!(
+        pending[0]["metadata"],
+        json!({"reason": "dynamic-execution", "required": true})
+    );
+    assert!(!server.directory.join("marker.txt").exists());
+
+    let (status, body) = reply_permission(&server, &session_id, &request_id, &json!({"decision": "once"}));
+    assert_eq!(status, 204, "reply body: {body}");
+    let messages = wait_for_finish(&server, &session_id, "opaque managed policy");
+    let first = messages
+        .iter()
+        .find(|message| message["type"] == "assistant" && message["finish"] == "tool-calls")
+        .expect("tool-call step");
+    assert_eq!(tool_parts(first)[0]["state"]["status"], "completed", "{first:#?}");
+    assert!(server.directory.join("marker.txt").exists());
+    wait_for_no_permission_requests(&server, &session_id);
+}
+
+/// Directory operands resolved outside the session workspace emit an
+/// `external_directory` request before the shell request; allowing it once
+/// executes the command, and the shell rule allows the command itself.
+#[test]
+fn shell_external_directory_request_guards_directory_operand() {
+    let outside = std::env::temp_dir().join(format!("opencode-rust-perm-outside-{}", unique_suffix()));
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    let outside_text = outside.display().to_string();
+    let command = format!("cd '{outside_text}' && pwd");
+    let mock = start_mock_provider(vec![
+        tool_call_response(&[("call_external_cd", "bash", json!({"command": command}))]),
+        stop_response("Done"),
+    ]);
+    let server = start_server(&mock, json!([]));
+    let session_id = create_session_with(
+        &server,
+        json!({"permissions": [
+            {"action": "external_directory", "resource": "*", "effect": "ask"},
+            {"action": "shell", "resource": "*", "effect": "allow"}
+        ]}),
+    );
+
+    prompt_go(&server, &session_id);
+    let request_id = wait_for_permission_request(&server, &session_id);
+    let pending = permission_requests(&server, &session_id);
+    assert_eq!(pending.len(), 1, "{pending:#?}");
+    assert_eq!(pending[0]["action"], "external_directory");
+    assert_eq!(pending[0]["resources"], json!([format!("{outside_text}/*")]));
+    let (status, body) = reply_permission(&server, &session_id, &request_id, &json!({"decision": "once"}));
+    assert_eq!(status, 204, "reply body: {body}");
+    let messages = wait_for_finish(&server, &session_id, "external directory shell");
+    let first = messages
+        .iter()
+        .find(|message| message["type"] == "assistant" && message["finish"] == "tool-calls")
+        .expect("tool-call step");
+    let part = tool_parts(first)[0].clone();
+    assert_eq!(part["state"]["status"], "completed", "{part:#?}");
+    let text = part.pointer("/state/content/0/text").and_then(Value::as_str).unwrap_or_default();
+    assert!(text.contains(&outside_text), "pwd output must show external directory: {text}");
+    let _ = std::fs::remove_dir_all(&outside);
     wait_for_no_permission_requests(&server, &session_id);
 }

@@ -1287,6 +1287,45 @@ pub(crate) fn policy_match_effect_in_documents(docs: &[Value], action: &str, res
     None
 }
 
+/// Upstream `ManagedPolicy.opaqueShellDenied`: for an unanalyzable shell
+/// command, true when the earliest-loaded policy document with a broad shell
+/// rule (`*` / `shell:*` allow, or `*` / any `shell:`-prefixed rule) ends on
+/// a deny for `action`.
+pub(crate) fn opaque_shell_denied(directory: &str, action: &str) -> bool {
+    let docs = crate::config::policy_documents(directory);
+    for doc in docs {
+        let mut matched: Option<String> = None;
+        for section in [doc.pointer("/experimental/policies"), doc.get("policies")] {
+            let Some(rules) = section.and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for rule in rules {
+                if rule.get("action").and_then(Value::as_str) != Some(action) {
+                    continue;
+                }
+                let Some(resource) = rule.get("resource").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(effect) = rule.get("effect").and_then(Value::as_str) else {
+                    continue;
+                };
+                let broad = if effect == "allow" {
+                    resource == "*" || resource == "shell:*"
+                } else {
+                    resource == "*" || resource.starts_with("shell:")
+                };
+                if broad {
+                    matched = Some(effect.to_owned());
+                }
+            }
+        }
+        if let Some(effect) = matched {
+            return effect == "deny";
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod policy_match_effect_tests {
     use super::*;

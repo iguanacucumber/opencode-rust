@@ -3672,7 +3672,7 @@ impl Engine {
         let plugin_tool_infos = crate::plugin_host::plugin_tools_async(&sess_dir).await;
         let mut base_tool_defs = tools::visible_tool_defs(&self.directory);
         for info in &plugin_tool_infos {
-            let probe = tools::ToolPermissionRequest {
+            let probe = tools::ToolPermissionRequest { metadata: serde_json::json!({}),
                 action: info.permission_action(),
                 resources: vec!["*".to_string()],
                 save: Vec::new(),
@@ -4006,15 +4006,23 @@ impl Engine {
                     // Rust shape to upstream's per-assert `Permission.assert`
                     // calls (see the mapping table in tools.rs).
                     let plugin_permission_tool = plugin_tool_infos.iter().find(|tool| tool.id == call.name);
+                    let session_info = self.find_info(session_id).unwrap_or_else(|| info.clone());
+                    let agent_rules = agent_permission_rules
+                        .get_or_insert_with(|| prompt_agent_permission_rules(&self.directory, &agent))
+                        .clone();
+                    let mut base_rules = agent_rules;
+                    base_rules.extend(crate::permission_policy::parse_ruleset(session_info.get("permissions")));
+                    let base_policy = crate::permission_policy::from_rules(base_rules);
+                    let mut request_error: Option<String> = None;
                     let requests: Vec<tools::ToolPermissionRequest> =
                         if let Some((route, _)) = mcp_tools.iter().find(|(route, _)| route.mapped_name == call.name) {
-                            vec![tools::ToolPermissionRequest {
+                            vec![tools::ToolPermissionRequest { metadata: serde_json::json!({}),
                                 action: route.mapped_name.clone(),
                                 resources: vec!["*".to_string()],
                                 save: vec!["*".to_string()],
                             }]
                         } else if let Some(plugin_tool) = plugin_permission_tool {
-                            vec![tools::ToolPermissionRequest {
+                            vec![tools::ToolPermissionRequest { metadata: serde_json::json!({}),
                                 action: plugin_tool.permission_action(),
                                 resources: vec!["*".to_string()],
                                 save: vec!["*".to_string()],
@@ -4022,8 +4030,17 @@ impl Engine {
                         } else if tools::is_machine_tool(&call.name) && crate::routes_misc::machines_enabled(&self.directory) {
                             tools::machine_tool_permission_requests(&call.name, &call.input, &cwd)
                         } else {
-                            vec![tools::tool_permission_request(&call.name, &call.input, &cwd)]
+                            match tools::shell_tool_permission_requests(&call.name, &call.input, &cwd, &base_policy) {
+                                Ok(requests) => requests,
+                                Err(message) => {
+                                    request_error = Some(message);
+                                    Vec::new()
+                                }
+                            }
                         };
+                    if let Some(message) = request_error {
+                        permission_block = Some(("permission.rejected".to_string(), message));
+                    }
                     for request in &requests {
                         if permission_block.is_some() || lock_unpoisoned(&self.cancelled).contains(session_id) {
                             break;
@@ -4033,24 +4050,20 @@ impl Engine {
                             permission_block = Some(("permission.rejected".to_string(), message.clone()));
                             break;
                         }
-                        let session_info = self.find_info(session_id).unwrap_or_else(|| info.clone());
-                        let agent_rules = agent_permission_rules
-                            .get_or_insert_with(|| prompt_agent_permission_rules(&self.directory, &agent))
-                            .clone();
-                        let mut base_rules = agent_rules;
-                        base_rules.extend(crate::permission_policy::parse_ruleset(session_info.get("permissions")));
-                        let base_policy = crate::permission_policy::from_rules(base_rules);
                         if crate::permission_policy::evaluate_all(&base_policy, &request.action, &request.resources) == "deny" {
                             permission_block = Some(("permission.rejected".to_string(), format!("Permission denied: {}", request.action)));
                             break;
                         }
                         let save_denied = decision.save_denied();
                         let effective_policy = if save_denied {
-                            base_policy
+                            base_policy.clone()
                         } else {
                             let project_id = session_info.get("projectID").and_then(Value::as_str).unwrap_or("global");
                             let saved_rules = crate::routes_misc::saved_permission_rules(project_id);
-                            crate::permission_policy::fallback(base_policy, crate::permission_policy::from_rules(saved_rules))
+                            crate::permission_policy::fallback(
+                                base_policy.clone(),
+                                crate::permission_policy::from_rules(saved_rules),
+                            )
                         };
                         let initial_effect = crate::permission_policy::evaluate_all(&effective_policy, &request.action, &request.resources);
                         let policy_ask = matches!(&decision, tools::ToolPolicyDecision::Ask { .. });
@@ -4059,11 +4072,11 @@ impl Engine {
                             "agent": agent,
                             "action": request.action,
                             "resources": request.resources,
-                            "metadata": {},
+                            "metadata": request.metadata,
                             "source": {"type": "tool", "messageID": assistant_id, "id": call.id},
-                            "effect": initial_effect,
+                            "effect": initial_effect.clone(),
                         });
-                        let mut effective_effect = initial_effect;
+                        let mut effective_effect = initial_effect.clone();
                         let mut hook_message: Option<String> = None;
                         match crate::plugin_host::trigger_hook_async(&sess_dir, "permission", "evaluate", &hook_event).await {
                             Ok(updated) => {
@@ -4078,24 +4091,49 @@ impl Engine {
                                 tracing::warn!(target: "plugin_host", error = %error, "permission.evaluate plugin hook failed");
                             }
                         }
-                        // Upstream `evaluateInput`: an `experimental.tool.auto`
-                        // deny forces a required ask unless an evaluate hook
-                        // explicitly denies; hook allow cannot bypass it.
-                        let required = policy_ask && effective_effect != "deny";
-                        let final_effect = if required { "ask" } else { effective_effect.as_str() };
-                        match final_effect {
-                            "deny" => {
-                                let message = hook_message.unwrap_or_else(|| format!("Permission denied: {}", request.action));
+                        // Upstream `evaluateInput` + `Unattended` (absent in
+                        // interactive prompt runs): hook deny wins; an
+                        // `experimental.tool.auto` deny forces a required ask
+                        // with save candidates stripped; otherwise the hook
+                        // effect decides.
+                        let outcome = if effective_effect == "deny" {
+                            crate::permission_policy::UnattendedDecision::Deny {
+                                message: hook_message
+                                    .clone()
+                                    .unwrap_or_else(|| format!("Permission denied: {}", request.action)),
+                            }
+                        } else {
+                            crate::permission_policy::evaluate_unattended(
+                                &request.action,
+                                &request.resources,
+                                &effective_policy,
+                                &initial_effect,
+                                &effective_effect,
+                                policy_ask,
+                                None,
+                            )
+                        };
+                        match outcome {
+                            crate::permission_policy::UnattendedDecision::Deny { message } => {
                                 permission_block = Some(("permission.rejected".to_string(), message));
                                 break;
                             }
-                            "ask" => {
-                                let save = if save_denied { Vec::new() } else { request.save.clone() };
-                                let metadata = if required {
-                                    serde_json::json!({"required": true})
+                            crate::permission_policy::UnattendedDecision::Ask { required } => {
+                                let save = if required || save_denied {
+                                    Vec::new()
+                                } else {
+                                    request.save.clone()
+                                };
+                                let mut metadata = if request.metadata.is_object() {
+                                    request.metadata.clone()
                                 } else {
                                     serde_json::json!({})
                                 };
+                                if required {
+                                    if let Some(object) = metadata.as_object_mut() {
+                                        object.insert("required".to_string(), Value::Bool(true));
+                                    }
+                                }
                                 let request_id = gen_id("per");
                                 let wire = permission_request_wire(
                                     &request_id,
@@ -4138,7 +4176,7 @@ impl Engine {
                                     }
                                 }
                             }
-                            _ => {}
+                            crate::permission_policy::UnattendedDecision::Allow => {}
                         }
                     }
                 }
@@ -4857,7 +4895,7 @@ fn mcp_tool_from_raw(server: &str, tool: &Value, source: McpToolSource) -> Optio
 /// action (upstream `isActionDenied`). Shared by configured local and
 /// attached MCP defs.
 fn mcp_tool_action_denied(directory: &str, mapped_name: &str) -> bool {
-    let probe = tools::ToolPermissionRequest {
+    let probe = tools::ToolPermissionRequest { metadata: serde_json::json!({}),
         action: tools::tool_permission_action(mapped_name).to_string(),
         resources: vec!["*".to_string()],
         save: Vec::new(),
