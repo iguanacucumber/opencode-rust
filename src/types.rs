@@ -149,16 +149,27 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Fill `buf` from one process-wide `/dev/urandom` handle. Returns false
+/// when the device cannot be opened/read (callers keep their fallback).
+pub(crate) fn read_urandom(buf: &mut [u8]) -> bool {
+    use std::io::Read as _;
+    use std::sync::Mutex;
+    static URANDOM: std::sync::OnceLock<Mutex<Option<std::fs::File>>> = std::sync::OnceLock::new();
+    let handle = URANDOM.get_or_init(|| Mutex::new(std::fs::File::open("/dev/urandom").ok()));
+    let mut guard = handle.lock().unwrap_or_else(|err| err.into_inner());
+    match guard.as_mut() {
+        Some(file) => file.read_exact(buf).is_ok(),
+        None => false,
+    }
+}
+
 /// Upstream-style id: `<prefix>_<22 chars base-ish>` e.g. ses_xxx, msg_xxx, cred_xxx
 pub fn gen_id(prefix: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static CTR: AtomicU64 = AtomicU64::new(0);
     let c = CTR.fetch_add(1, Ordering::Relaxed);
     let mut buf = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut buf);
-    }
+    let _ = read_urandom(&mut buf);
     let mix = buf.iter().fold(now_ms() as u64 ^ (c.wrapping_mul(0x9e3779b97f4a7c15)), |a, b| {
         a.wrapping_mul(1099511628211) ^ (*b as u64)
     });
@@ -207,10 +218,7 @@ pub fn error_ref() -> String {
     static CTR: AtomicU64 = AtomicU64::new(0);
     let c = CTR.fetch_add(1, Ordering::Relaxed);
     let mut buf = [0u8; 4];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut buf);
-    }
+    let _ = read_urandom(&mut buf);
     let mix = buf.iter().fold(now_ms() as u64 ^ c.wrapping_mul(0x9e3779b97f4a7c15), |a, b| {
         a.wrapping_mul(1099511628211) ^ (*b as u64)
     });

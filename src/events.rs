@@ -422,12 +422,8 @@ pub fn event_matches_filter(event: &Value, types: Option<&[String]>) -> bool {
 /// falling back to a splitmix64 mix of time, pid and a counter.
 #[must_use]
 pub fn stream_id() -> String {
-    use std::io::Read as _;
-
     let mut bytes = [0u8; 16];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_ok();
+    let filled = crate::types::read_urandom(&mut bytes);
     if !filled {
         let ctr = STREAM_CTR.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
@@ -468,12 +464,8 @@ const EVENT_ID_ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcde
 /// byte per character, mapped with `byte % 62` (`crypto.getRandomValues`
 /// upstream; `/dev/urandom` here, splitmix64 fallback like [`stream_id`]).
 fn event_id_random_suffix() -> String {
-    use std::io::Read as _;
-
     let mut bytes = [0u8; 14];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_ok();
+    let filled = crate::types::read_urandom(&mut bytes);
     if !filled {
         let ctr = EVENT_CTR.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
