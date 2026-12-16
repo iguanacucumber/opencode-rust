@@ -29,6 +29,7 @@
 # r51 owns request-tracing via verify seam + gated TS tracer proxy in process.ts;
 # r52 owns persistent-pty-handoff via per-instance Rust seam decisions (sync transport);
 # r52 serves fetch-option via reverse embedder-fetch bridge (gate invert, token loopback);
+# r54 serves machine-iroh via gated Testing capture + endpoint injection (real QUIC to Rust);
 # rpc-handler-errors (r23), machine-workspace-routes (r24), client-mcp (r26),
 # schema-error (r27) and session-admit-location (r30) joined upstream-c;
 # persistent-pty joined upstream-a in r26 (7/7 gated);
@@ -40,16 +41,16 @@
 # Runner assignment (actual delegate FILES lists, not class alone):
 #   A files -> upstream-a        (18 A + persistent-pty/process/machine-routes (C files, r26/r41/r46); upstream-a.sh also runs `model`)
 #   B files -> upstream-b        (pty-transport, space)
-#   C-runner twenty-four -> upstream-c (artifact, auth, client-mcp, codemode-api, defect-response, fetch-option, flag-channel, handler-policy, job, machine-workspace-routes, persistent-pty-handoff, provider,
+#   C-runner twenty-five -> upstream-c (artifact, auth, client-mcp, codemode-api, defect-response, fetch-option, flag-channel, handler-policy, job, machine-iroh, machine-workspace-routes, persistent-pty-handoff, provider,
 #                                 remote-access, rpc-handler-errors, schema-error, service-status, session-admit-location, session-instances, session-shell, vcs,
 #                                 video-generate, voice, worktree)
 #   other runnable C in upstream-b.sh FILES -> upstream-b
 #     (fetch, flag, model = r10 Yes; fs, generate, media, request-site,
 #      session-diff, usage = r10 Partial; integration-policy now forwards
 #      to Rust via createRoutes r46; cors remains vacuous TS evidence)
-#   remaining C -> NOT-RUN       (10 files, structural reason per row)
+#   remaining C -> NOT-RUN       (9 files, structural reason per row)
 # `model` is in both upstream-a.sh and upstream-b.sh FILES lists, so
-# runner mentions total 70 for 69 files (59 unique runnable + 10 NOT-RUN; 23+13+24+10).
+# runner mentions total 70 for 69 files (60 unique runnable + 9 NOT-RUN; 23+13+25+9).
 #
 # Usage:
 #   scripts/official-full.sh                    print table/counts, run nothing
@@ -106,7 +107,7 @@ ROWS=(
 	"heap-dump.test.ts|A|upstream-a|POST /api/debug/heap-dump via ServerFetch.make; Global replace is tmp-root plumbing only"
 	"integration-policy.test.ts|C|upstream-b|Shim createRoutes HttpRouter forwards to dedicated Rust (r46 1/1); Rust filters integrations/providers under policies"
 	"job.test.ts|C|upstream-c|r48 Rust job_override seam: per-request backgroundJobs snapshot reported by shim; Rust filter/session/error shapes (1/1)"
-	"machine-iroh.test.ts|C|NOT-RUN|Native Iroh binding; core Machines/Link services; makeWorker fixture (r10 No)"
+	"machine-iroh.test.ts|C|upstream-c|r54 Rust-served wire legs: gated Testing capture + listen-head emulation + /proc UDP discovery; TS worker dials Rust endpoint over real QUIC (12/12; pure-unit legs TS-fixture)"
 	"machine-link.test.ts|C|NOT-RUN|Direct handlers/machine imports; TestClock; makeWorker dials Link over WS (r10 No)"
 	"machine-routes.test.ts|C|upstream-a|ServerProcess process-shim dedicated spawn + real WS machine link; Rust machine file read range/symlink + ticket/smuggling auth (r46 7/7)"
 	"machine-workspace-routes.test.ts|C|upstream-c|Shim fake Workspace.Service.create materializes drivers into Rust workspace registry; tilde/list/broken intercepts (r24 2/2)"
@@ -167,7 +168,7 @@ usage() {
 	printf '  --check        verify embedded list matches upstream test dir if present\n'
 	printf '  -h, --help     this help (exit 0; delegate --help via --run-a/--run-b/--run-c exits 2 per delegate convention)\n'
 	printf 'env: UPSTREAM_DIR (default /tmp/opencode/upstream) for --check; delegate env inherited unchanged\n'
-	printf 'mapping: A -> upstream-a, B -> upstream-b, C-runner twenty-four (artifact, auth, client-mcp, codemode-api, defect-response, fetch-option, flag-channel, handler-policy, job, machine-workspace-routes, persistent-pty-handoff,\n'
+	printf 'mapping: A -> upstream-a, B -> upstream-b, C-runner twenty-five (artifact, auth, client-mcp, codemode-api, defect-response, fetch-option, flag-channel, handler-policy, job, machine-iroh, machine-workspace-routes, persistent-pty-handoff,\n'
 	printf '         provider, remote-access, rpc-handler-errors, schema-error, session-admit-location, session-shell, vcs, video-generate, voice, worktree) -> upstream-c,\n'
 	printf '         other runnable C in upstream-b.sh FILES -> upstream-b, remaining C -> NOT-RUN structural\n'
 	printf 'exit: 0 ok, 1 --check mismatch, 2 usage/setup; --run-* exit codes are the delegate'\''s (via exec)\n'
@@ -266,7 +267,7 @@ print_table() {
 	printf 'Runner mentions: upstream-a %s files, upstream-b %s files, upstream-c %s files, NOT-RUN %s files.\n' \
 		"$n_arun" "$n_brun" "$n_crun" "$n_notrun"
 	printf 'Note: model.test.ts is in both upstream-a.sh and upstream-b.sh FILES (counted in both mentions);\n'
-	printf '      C-runner twenty-four artifact/auth/client-mcp/codemode-api/defect-response/fetch-option/flag-channel/handler-policy/job/machine-workspace-routes/persistent-pty-handoff/provider/remote-access/request-tracing/rpc-handler-errors/schema-error/service-status/session-admit-location/session-instances/session-shell/vcs/\n'
+	printf '      C-runner twenty-five artifact/auth/client-mcp/codemode-api/defect-response/fetch-option/flag-channel/handler-policy/job/machine-iroh/machine-workspace-routes/persistent-pty-handoff/provider/remote-access/request-tracing/rpc-handler-errors/schema-error/service-status/session-admit-location/session-instances/session-shell/vcs/\n'
 	printf '      video-generate/voice/worktree -> upstream-c; remaining C -> NOT-RUN.\n'
 	printf '\n'
 	printf '## Per-file classification (%s)\n' "$total"
