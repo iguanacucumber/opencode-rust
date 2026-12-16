@@ -3123,6 +3123,128 @@ fn space_purge_floor_wire_leg() {
     assert_eq!(held.state, current.state, "space purge app delta-then-snapshot reaches current");
 }
 
+/// R65 (space-store.test.ts:357): a restarted store resumes
+/// revisions and sync from storage alone — a pre-restart cursor
+/// still yields the delta (same epoch), and new writes continue
+/// the revision numbering instead of restarting it. The purge
+/// leg above covers floor shapes across restart; this pins the
+/// plain resume path.
+#[test]
+fn space_restart_resumes_revisions_and_sync_leg() {
+    let mut server = start_server();
+    space_write_ok(
+        &server,
+        "{\"changes\":[{\"space\":\"big\",\"key\":\"a\",\"value\":\"1\"},{\"space\":\"big\",\"key\":\"b\",\"value\":\"2\"}]}",
+        "space restart seed write",
+    );
+    let page = parse_space_page(&space_sync_raw(&server, None));
+    assert_eq!(page.kind, "snapshot", "space restart seed kind");
+    assert_eq!(page.revision, 2, "space restart seed revision");
+    let epoch = page.epoch.clone();
+    let cursor = page.cursor.clone();
+    space_write_ok(
+        &server,
+        "{\"changes\":[{\"space\":\"big\",\"key\":\"c\",\"value\":\"3\"}]}",
+        "space restart pre-restart write",
+    );
+
+    server.restart();
+
+    // Delta from the pre-restart cursor: same epoch, the one
+    // intervening write, nothing replayed from before it.
+    let resumed = parse_space_page(&space_sync_raw(&server, Some(&cursor)));
+    assert_eq!(resumed.kind, "delta", "space restart resumed kind");
+    assert_eq!(resumed.epoch, epoch, "space restart resumed epoch survives restart");
+    assert_eq!(resumed.revision, 3, "space restart resumed revision");
+    assert_eq!(resumed.cursor, format!("{epoch}.3"), "space restart resumed cursor");
+    assert_eq!(resumed.entries, vec![("c".to_string(), "3".to_string())], "space restart resumed entries");
+    assert!(resumed.deleted.is_empty(), "space restart resumed deleted");
+
+    // Revision numbering continues across the restart.
+    let after = space_write_ok(
+        &server,
+        "{\"changes\":[{\"space\":\"big\",\"key\":\"d\",\"value\":\"4\"}]}",
+        "space restart post-restart write",
+    );
+    assert_eq!(json_i64_after(&after, "\"revision\":"), 4, "space restart post-restart revision: {after}");
+    assert_contains(&after, &format!("\"cursor\":\"{epoch}.4\""), "space restart post-restart cursor");
+
+    // Full sync after restart yields the whole surviving state.
+    let pages = space_sync_all_pages(&server, None);
+    let mut follower = SpacePageFollower::new();
+    for page in &pages {
+        follower.apply(page);
+    }
+    let expected: std::collections::BTreeMap<String, String> = [
+        ("a".to_string(), "1".to_string()),
+        ("b".to_string(), "2".to_string()),
+        ("c".to_string(), "3".to_string()),
+        ("d".to_string(), "4".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(follower.state, expected, "space restart full state after resume");
+}
+
+/// R65 (space-store.test.ts:662): several spaces sync in one
+/// request, pages returned in request order from one row batch —
+/// a snapshot for the cursor-less space and a delta for the
+/// cursor-carrying one in the same response; reversing the
+/// request reverses the page order.
+#[test]
+fn space_sync_several_spaces_one_request_leg() {
+    let server = start_server();
+    space_write_ok(
+        &server,
+        "{\"changes\":[{\"space\":\"alpha\",\"key\":\"a1\",\"value\":\"1\"},{\"space\":\"alpha\",\"key\":\"a2\",\"value\":\"2\"}]}",
+        "space multi alpha write",
+    );
+    space_write_ok(
+        &server,
+        "{\"changes\":[{\"space\":\"beta\",\"key\":\"b1\",\"value\":\"3\"}]}",
+        "space multi beta write",
+    );
+    // Warmup: sync beta alone to obtain its cursor, then advance beta.
+    let (status, warmup) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/space/sync",
+        Some("{\"spaces\":[{\"space\":\"beta\"}]}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 200, "space multi beta warmup body: {warmup}");
+    let beta_cursor = json_string_after(&warmup, "\"cursor\":\"");
+    space_write_ok(
+        &server,
+        "{\"changes\":[{\"space\":\"beta\",\"key\":\"b2\",\"value\":\"4\"}]}",
+        "space multi beta advance write",
+    );
+
+    let payload = format!("{{\"spaces\":[{{\"space\":\"alpha\"}},{{\"space\":\"beta\",\"cursor\":\"{beta_cursor}\"}}]}}");
+    let (status, body) = http_request_auth("POST", server.port, "/api/experimental/space/sync", Some(&payload), Some(AUTH));
+    assert_eq!(status, 200, "space multi sync body: {body}");
+    assert_eq!(body.matches("\"type\":\"snapshot\"").count(), 1, "space multi: exactly one snapshot page: {body}");
+    assert_eq!(body.matches("\"type\":\"delta\"").count(), 1, "space multi: exactly one delta page: {body}");
+    let alpha_at = body.find("\"space\":\"alpha\"").expect("alpha page present");
+    let beta_at = body.find("\"space\":\"beta\"").expect("beta page present");
+    assert!(alpha_at < beta_at, "space multi: pages in request order (alpha before beta): {body}");
+    // Keys are space-unique in this fixture, so presence/absence
+    // assertions are page-exact without word-level segmentation
+    // (page fields serialize alphabetically).
+    assert_contains(&body, "\"key\":\"a1\"", "space multi alpha snapshot carries a1");
+    assert_contains(&body, "\"key\":\"a2\"", "space multi alpha snapshot carries a2");
+    assert_contains(&body, "\"key\":\"b2\"", "space multi beta delta carries the intervening write");
+    assert!(!body.contains("\"key\":\"b1\""), "space multi beta delta does not replay b1: {body}");
+
+    // Request order reversed -> page order reversed.
+    let payload = "{\"spaces\":[{\"space\":\"beta\"},{\"space\":\"alpha\"}]}";
+    let (status, body) = http_request_auth("POST", server.port, "/api/experimental/space/sync", Some(payload), Some(AUTH));
+    assert_eq!(status, 200, "space multi reversed sync body: {body}");
+    let alpha_at = body.find("\"space\":\"alpha\"").expect("alpha page present (reversed)");
+    let beta_at = body.find("\"space\":\"beta\"").expect("beta page present (reversed)");
+    assert!(beta_at < alpha_at, "space multi: reversed request reverses page order: {body}");
+}
+
 /// C: workerd profile — `workerd.test.ts:42-69`
 /// (`ServerWorkerd.create` over the Durable Object storage fixture,
 /// `app.version` injection, and a no-op `alarm()`).
