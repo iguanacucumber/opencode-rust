@@ -2050,18 +2050,21 @@ fn revert_commit_truncates_from_boundary_inclusive() {
     let persisted = engine.db.get_session("ses_test").unwrap().unwrap();
     assert!(persisted.get("revert").is_none());
 
-    // Committing at the last message removes the whole transcript.
+    // Committing at the last message removes just that message (8 remain).
     let engine = engine_with_fixture();
     engine.stage_revert("ses_test", "msg_idle").unwrap();
     engine.commit_revert("ses_test").unwrap();
-    assert!(durable_ids(&engine, "ses_test").is_empty());
-    assert!(engine.messages("ses_test").is_empty());
+    let remaining = durable_ids(&engine, "ses_test");
+    assert_eq!(remaining.len(), 8);
+    assert!(!remaining.iter().any(|id| id == "msg_idle"));
+    assert_eq!(engine.messages("ses_test").len(), 8);
 
     // Committing at the first message keeps nothing before it.
     let engine = engine_with_fixture();
     engine.stage_revert("ses_test", "msg_z").unwrap();
     engine.commit_revert("ses_test").unwrap();
     assert!(durable_ids(&engine, "ses_test").is_empty());
+    assert!(engine.messages("ses_test").is_empty());
 }
 
 /// `commit_revert` releases the truncated messages' blob refs
@@ -2139,6 +2142,36 @@ fn revert_commit_releases_blob_refs_of_truncated_messages() {
     assert!(engine.db.refs_for_hash(&cat_keyed).is_empty(), "truncated catalog-id ref released");
 }
 
+/// Info-only metadata updates no longer materialize/retain the transcript:
+/// `switch_model` leaves the RAM entry lazy, reads still see DB rows, and
+/// `load_or_get` (fork/prompt paths) hydrates it on demand.
+#[test]
+fn update_info_keeps_transcript_lazy_and_hydrates_on_demand() {
+    let engine = engine_with_fixture();
+    engine
+        .switch_model("ses_test", serde_json::json!({"id": "m1", "providerID": "p1"}))
+        .unwrap();
+    {
+        let guard = engine.sessions.lock().unwrap();
+        let state = guard.get("ses_test").expect("info entry created");
+        assert!(!state.messages_loaded);
+        assert!(state.messages.is_empty());
+    }
+    assert_eq!(ids(&engine.messages("ses_test")).len(), 9);
+    {
+        let guard = engine.sessions.lock().unwrap();
+        assert!(!guard.get("ses_test").unwrap().messages_loaded, "read stays lazy");
+    }
+    let (_, loaded) = engine.load_or_get("ses_test").unwrap();
+    assert_eq!(loaded.len(), 9);
+    {
+        let guard = engine.sessions.lock().unwrap();
+        let state = guard.get("ses_test").unwrap();
+        assert!(state.messages_loaded);
+        assert_eq!(state.messages.len(), 9);
+    }
+}
+
 /// Commit edge cases: nothing staged is an idempotent no-op (204), unknown
 /// session is NotFound, and a staged boundary that no longer exists is an
 /// internal defect (state left untouched, never a typed MessageNotFound 404).
@@ -2174,7 +2207,10 @@ fn revert_commit_errors_leave_state_untouched() {
         .messages
         .retain(|m| m.get("id").and_then(|v| v.as_str()) != Some("msg_b"));
     let err = engine.commit_revert("ses_test").unwrap_err();
-    assert!(matches!(&err, SessionError::RevertBoundaryMissing(mid) if mid == "msg_b"), "err={err:?}");
+    assert!(
+        matches!(&err, SessionError::RevertBoundaryMissing(mid) if mid == "msg_b"),
+        "err={err:?}"
+    );
     assert_eq!(durable_ids(&engine, "ses_test").len(), 8);
     assert_eq!(
         engine.get("ses_test").unwrap()["revert"],

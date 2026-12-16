@@ -854,3 +854,27 @@ substitution, client-MCP attach stack, VT query reply forwarding,
 modern MCP listen auto-relist, workerd workspace idle alarm wiring,
 shared urandom handle and pointer-cached interning. Full parity
 evidence: `cargo test` 1856 pass, upstream A 64/64, B 42/42, C 82/82.
+
+## R91 addendum — 2026-12-16 (post commit `27ac4e8` + lazy transcripts/scheduler)
+
+Canonical `scripts/bench-release.sh` on the release binary built with
+`CARGO_BUILD_JOBS=2 nice` (sha `a542bc42…`, 29,277,872 B). Host was
+non-quiet: load average 4.4–4.8 with a game/Steam compatibility process at
+~194% CPU, so latency figures are not comparable to the quiet-host R84
+row above and are recorded only as raw evidence:
+
+| Metric | Run 1 (port 14621) | Run 2 (`--skip-build`, 14622) | Run 3 (14623) |
+|---|---:|---:|---:|
+| Startup → first `/api/info` (50 ms poll) | 129.221 ms | 128.142 ms | 126.749 ms |
+| Idle RSS pre-refresh (0.2 s) | 30,568 KiB | 29,912 KiB | 30,660 KiB |
+| `/api/model` avg / p95 (n=100) | 0.763 / 1.038 ms | 0.849 / 1.257 ms | 0.689 / 1.130 ms |
+| `/api/info` avg / p95 (n=100) | 0.522 / 0.702 ms | 0.427 / 0.599 ms | 0.383 / 0.608 ms |
+
+The changes in R91 target loaded-session hot paths and idle background churn,
+not idle `/api/info`/`/api/model`: bounded SQL pagination for
+`/api/session/{id}/message`, id-diff prompt context, lazy transcripts for
+metadata-only sessions (`update_info` no longer loads/retains messages),
+builtin-origin CORS config-scan skip, and automation scheduler lease/sync
+throttling (≈0.7 vs 6.7 idle lease commits/s). Pre-refresh idle RSS stayed in
+the ~30 MiB band (the live fallback catalog still dominates). Re-run on a
+quiet host for comparable startup/latency numbers.

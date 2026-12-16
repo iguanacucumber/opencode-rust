@@ -1550,6 +1550,76 @@ fn automation_leader_owner() -> &'static str {
     OWNER.get_or_init(|| crate::types::gen_id("lead"))
 }
 
+/// Per-Db leader lease expiry cache (`(db_ptr, expires_ms)`): the background
+/// tick runs every 150ms, but the 1.5s lease only needs renewing near expiry
+/// (0.7 DB commits/s instead of 6.7), and a follower only needs to re-read
+/// the shared store every ~500ms.
+static LEADER_LEASES: Mutex<Vec<(usize, i64)>> = Mutex::new(Vec::new());
+static FOLLOWER_SYNCS: Mutex<Vec<(usize, i64)>> = Mutex::new(Vec::new());
+static WATCH_RECONCILES: Mutex<Vec<(usize, i64)>> = Mutex::new(Vec::new());
+const LEADER_RENEW_MARGIN_MS: i64 = 100;
+const FOLLOWER_SYNC_INTERVAL_MS: i64 = 500;
+const WATCH_RECONCILE_INTERVAL_MS: i64 = 1_000;
+
+fn db_cache_key(db: &crate::storage::Db) -> usize {
+    db as *const crate::storage::Db as usize
+}
+
+fn claim_automation_leader_cached(db: &crate::storage::Db, owner: &str, now: i64) -> bool {
+    let key = db_cache_key(db);
+    {
+        let leases = LEADER_LEASES.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(&(_, expires)) = leases.iter().find(|(k, _)| *k == key)
+            && now < expires.saturating_sub(LEADER_RENEW_MARGIN_MS)
+        {
+            return true;
+        }
+    }
+    let leader = db
+        .claim_automation_leader(AUTOMATION_LEADER_NAME, owner, AUTOMATION_LEADER_TTL_MS, now)
+        .unwrap_or(false);
+    let mut leases = LEADER_LEASES.lock().unwrap_or_else(|error| error.into_inner());
+    if leader {
+        let expires = now + AUTOMATION_LEADER_TTL_MS;
+        if let Some(entry) = leases.iter_mut().find(|(k, _)| *k == key) {
+            entry.1 = expires;
+        } else {
+            leases.push((key, expires));
+        }
+    } else {
+        leases.retain(|(k, _)| *k != key);
+    }
+    leader
+}
+
+fn follower_sync_due(db: &crate::storage::Db, now: i64) -> bool {
+    let key = db_cache_key(db);
+    let mut syncs = FOLLOWER_SYNCS.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(entry) = syncs.iter_mut().find(|(k, _)| *k == key) {
+        if now >= entry.1 && now - entry.1 < FOLLOWER_SYNC_INTERVAL_MS {
+            return false;
+        }
+        entry.1 = now;
+        return true;
+    }
+    syncs.push((key, now));
+    true
+}
+
+fn watch_reconcile_due(state: &crate::AppState, now: i64) -> bool {
+    let key = db_cache_key(&state.engine.db);
+    let mut reconciles = WATCH_RECONCILES.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(entry) = reconciles.iter_mut().find(|(k, _)| *k == key) {
+        if now >= entry.1 && now - entry.1 < WATCH_RECONCILE_INTERVAL_MS {
+            return false;
+        }
+        entry.1 = now;
+        return true;
+    }
+    reconciles.push((key, now));
+    true
+}
+
 /// Reload automation rows from shared storage (follower reads while another
 /// process owns the scheduler lease).
 fn sync_automations_from_db(db: &crate::storage::Db) {
@@ -1563,13 +1633,11 @@ fn sync_automations_from_db(db: &crate::storage::Db) {
 pub(crate) async fn tick_automations(s: &crate::AppState) {
     let now_lease = crate::types::now_ms();
     let owner = automation_leader_owner();
-    let leader = s
-        .engine
-        .db
-        .claim_automation_leader(AUTOMATION_LEADER_NAME, owner, AUTOMATION_LEADER_TTL_MS, now_lease)
-        .unwrap_or(false);
+    let leader = claim_automation_leader_cached(&s.engine.db, owner, now_lease);
     if !leader {
-        sync_automations_from_db(&s.engine.db);
+        if follower_sync_due(&s.engine.db, now_lease) {
+            sync_automations_from_db(&s.engine.db);
+        }
         return;
     }
     // The global tick lock only serializes selection/claim plus the cheap
@@ -1658,7 +1726,9 @@ pub(crate) async fn tick_automations(s: &crate::AppState) {
             }
         });
     }
-    reconcile_automation_event_watches(s).await;
+    if watch_reconcile_due(s, now_lease) {
+        reconcile_automation_event_watches(s).await;
+    }
 }
 
 /// Spawns the background automation scheduler. Wakes on a bounded interval,
@@ -2311,6 +2381,7 @@ pub(crate) async fn automation_list(State(s): State<crate::AppState>, Query(q): 
             return automation_forbidden(AUTOMATIONS_DISABLED_MSG).into_response();
         }
     }
+    let mut enabled_by_dir: HashMap<String, bool> = HashMap::new();
     let data: Vec<Value> = lock_automations()
         .iter()
         .filter(|e| {
@@ -2324,8 +2395,8 @@ pub(crate) async fn automation_list(State(s): State<crate::AppState>, Query(q): 
                     return false;
                 }
             }
-            let row_dir = e.get("directory").and_then(|v| v.as_str()).unwrap_or("");
-            automations_enabled(row_dir)
+            let row_dir = e.get("directory").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            *enabled_by_dir.entry(row_dir.clone()).or_insert_with(|| automations_enabled(&row_dir))
         })
         .map(automation_info)
         .collect();

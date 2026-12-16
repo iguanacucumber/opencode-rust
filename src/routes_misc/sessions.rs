@@ -928,11 +928,21 @@ pub(crate) async fn session_skill_activate(
     let loaded_messages = s.engine.messages(&id);
     {
         let mut guard = s.engine.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        guard.entry(id.clone()).or_insert_with(|| crate::session::SessionState {
-            info: info.clone(),
-            messages: loaded_messages,
-        });
+        if !guard.contains_key(&id) {
+            guard.insert(
+                id.clone(),
+                crate::session::SessionState {
+                    info: info.clone(),
+                    messages: loaded_messages.clone(),
+                    messages_loaded: true,
+                },
+            );
+        }
         if let Some(sess) = guard.get_mut(&id) {
+            if !sess.messages_loaded {
+                sess.messages = loaded_messages;
+                sess.messages_loaded = true;
+            }
             sess.messages.push(msg.clone());
         }
     }
