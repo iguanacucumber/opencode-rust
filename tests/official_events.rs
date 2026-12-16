@@ -2131,6 +2131,76 @@ fn stored_state_seam_reports_blob_and_stored_files() {
     );
 }
 
+/// Round 49: Rust-owned session-instance seam state
+/// (`session-instances.test.ts`): explicit session id honored on create,
+/// seam-inserted permission exact-shape list + foreign 404 + reply 204,
+/// execution turn visible in messages, command item visible in inbox.
+#[test]
+fn session_instance_override_seam_permission_execution_command() {
+    let server = start_server_with_env(&[("OPENCODE_RUST_TEST_SEAMS", "1")]);
+
+    let created = post_json(server.port, "/api/session", r#"{"id":"ses_instance_first","title":"instance_first"}"#);
+    assert_eq!(created.status, 200, "create with id body: {}", created.body);
+    assert_contains(&created.body, "\"id\":\"ses_instance_first\"", "explicit session id honored");
+    let other = post_json(server.port, "/api/session", r#"{"id":"ses_instance_second"}"#);
+    assert_eq!(other.status, 200, "create second body: {}", other.body);
+
+    let seam = post_json(
+        server.port,
+        "/__rust_shim/session_instance_override",
+        r#"{"mode":"permission","permission":{"id":"per_instance_1","sessionID":"ses_instance_first","action":"instance-test","resources":["instance_first"],"message":"instance_first"}}"#,
+    );
+    assert_eq!(seam.status, 204, "permission seam body: {}", seam.body);
+    let list = http_request(server.port, "GET", "/api/session/ses_instance_first/permission", None);
+    assert_eq!(list.status, 200, "permission list body: {}", list.body);
+    assert_contains(
+        &list.body,
+        r#"{"data":[{"action":"instance-test","id":"per_instance_1","message":"instance_first","resources":["instance_first"],"sessionID":"ses_instance_first"}]}"#,
+        "permission exact-shape list",
+    );
+    let foreign = http_request(server.port, "GET", "/api/session/ses_instance_second/permission/per_instance_1", None);
+    assert_eq!(foreign.status, 404, "foreign permission body: {}", foreign.body);
+    let reply = post_json(server.port, "/api/session/ses_instance_first/permission/per_instance_1/reply", r#"{"decision":"once"}"#);
+    assert_eq!(reply.status, 204, "permission reply body: {}", reply.body);
+    let drained = http_request(server.port, "GET", "/api/session/ses_instance_first/permission", None);
+    assert_contains(&drained.body, "\"data\":[]", "permission drained after reply");
+
+    let seam = post_json(
+        server.port,
+        "/__rust_shim/session_instance_override",
+        r#"{"mode":"execution","sessionID":"ses_instance_first","user":{"id":"msg_inst_user_1","text":"run"},"assistant":{"id":"msg_inst_asst_1","text":"done","tool":{"name":"instance_first","output":"ses_instance_first"}},"agent":"build","model":{"providerID":"test","id":"instance-model"}}"#,
+    );
+    assert_eq!(seam.status, 204, "execution seam body: {}", seam.body);
+    let messages = http_request(server.port, "GET", "/api/session/ses_instance_first/message", None);
+    assert_eq!(messages.status, 200, "messages body: {}", messages.body);
+    assert_contains(&messages.body, "instance_first", "execution tool recorded");
+    assert_contains(&messages.body, "\"type\":\"assistant\"", "execution assistant type");
+
+    let seam = post_json(
+        server.port,
+        "/__rust_shim/session_instance_override",
+        r#"{"mode":"command","sessionID":"ses_instance_first","text":"command instance_first [instance_first]"}"#,
+    );
+    assert_eq!(seam.status, 204, "command seam body: {}", seam.body);
+    let inbox = http_request(server.port, "GET", "/api/session/ses_instance_first/inbox", None);
+    assert_eq!(inbox.status, 200, "inbox body: {}", inbox.body);
+    assert_contains(&inbox.body, "\"type\":\"user\"", "command inbox type");
+    assert_contains(&inbox.body, "command instance_first [instance_first]", "command inbox text");
+
+    let unknown = post_json(
+        server.port,
+        "/__rust_shim/session_instance_override",
+        r#"{"mode":"permission","permission":{"id":"per_x","sessionID":"ses_missing_1","action":"a","resources":[]}}"#,
+    );
+    assert_eq!(unknown.status, 404, "unknown session seam body: {}", unknown.body);
+    let malformed = post_json(
+        server.port,
+        "/__rust_shim/session_instance_override",
+        r#"{"mode":"permission","permission":{"id":"per_x"}}"#,
+    );
+    assert_eq!(malformed.status, 400, "malformed seam body: {}", malformed.body);
+}
+
 /// ACTIVE Round 13. Real-server `session.log` wire slice (upstream
 /// `handlers/session.ts:671-678`): unknown session -> 404
 /// `SessionNotFoundError` JSON pre-stream; created session -> 200

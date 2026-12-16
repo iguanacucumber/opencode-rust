@@ -2097,6 +2097,65 @@ impl Engine {
         self.push_message_checked(session_id, assistant_msg)
     }
 
+    /// Record one turn executed by an injected per-session Instance plugin
+    /// (r49 test seam, `session-instance.test.ts`): canonical user +
+    /// assistant rows; the assistant carries the reported text and, when
+    /// present, one completed tool part. Unknown session ->
+    /// [`SessionError::NotFound`].
+    pub fn record_instance_turn(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        user_text: &str,
+        assistant_id: &str,
+        assistant_text: &str,
+        tool: Option<(&str, &str)>,
+        agent: &str,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Result<(), SessionError> {
+        if self.find_info(session_id).is_none() {
+            return Err(SessionError::NotFound(session_id.to_string()));
+        }
+        let now = now_ms();
+        let user_msg = serde_json::json!({
+            "id": user_id, "sessionID": session_id, "role": "user",
+            "type": "user", "text": user_text,
+            "agent": agent, "model": {"id": model_id, "providerID": provider_id},
+            "content": [{"type": "text", "text": user_text}],
+            "time": {"created": now}
+        });
+        self.push_message_checked(session_id, user_msg)?;
+        if assistant_id.is_empty() {
+            return Ok(());
+        }
+        let mut content = vec![serde_json::json!({"type": "text", "text": assistant_text})];
+        if let Some((tool_name, tool_output)) = tool {
+            content.push(serde_json::json!({
+                "type": "tool",
+                "tool": tool_name,
+                "state": {"status": "completed", "input": {}, "output": tool_output}
+            }));
+        }
+        let empty_usage = serde_json::json!({});
+        let assistant_msg = assistant_message(
+            assistant_id,
+            session_id,
+            agent,
+            provider_id,
+            model_id,
+            "stop",
+            None,
+            content,
+            &empty_usage,
+            now,
+            None,
+            None,
+            None,
+        );
+        self.push_message_checked(session_id, assistant_msg)
+    }
+
     /// Merge this session's persisted pending inbox items
     /// (`Db::list_inbox`) into memory: rows not yet in memory are
     /// appended, rows already present refresh their stored fields, and

@@ -92,8 +92,16 @@ pub(crate) fn string_array(value: Option<&Value>) -> Option<Vec<String>> {
     arr.iter().map(|v| v.as_str().map(str::to_owned)).collect()
 }
 
+pub(crate) fn permission_wire(entry: &Value) -> Value {
+    let mut c = entry.clone();
+    if let Some(o) = c.as_object_mut() {
+        o.remove("__instance");
+    }
+    c
+}
+
 pub(crate) async fn permission_request_list(State(s): State<crate::AppState>) -> Json<Value> {
-    let data = lock_permission_requests().clone();
+    let data: Vec<Value> = lock_permission_requests().iter().map(permission_wire).collect();
     Json(located(&s.directory, json!(data)))
 }
 
@@ -198,8 +206,8 @@ pub(crate) async fn permission_list_for_session(
     let guard = lock_permission_requests();
     let data: Vec<Value> = guard
         .iter()
-        .filter(|e| e.get("sessionID").and_then(|v| v.as_str()) == Some(session_id.as_str()))
-        .cloned()
+        .filter(|e| e.get("sessionID").and_then(|v| v.as_str()) == Some(session_id.as_str()) && crate::routes_misc::instance_matches(e, &session_id))
+        .map(permission_wire)
         .collect();
     Json(json!({"data": data})).into_response()
 }
@@ -210,11 +218,12 @@ pub(crate) async fn permission_get(Path((session_id, request_id)): Path<(String,
         .iter()
         .find(|e| {
             e.get("id").and_then(|v| v.as_str()) == Some(request_id.as_str())
-                && e.get("sessionID").and_then(|v| v.as_str()) == Some(session_id.as_str())
+                && e.get("sessionID").and_then(Value::as_str) == Some(session_id.as_str())
+                && crate::routes_misc::instance_matches(e, &session_id)
         })
         .cloned();
     match found {
-        Some(entry) => Json(json!({"data": entry})).into_response(),
+        Some(entry) => Json(json!({"data": permission_wire(&entry)})).into_response(),
         None => permission_not_found(&request_id).into_response(),
     }
 }
@@ -249,7 +258,8 @@ pub(crate) async fn permission_reply(
         let mut guard = lock_permission_requests();
         let index = guard.iter().position(|e| {
             e.get("id").and_then(|v| v.as_str()) == Some(request_id.as_str())
-                && e.get("sessionID").and_then(|v| v.as_str()) == Some(session_id.as_str())
+                && e.get("sessionID").and_then(Value::as_str) == Some(session_id.as_str())
+                && crate::routes_misc::instance_matches(e, &session_id)
         });
         index.map(|i| guard.remove(i))
     };

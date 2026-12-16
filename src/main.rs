@@ -704,7 +704,14 @@ async fn create_session(State(s): State<AppState>, body: Option<Json<Value>>) ->
         metadata: b.get("metadata").cloned(),
         permissions: b.get("permissions").cloned(),
     };
-    match s.engine.create_session_with(input) {
+    // Upstream CreateInput.id is honored (session-instances.test.ts seeds
+    // deterministic ids); absent/empty keeps generated ids.
+    let explicit_id = b
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    match s.engine.create_session_with_id(explicit_id, input) {
         Ok(info) => {
             if let Some(parent_id) = info.get("parentID").and_then(|v| v.as_str()).map(str::to_owned) {
                 crate::job::start_subagent(&s.engine, &s.jobs, &s.bus, &parent_id, &info);

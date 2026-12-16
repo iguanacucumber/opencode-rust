@@ -47,8 +47,19 @@ pub(crate) fn form_info(e: &Value) -> Value {
     let mut c = e.clone();
     if let Some(o) = c.as_object_mut() {
         o.remove("state");
+        o.remove("__instance");
     }
     c
+}
+
+/// Per-instance partitioning (r49 seam): entries created inside an
+/// instance carry `__instance` (creator session); absent = owned by their
+/// sessionID (native HTTP creates).
+pub(crate) fn instance_matches(entry: &Value, sid: &str) -> bool {
+    entry
+        .get("__instance")
+        .and_then(Value::as_str)
+        .is_none_or(|instance| instance == sid)
 }
 
 pub(crate) fn form_is_pending(e: &Value) -> bool {
@@ -58,7 +69,7 @@ pub(crate) fn form_is_pending(e: &Value) -> bool {
 pub(crate) fn find_owned_form(session_id: &str, form_id: &str) -> Option<Value> {
     lock_forms()
         .iter()
-        .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(form_id) && e.get("sessionID").and_then(|v| v.as_str()) == Some(session_id))
+        .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(form_id) && e.get("sessionID").and_then(|v| v.as_str()) == Some(session_id) && instance_matches(e, session_id))
         .cloned()
 }
 
@@ -277,7 +288,7 @@ pub(crate) async fn session_forms(
     }
     let data: Vec<Value> = lock_forms()
         .iter()
-        .filter(|e| form_is_pending(e) && e.get("sessionID").and_then(|v| v.as_str()) == Some(sid.as_str()))
+        .filter(|e| form_is_pending(e) && e.get("sessionID").and_then(|v| v.as_str()) == Some(sid.as_str()) && instance_matches(e, &sid))
         .map(form_info)
         .collect();
     Json(json!({"data": data})).into_response()
@@ -348,6 +359,12 @@ pub(crate) async fn create_form(State(s): State<crate::AppState>, Path(sid): Pat
             o.insert("metadata".into(), md.clone());
         }
     }
+    if let Some(instance_id) = parsed.get("instanceID").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+        entry
+            .as_object_mut()
+            .expect("form entry object")
+            .insert("__instance".into(), json!(instance_id));
+    }
     let out = form_info(&entry);
     guard.push(entry);
     Json(json!({"data": out})).into_response()
@@ -380,7 +397,7 @@ pub(crate) async fn form_reply(
     };
     let mut guard = lock_forms();
     let Some(entry) = guard.iter_mut().find(|e| {
-        e.get("id").and_then(|v| v.as_str()) == Some(fid.as_str()) && e.get("sessionID").and_then(|v| v.as_str()) == Some(sid.as_str())
+        e.get("id").and_then(|v| v.as_str()) == Some(fid.as_str()) && e.get("sessionID").and_then(|v| v.as_str()) == Some(sid.as_str()) && instance_matches(e, &sid)
     }) else {
         return form_not_found(&fid).into_response();
     };
@@ -407,7 +424,7 @@ pub(crate) async fn form_cancel(
     }
     let mut guard = lock_forms();
     let Some(entry) = guard.iter_mut().find(|e| {
-        e.get("id").and_then(|v| v.as_str()) == Some(fid.as_str()) && e.get("sessionID").and_then(|v| v.as_str()) == Some(sid.as_str())
+        e.get("id").and_then(|v| v.as_str()) == Some(fid.as_str()) && e.get("sessionID").and_then(|v| v.as_str()) == Some(sid.as_str()) && instance_matches(e, &sid)
     }) else {
         return form_not_found(&fid).into_response();
     };

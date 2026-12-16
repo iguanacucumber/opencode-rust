@@ -1382,17 +1382,18 @@
 +})
 --- a/packages/server/src/routes.ts
 +++ b/packages/server/src/routes.ts
-@@ -14,6 +14,9 @@
+@@ -14,6 +14,10 @@
  import { Credential } from "@opencode/core/credential"
  import { EnvSecret } from "@opencode/core/env-secret"
  import { Config } from "@opencode/core/config"
 +import { Flag } from "@opencode/core/flag"
 +import { Location } from "@opencode/core/location"
 +import { Permission } from "@opencode/core/permission"
++import { Form } from "@opencode/core/form"
  import { PermissionSaved } from "@opencode/core/permission/saved"
  import { BrowserTunnelGateway } from "@opencode/core/experimental/browser-tunnel"
  import { PtyTicket } from "@opencode/core/pty/ticket"
-@@ -53,9 +56,10 @@
+@@ -53,9 +57,10 @@
  import { WorkspaceConnector } from "@opencode/core/environment/workspace-connector"
  import { Watcher } from "@opencode/core/filesystem/watcher"
  import { FileWatch } from "@opencode/core/filesystem/file-watch"
@@ -1405,7 +1406,7 @@
  import { Base64 } from "effect/encoding"
  import { Api } from "./api"
  import { ServerAuth } from "./auth"
-@@ -69,6 +73,11 @@
+@@ -69,6 +74,11 @@
  import { ServerPairing } from "./pairing"
  import { RemoteAccess } from "./remote-access"
  import { layer } from "./location"
@@ -1417,7 +1418,7 @@
  import { formLocationLayer } from "./middleware/form-location"
  import { sessionLocationLayer } from "./middleware/session-location"
  import { ServerInfo } from "./server-info"
-@@ -135,11 +144,758 @@
+@@ -135,11 +145,1075 @@
  ] as const
  const applicationServices = LayerNode.group(applicationServiceNodes)
  
@@ -1487,15 +1488,48 @@
 +    "@opencode/ModelsDev",
 +    "@opencode/Watcher",
 +    "@opencode/SessionExecution",
++    "@opencode/AI",
++    "@opencode/SessionRunnerModel",
++    "@opencode/Instance",
 +  ])
 +  let hasExecution = false
++  let hasAI = false
++  let hasRunner = false
++  let hasInstance = false
 +  for (const override of overrides) {
 +    const view = rustShimReplacementView(override)
 +    const name = rustShimNodeName(view?.source)
 +    if (!name || !allowed.has(name)) return false
 +    if (name === "@opencode/SessionExecution") hasExecution = true
++    if (name === "@opencode/AI") hasAI = true
++    if (name === "@opencode/SessionRunnerModel") hasRunner = true
++    if (name === "@opencode/Instance") hasInstance = true
 +  }
-+  return hasExecution
++  return hasExecution || (hasInstance && hasAI && hasRunner)
++}
++
++// `session-instances.test.ts` exact replacement shape (r49): core nodes +
++// AI + SessionRunnerModel + Instance selector. Threaded into
++// `rustShimRoutes` so the TS selector can be built as transport only.
++const sessionInstancesReplacements = (overrides: readonly unknown[]): boolean => {
++  const wanted = new Set([
++    "@opencode/Global",
++    "@opencode/storage/Database",
++    "@opencode/Bus",
++    "@opencode/App",
++    "@opencode/ModelsDev",
++    "@opencode/Watcher",
++    "@opencode/AI",
++    "@opencode/SessionRunnerModel",
++    "@opencode/Instance",
++  ])
++  const seen = new Set<string>()
++  for (const override of overrides) {
++    const name = rustShimNodeName(rustShimReplacementView(override)?.source)
++    if (!name || !wanted.has(name)) return false
++    seen.add(name)
++  }
++  return seen.size === wanted.size
 +}
 +
 +const rustShimRouter = (
@@ -1537,7 +1571,10 @@
 +      }),
 +  }) as never
 +
-+const rustShimRoutes = (options: ServerOptions, shimOpts?: { flagChannel?: boolean }) =>
++const rustShimRoutes = (
++  options: ServerOptions,
++  shimOpts?: { flagChannel?: boolean; sessionInstances?: boolean; replacements?: readonly unknown[] },
++) =>
 +  Layer.effectContext(
 +    Effect.gen(function* () {
 +      const server = yield* Effect.promise(() => import("./fetch"))
@@ -1994,6 +2031,134 @@
 +        onBoot: () => () => undefined,
 +      }
 +      ;(locations as any).__rustShimFake = true
++      // Session-instances transport (r49): build the test's TS Instance
++      // selector once (LayerMap over per-session Instance layers). Plugin
++      // hooks/tools/commands/TestLLM execute in this TS graph; every
++      // HTTP-visible outcome is reported to Rust seams before returning.
++      let tsSelector: any
++      let tsSessionService: any
++      let tsSessionContext: any
++      let tsService: ((sessionID: string, tag: any) => Effect.Effect<any, never, never>) | undefined
++      let instanceService: any
++      if (shimOpts?.sessionInstances) {
++        const instanceReplacement = (shimOpts.replacements ?? []).find(
++          (override) =>
++            rustShimNodeName(rustShimReplacementView(override)?.source) === "@opencode/Instance",
++        )
++        const instanceTarget = rustShimReplacementView(instanceReplacement)?.target
++        if (!instanceTarget) return yield* Effect.die(new Error("session-instances shim: Instance replacement missing"))
++        // Single compile of the Session.node subtree with the test's own
++        // replacements: globals (Database/Bus/App) build once and instance
++        // children borrow them host-style, exactly like the upstream graph.
++        // The selector service and Session service come from this one build.
++        tsSessionContext = yield* Layer.build(
++          LayerNode.compile(LayerNode.group([(Session as any).node, Instance.node]) as never, {
++            replacements: [
++              ...(shimOpts.replacements ?? []),
++              LocationServiceMap.node.replace(Layer.succeed(LocationServiceMap.Service, locations as never)),
++            ] as never,
++          }),
++        )
++        tsSelector = Context.get(tsSessionContext, Instance.Service)
++        tsSessionService = Context.get(tsSessionContext, Session.Service)
++        tsService = (sessionID: string, tag: any) =>
++          tsSelector.provide({ id: sessionID })(tag) as Effect.Effect<any, never, never>
++        const formOwners = new Map<string, string>()
++        const permissionOwners = new Map<string, string>()
++        const formProxyFor = (instanceID: string) => ({
++          create: (input: any) =>
++            Effect.gen(function* () {
++              const sid = String(input.sessionID)
++              const response = yield* Effect.promise(() =>
++                forwardAuthorized(
++                  new Request(`http://opencode.local/api/session/${encodeURIComponent(sid)}/form`, {
++                    method: "POST",
++                    headers: { "content-type": "application/json" },
++                    body: JSON.stringify({
++                      title: input.title,
++                      fields: input.fields,
++                      ...(input.metadata ? { metadata: input.metadata } : {}),
++                      ...(instanceID ? { instanceID } : {}),
++                    }),
++                  }),
++                ),
++              )
++              if (!response.ok) return yield* Effect.die(new Error(`form create failed: ${response.status}`))
++              const payload: any = yield* Effect.promise(() => response.json())
++              const data = payload?.data ?? payload
++              if (typeof data?.id === "string") formOwners.set(data.id, instanceID)
++              return data
++            }),
++          state: (id: any) =>
++            Effect.gen(function* () {
++              const owner = formOwners.get(String(id))
++              if (!owner) return yield* Effect.die(new Error(`form owner unknown: ${String(id)}`))
++              const { ok, payload } = yield* Effect.promise(() =>
++                seamPostJson("/__rust_shim/session_instance_override", {
++                  mode: "form_lookup",
++                  id: String(id),
++                  instanceID: owner,
++                }),
++              )
++              if (!ok) return yield* Effect.die(new Error(`form state lookup failed for ${String(id)}`))
++              return payload?.data?.state ?? payload?.data
++            }),
++        })
++        const permissionProxyFor = (instanceID: string) => ({
++          ask: (input: any) =>
++            Effect.gen(function* () {
++              const sid = String(input.sessionID)
++              const tsPerm: any = yield* tsService!(sid, Permission.Service)
++              const asked: any = yield* tsSelector.provide({ id: sid })(tsPerm.ask(input))
++              const stored: any = yield* tsSelector
++                .provide({ id: sid })(tsPerm.get(input.id))
++                .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
++              const message = typeof stored?.message === "string" ? stored.message : undefined
++              const { ok } = yield* Effect.promise(() =>
++                seamPostJson("/__rust_shim/session_instance_override", {
++                  mode: "permission",
++                  instanceID,
++                  permission: {
++                    id: input.id,
++                    sessionID: sid,
++                    action: input.action,
++                    resources: input.resources,
++                    ...(message ? { message } : {}),
++                  },
++                }),
++              )
++              if (!ok) return yield* Effect.die(new Error("permission seam report failed"))
++              permissionOwners.set(String(input.id), instanceID)
++              return asked
++            }),
++          get: (id: any) =>
++            Effect.gen(function* () {
++              const owner = permissionOwners.get(String(id))
++              if (!owner) return undefined
++              const { ok, payload } = yield* Effect.promise(() =>
++                seamPostJson("/__rust_shim/session_instance_override", {
++                  mode: "permission_lookup",
++                  id: String(id),
++                  instanceID: owner,
++                }),
++              )
++              if (!ok) return undefined
++              return payload?.data ?? payload
++            }),
++        })
++        instanceService = Instance.Service.of({
++          provide: (session: any) => (effect: any) =>
++            Effect.gen(function* () {
++              const instanceCtx: any = yield* tsSelector.provide(session)(Effect.context())
++              const instanceID = String(session?.id ?? "")
++              const merged = instanceCtx.pipe(
++                Context.add(Form.Service, formProxyFor(instanceID) as never),
++                Context.add(Permission.Service, permissionProxyFor(instanceID) as never),
++              )
++              return yield* effect.pipe(Effect.provideContext(merged))
++            }),
++        } as never)
++      }
 +      const pluginContext = {
 +        app: { name: "opencode", version: options.app?.version ?? "unknown", channel: options.app?.channel },
 +        location: { directory, project: { id: directory, directory, canonical: directory } },
@@ -2012,6 +2177,7 @@
 +        },
 +      }
 +      const createdSessionIDs: string[] = []
++      let shimTurnCounter = 0
 +      const sessionService = Session.Service.of({
 +        create: (input: any) =>
 +          Effect.gen(function* () {
@@ -2033,6 +2199,8 @@
 +            if (typeof data?.id === "string") createdSessionIDs.push(data.id)
 +            if (data && typeof data === "object" && !data.location && typeof directory === "string")
 +              data.location = { directory }
++            if (shimOpts?.sessionInstances)
++              yield* tsSessionService.create(input).pipe(Effect.provideContext(tsSessionContext))
 +            return data
 +          }),
 +        ...(shimOpts?.flagChannel
@@ -2092,6 +2260,153 @@
 +                }),
 +            }
 +          : {}),
++        ...(shimOpts?.sessionInstances
++          ? {
++              list: () =>
++                Effect.gen(function* () {
++                  const response = yield* Effect.promise(() =>
++                    forwardAuthorized(new Request("http://opencode.local/api/session")),
++                  )
++                  if (!response.ok) return yield* Effect.fail(new Error(`session list failed: ${response.status}`))
++                  const payload: any = yield* Effect.promise(() => response.json())
++                  const rows = Array.isArray(payload?.data) ? payload.data : []
++                  return {
++                    data: rows.map((row: any) => ({
++                      ...row,
++                      location: row?.location ?? { directory: row?.directory ?? directory },
++                    })),
++                  }
++                }),
++              get: (id: any) =>
++                Effect.gen(function* () {
++                  const response = yield* Effect.promise(() =>
++                    forwardAuthorized(
++                      new Request(`http://opencode.local/api/session/${encodeURIComponent(String(id))}`),
++                    ),
++                  )
++                  if (!response.ok) return yield* Effect.fail(new Error(`session get failed: ${response.status}`))
++                  const payload: any = yield* Effect.promise(() => response.json())
++                  return payload?.data ?? payload
++                }),
++              messages: (input: any) =>
++                Effect.gen(function* () {
++                  const response = yield* Effect.promise(() =>
++                    forwardAuthorized(
++                      new Request(
++                        `http://opencode.local/api/session/${encodeURIComponent(String(input.sessionID))}/message`,
++                      ),
++                    ),
++                  )
++                  if (!response.ok) return yield* Effect.fail(new Error(`session messages failed: ${response.status}`))
++                  const payload: any = yield* Effect.promise(() => response.json())
++                  return Array.isArray(payload?.data) ? payload.data : []
++                }),
++              prompt: (input: any) =>
++                Effect.gen(function* () {
++                  const sid = String(input.sessionID)
++                  const admitted: any = yield* tsSessionService.prompt(input).pipe(Effect.provideContext(tsSessionContext))
++                  const text = admitted?.payload?.text ?? admitted?.text ?? input.text ?? ""
++                  const body: any = { text, resume: false }
++                  if (typeof admitted?.id === "string" && admitted.id) body.id = admitted.id
++                  if (input.agent) body.agent = input.agent
++                  if (input.model) body.model = input.model
++                  if (input.files) body.files = input.files
++                  const response = yield* Effect.promise(() =>
++                    forward(
++                      new Request(`http://opencode.local/api/session/${encodeURIComponent(sid)}/prompt`, {
++                        method: "POST",
++                        headers: { "content-type": "application/json" },
++                        body: JSON.stringify(body),
++                      }),
++                    ),
++                  )
++                  if (!response.ok)
++                    return yield* Effect.die(new Error(`session-instance prompt forward failed: ${response.status}`))
++                  return admitted
++                }),
++              resume: (sessionID: any) =>
++                Effect.gen(function* () {
++                  const sid = String(sessionID)
++                  yield* tsSessionService.resume(sessionID).pipe(Effect.provideContext(tsSessionContext))
++                  const tsMessages: any = yield* tsSessionService
++                    .messages({ sessionID: sid })
++                    .pipe(Effect.provideContext(tsSessionContext))
++                  const rows = Array.isArray(tsMessages) ? tsMessages : Array.isArray(tsMessages?.data) ? tsMessages.data : []
++                  const textOf = (row: any) =>
++                    typeof row?.text === "string"
++                      ? row.text
++                      : Array.isArray(row?.content)
++                        ? row.content.filter((part: any) => part.type === "text").map((part: any) => part.text ?? "").join("")
++                        : ""
++                  const userRow = [...rows].reverse().find((m: any) => m.role === "user" || m.type === "user")
++                  const assistantRow = [...rows].reverse().find((m: any) => m.role === "assistant" || m.type === "assistant")
++                  const toolPart = Array.isArray(assistantRow?.content)
++                    ? assistantRow.content.find((part: any) => part.type === "tool")
++                    : undefined
++                  const toolName = toolPart?.tool ?? toolPart?.name
++                  const toolOutput =
++                    typeof toolPart?.state?.output === "string"
++                      ? toolPart.state.output
++                      : typeof toolPart?.output === "string"
++                        ? toolPart.output
++                        : ""
++                  const { ok } = yield* Effect.promise(() =>
++                    seamPostJson("/__rust_shim/session_instance_override", {
++                      mode: "execution",
++                      sessionID: sid,
++                      user: { id: userRow?.id ?? "", text: textOf(userRow) },
++                      assistant: {
++                        id: assistantRow?.id ?? "",
++                        text: textOf(assistantRow),
++                        ...(toolName ? { tool: { name: String(toolName), output: toolOutput } } : {}),
++                      },
++                      agent: assistantRow?.agent ?? "build",
++                      model: assistantRow?.model ?? { providerID: "provider", id: "model" },
++                    }),
++                  )
++                  if (!ok) return yield* Effect.die(new Error("execution seam report failed"))
++                }),
++              generate: (input: any) =>
++                Effect.gen(function* () {
++                  const sid = String(input.sessionID)
++                  const result: any = yield* tsSessionService.generate(input).pipe(Effect.provideContext(tsSessionContext))
++                  const { ok } = yield* Effect.promise(() =>
++                    seamPostJson("/__rust_shim/session_instance_override", {
++                      mode: "generate",
++                      sessionID: sid,
++                      user: { id: `msg_shim_${++shimTurnCounter}`, text: String(input.prompt ?? "") },
++                      assistant: { id: `msg_shim_${++shimTurnCounter}`, text: String(result?.text ?? "") },
++                    }),
++                  )
++                  if (!ok) return yield* Effect.die(new Error("generate seam report failed"))
++                  return result
++                }),
++              command: (input: any) =>
++                Effect.gen(function* () {
++                  const sid = String(input.sessionID)
++                  const inboxRows = (value: any) => (Array.isArray(value?.data) ? value.data : Array.isArray(value) ? value : [])
++                  const before: any = yield* tsSessionService
++                    .inbox(sid)
++                    .pipe(Effect.provideContext(tsSessionContext), Effect.catchCause(() => Effect.succeed([])))
++                  const beforeRows = inboxRows(before)
++                  yield* tsSessionService.command(input).pipe(Effect.provideContext(tsSessionContext))
++                  const after: any = yield* tsSessionService
++                    .inbox(sid)
++                    .pipe(Effect.provideContext(tsSessionContext), Effect.catchCause(() => Effect.succeed([])))
++                  for (const item of inboxRows(after).slice(beforeRows.length)) {
++                    const text = item?.payload?.text ?? item?.text ?? ""
++                    const { ok } = yield* Effect.promise(() =>
++                      seamPostJson("/__rust_shim/session_instance_override", {
++                        mode: "command",
++                        sessionID: sid,
++                        text: String(text),
++                      }),
++                    )
++                    if (!ok) return yield* Effect.die(new Error("command seam report failed"))
++                  }
++                }),
++            }
++          : {}),
 +        inbox: (sessionID: any) =>
 +          Effect.gen(function* () {
 +            const response = yield* Effect.promise(() =>
@@ -2128,7 +2443,7 @@
 +          }),
 +        all: () => [...storedSdkPlugins.values()],
 +      } as never)
-+      return Context.make(HttpRouter.HttpRouter, rustShimRouter(forward, clientMcpBridge)).pipe(
++      const rootContext = Context.make(HttpRouter.HttpRouter, rustShimRouter(forward, clientMcpBridge)).pipe(
 +        Context.add(CodeModeApi.Service, api),
 +        Context.add(LocationServiceMap.Service, locations as never),
 +        Context.add(SdkPlugins.Service, sdkPlugins as never),
@@ -2156,6 +2471,9 @@
 +        } as never),
 +        Context.add(Session.Service, sessionService as never),
 +      )
++      return shimOpts?.sessionInstances
++        ? rootContext.pipe(Context.add(Instance.Service, instanceService as never))
++        : rootContext
 +    }),
 +  )
 +
@@ -2176,7 +2494,7 @@
    return makeRoutes(options.password ? Option.some(options.password) : Option.none(), options, serviceURLs, overrides)
  }
  
-@@ -155,12 +911,18 @@
+@@ -155,12 +1229,26 @@
    /** @deprecated Pass `Instance.node.replace(instances)` first in `overrides`. Removed in the next minor. */
    instances?: InstanceNode,
  ) {
@@ -2188,14 +2506,22 @@
 -  )
 +  const replacements = instances ? [Instance.node.replace(instances), ...overrides] : overrides
 +  const flagChannel = flagChannelReplacements(replacements)
++  const sessionInstances = sessionInstancesReplacements(replacements)
 +  if (
 +    rustShimRoutesEnabled() &&
 +    !(options as any).fetch &&
 +    !instances &&
-+    (embeddedRoutesRustTranslatable(replacements) || flagChannel)
++    (embeddedRoutesRustTranslatable(replacements) || flagChannel || sessionInstances)
 +  ) {
 +    if (process.env.RUST_SHIM_DEBUG) console.error("[rust-shim] createEmbeddedRoutes forwarded to Rust")
-+    return rustShimRoutes(options as ServerOptions, flagChannel ? { flagChannel: true } : undefined)
++    return rustShimRoutes(
++      options as ServerOptions,
++      flagChannel
++        ? { flagChannel: true }
++        : sessionInstances
++          ? { sessionInstances: true, replacements }
++          : undefined,
++    )
 +  }
 +  return makeRoutes(Option.none(), options, () => [], replacements)
  }
