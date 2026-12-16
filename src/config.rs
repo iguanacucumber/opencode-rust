@@ -2957,8 +2957,54 @@ fn frontmatter_value<'a>(fm: &'a BTreeMap<String, String>, key: &str) -> Option<
         .or_else(|| fm.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str()))
 }
 
-/// Built-in agents, matching the shapes served by `main.rs`.
+fn default_agent_permissions() -> Vec<Value> {
+    crate::permission_policy::default_agent_rules()
+        .iter()
+        .map(crate::permission_policy::Rule::to_value)
+        .collect()
+}
+
+fn expand_rule_values(values: Vec<Value>, home: Option<&str>) -> Vec<Value> {
+    let parsed = crate::permission_policy::parse_ruleset(Some(&Value::Array(values)));
+    crate::permission_policy::expand_home_rules(parsed, home)
+        .iter()
+        .map(crate::permission_policy::Rule::to_value)
+        .collect()
+}
+
+/// Config-level `permissions` rules applied to every agent (upstream
+/// `ConfigAgentPlugin`: normalized rule arrays plus legacy V1 `permission`).
+fn configured_agent_permissions(raw: &Value, home: Option<&str>) -> Vec<Value> {
+    let mut rules: Vec<Value> = Vec::new();
+    if let Some(permissions) = raw.get("permissions").and_then(Value::as_array) {
+        rules.extend(native_permission_rules(&Value::Array(permissions.clone())));
+    }
+    if let Some(permission) = raw.get("permission") {
+        if permission.is_array() {
+            rules.extend(native_permission_rules(permission));
+        } else {
+            rules.extend(legacy_permission_rules(permission));
+        }
+    }
+    expand_rule_values(rules, home)
+}
+
+/// Built-in agents, matching upstream `Agent.Info.default` permissions:
+/// allow everything except reading `.env` files (`*.env.example` allowed).
 fn builtin_agents() -> Vec<Value> {
+    let mut build_permissions = default_agent_permissions();
+    build_permissions.push(permission_rule("question", "*", "allow"));
+    let mut plan_permissions = default_agent_permissions();
+    plan_permissions.push(permission_rule("question", "*", "allow"));
+    plan_permissions.push(permission_rule("edit", "*", "deny"));
+    let plan_dir = home_dir().unwrap_or_else(|| PathBuf::from(".opencode"));
+    let plan_dir = if home_dir().is_some() {
+        plan_dir.join(".opencode").join("plan")
+    } else {
+        plan_dir.join("plan")
+    };
+    let plan_allow = format!("{}/*", plan_dir.to_string_lossy().trim_end_matches(['/', '\\']));
+    plan_permissions.push(permission_rule("edit", &plan_allow, "allow"));
     vec![
         json!({
             "id": "build",
@@ -2966,7 +3012,7 @@ fn builtin_agents() -> Vec<Value> {
             "description": "The default agent. Executes tools based on configured permissions.",
             "mode": "primary",
             "hidden": false,
-            "permissions": [{"action": "*", "resource": "*", "effect": "allow"}]
+            "permissions": build_permissions
         }),
         json!({
             "id": "plan",
@@ -2974,10 +3020,7 @@ fn builtin_agents() -> Vec<Value> {
             "description": "Planning agent (read-only).",
             "mode": "primary",
             "hidden": false,
-            "permissions": [
-                {"action": "*", "resource": "*", "effect": "deny"},
-                {"action": "read", "resource": "*", "effect": "allow"}
-            ]
+            "permissions": plan_permissions
         }),
     ]
 }
@@ -2985,7 +3028,7 @@ fn builtin_agents() -> Vec<Value> {
 /// Scan one agents directory for `*.md` files, sorted by path.
 /// The file stem is the id; frontmatter `description`/`mode` (and optionally
 /// `name`/`hidden`) are used, the markdown body is ignored.
-fn scan_agent_files(dir: &Path) -> Vec<Value> {
+fn scan_agent_files(dir: &Path, permissions: &[Value]) -> Vec<Value> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -3019,7 +3062,7 @@ fn scan_agent_files(dir: &Path) -> Vec<Value> {
                 "description": description,
                 "mode": mode,
                 "hidden": hidden,
-                "permissions": [{"action": "*", "resource": "*", "effect": "allow"}]
+                "permissions": permissions,
             }))
         })
         .collect()
@@ -3039,30 +3082,72 @@ fn upsert_agent(agents: &mut Vec<Value>, agent: Value) {
     agents.push(agent);
 }
 
-/// Discover agents: builtins (`build`, `plan`), overridden by
-/// `$XDG_CONFIG_HOME/opencode/agents/*.md` and then by
+/// Discover agents: builtins (`build`, `plan`) with upstream default
+/// permissions, config-defined agents (defaults + config rules + own rules),
+/// then markdown agents from `$XDG_CONFIG_HOME/opencode/agents/*.md` and
 /// `<directory>/.opencode/agents/*.md` (same-id entries replace earlier ones).
 pub fn discover_agents(directory: &str) -> Vec<Value> {
     let mut agents = builtin_agents();
-    // Config-defined agents (`agents` map, legacy `agent`) + global config
-    // `permissions` rules overlay (upstream: config permissions apply to
-    // every agent on top of its defaults; later rules win).
+    // Config-defined agents (`agents` map) and config `permissions` rules
+    // overlay. Upstream `ConfigAgentPlugin` appends config-level rules to
+    // existing agents before per-agent rules; new agents start from
+    // `Agent.Info.default` so a custom agent without explicit rules allows
+    // tools (apart from `.env` reads).
     let cfg = load(directory);
-    let mut cfg_rules: Vec<Value> = Vec::new();
-    for key in ["permissions", "permission"] {
-        if let Some(arr) = cfg.raw.get(key).and_then(|v| v.as_array()) {
-            cfg_rules.extend(arr.iter().cloned());
+    let home = home_dir().map(|path| path.to_string_lossy().into_owned());
+    let cfg_rules = configured_agent_permissions(&cfg.raw, home.as_deref());
+    if !cfg_rules.is_empty() {
+        for agent in agents.iter_mut() {
+            if let Some(perms) = agent.get_mut("permissions").and_then(Value::as_array_mut) {
+                perms.extend(cfg_rules.iter().cloned());
+            }
         }
     }
     let cfg_agents = cfg.raw.get("agents").and_then(|v| v.as_object()).cloned().unwrap_or_default();
     for (id, def) in &cfg_agents {
+        let own_rules = def
+            .get("permissions")
+            .filter(|value| value.is_array())
+            .map(|value| expand_rule_values(value.as_array().cloned().unwrap_or_default(), home.as_deref()))
+            .unwrap_or_default();
+        let existing = agents
+            .iter()
+            .position(|agent| agent.get("id").and_then(Value::as_str) == Some(id.as_str()));
+        if let Some(pos) = existing {
+            let agent = &mut agents[pos];
+            if let Some(name) = def.get("name").and_then(Value::as_str) {
+                agent["name"] = json!(name);
+            }
+            if let Some(description) = def.get("description").and_then(Value::as_str) {
+                agent["description"] = json!(description);
+            }
+            if let Some(mode) = def.get("mode").and_then(Value::as_str) {
+                agent["mode"] = json!(mode);
+            }
+            if let Some(hidden) = def.get("hidden").and_then(Value::as_bool) {
+                agent["hidden"] = json!(hidden);
+            }
+            if let Some(m) = def.get("model") {
+                agent["model"] = m.clone();
+            }
+            if let Some(sys) = def.get("system") {
+                agent["system"] = sys.clone();
+            }
+            if let Some(perms) = agent.get_mut("permissions").and_then(Value::as_array_mut) {
+                perms.extend(own_rules);
+            }
+            continue;
+        }
+        let mut permissions = default_agent_permissions();
+        permissions.extend(cfg_rules.iter().cloned());
+        permissions.extend(own_rules);
         let mut agent = serde_json::json!({
             "id": id,
             "name": def.get("name").and_then(|v| v.as_str()).unwrap_or(id),
             "description": def.get("description").and_then(|v| v.as_str()).unwrap_or(""),
             "mode": def.get("mode").and_then(|v| v.as_str()).unwrap_or("subagent"),
             "hidden": def.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false),
-            "permissions": def.get("permissions").cloned().unwrap_or(json!([])),
+            "permissions": permissions,
         });
         if let Some(m) = def.get("model") {
             agent["model"] = m.clone();
@@ -3072,23 +3157,12 @@ pub fn discover_agents(directory: &str) -> Vec<Value> {
         }
         upsert_agent(&mut agents, agent);
     }
-    if !cfg_rules.is_empty() {
-        for agent in agents.iter_mut() {
-            let perms = agent.get_mut("permissions").and_then(|v| v.as_array_mut());
-            if let Some(perms) = perms {
-                for rule in &cfg_rules {
-                    // avoid duplicating rules already present verbatim
-                    if !perms.contains(rule) {
-                        perms.push(rule.clone());
-                    }
-                }
-            }
-        }
-    }
-    for agent in scan_agent_files(&config_home().join("opencode").join("agents")) {
+    let mut markdown_permissions = default_agent_permissions();
+    markdown_permissions.extend(cfg_rules);
+    for agent in scan_agent_files(&config_home().join("opencode").join("agents"), &markdown_permissions) {
         upsert_agent(&mut agents, agent);
     }
-    for agent in scan_agent_files(&Path::new(directory).join(".opencode").join("agents")) {
+    for agent in scan_agent_files(&Path::new(directory).join(".opencode").join("agents"), &markdown_permissions) {
         upsert_agent(&mut agents, agent);
     }
     // Agent.Info.request (Provider.Request) is required by the schema:

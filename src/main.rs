@@ -20,6 +20,7 @@ mod oauth_flow;
 mod options;
 mod pairing;
 mod patch_tool;
+mod permission_policy;
 mod plugin_host;
 mod plugin_rpc;
 mod providers;

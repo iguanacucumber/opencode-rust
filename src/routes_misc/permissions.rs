@@ -64,6 +64,22 @@ pub(crate) fn wake_permission_waiter(session_id: &str, request_id: &str, reply: 
     }
 }
 
+/// Saved "Allow always" approvals for `project_id` as permission-policy
+/// rules (upstream `Permission.evaluateInput` `savedPolicy`: project-scoped
+/// rows replayed as `allow` rules through `Policy.fallback`).
+pub(crate) fn saved_permission_rules(project_id: &str) -> Vec<crate::permission_policy::Rule> {
+    let guard = lock_saved_permissions();
+    guard
+        .iter()
+        .filter(|entry| entry.get("projectID").and_then(Value::as_str).unwrap_or("global") == project_id)
+        .filter_map(|entry| {
+            let action = entry.get("action").and_then(Value::as_str)?;
+            let resource = entry.get("resource").and_then(Value::as_str)?;
+            Some(crate::permission_policy::Rule::new(action, resource, "allow"))
+        })
+        .collect()
+}
+
 pub(crate) fn payload_error(message: &str) -> (StatusCode, Json<Value>) {
     (
         StatusCode::BAD_REQUEST,
@@ -273,17 +289,24 @@ pub(crate) async fn permission_reply(
         let action = entry.get("action").and_then(|v| v.as_str()).unwrap_or("").to_owned();
         let save = string_array(entry.get("save")).unwrap_or_default();
         if !action.is_empty() && !save.is_empty() {
+            let session_info = crate::routes_misc::session_lookup(&s.engine, &session_id);
+            let project_id = session_info
+                .as_ref()
+                .and_then(|info| info.get("projectID").and_then(Value::as_str))
+                .unwrap_or("global")
+                .to_string();
             let now = crate::types::now_ms();
             let mut saved = lock_saved_permissions();
             for resource in save {
                 let exists = saved.iter().any(|e| {
-                    e.get("action").and_then(|v| v.as_str()) == Some(action.as_str())
+                    e.get("projectID").and_then(Value::as_str).unwrap_or("global") == project_id
+                        && e.get("action").and_then(|v| v.as_str()) == Some(action.as_str())
                         && e.get("resource").and_then(|v| v.as_str()) == Some(resource.as_str())
                 });
                 if !exists {
                     saved.push(json!({
                         "id": crate::types::gen_id("psv"),
-                        "projectID": "global",
+                        "projectID": project_id,
                         "action": action.clone(),
                         "resource": resource,
                         "time": {"created": now, "updated": now},
@@ -359,8 +382,14 @@ pub(crate) async fn saved_permission_patch(Path(id): Path<String>, body: axum::b
     let created = guard[index].pointer("/time/created").cloned();
     let new_action = action_patch.clone().unwrap_or(current_action);
     let new_resource = resource_patch.clone().unwrap_or(current_resource);
+    let current_project = guard[index]
+        .get("projectID")
+        .and_then(Value::as_str)
+        .unwrap_or("global")
+        .to_string();
     let conflict = guard.iter().any(|e| {
         e.get("id").and_then(|v| v.as_str()) != Some(id.as_str())
+            && e.get("projectID").and_then(Value::as_str).unwrap_or("global") == current_project
             && e.get("action").and_then(|v| v.as_str()) == Some(new_action.as_str())
             && e.get("resource").and_then(|v| v.as_str()) == Some(new_resource.as_str())
     });
