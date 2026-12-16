@@ -690,6 +690,18 @@ fn subagent_tool_spawns_child_and_delivers_background_result() {
     let parent_id = create_session(&server);
     let (status, body) = post_prompt(&server, &parent_id, "delegate work");
     assert_eq!(status, 200, "prompt body: {body}");
+    wait_until("parent queued subagent request", || !mock.requests().is_empty());
+    let first = mock.request_body(0);
+    let subagent_description = first["tools"]
+        .as_array()
+        .and_then(|tools| tools.iter().find(|tool| tool["function"]["name"] == "subagent"))
+        .and_then(|tool| tool.pointer("/function/description"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        subagent_description.contains("Available subagents:\n- reviewer: Reviewer"),
+        "available subagents appended to description: {subagent_description}"
+    );
 
     let mut child_id = String::new();
     wait_until("parent got subagent tool result", || {
@@ -919,5 +931,81 @@ fn todowrite_hidden_when_flag_off() {
     assert!(
         names.contains(&"question") && names.contains(&"skill"),
         "native tools offered: {names:?}"
+    );
+}
+
+#[test]
+fn patch_tool_applies_multi_file_edit_with_metadata() {
+    let mock = start_mock_provider(vec![
+        tool_call_response(
+            "call_patch",
+            "patch",
+            json!({"patchText": "*** Begin Patch\n*** Add File: nested/created.txt\n+created\n*** Update File: existing.txt\n@@\n-before\n+after\n*** Delete File: obsolete.txt\n*** End Patch"}),
+        ),
+        stop_response("Patched"),
+    ]);
+    let server = start_server(&mock.base_url, json!({}), |dir| {
+        std::fs::write(dir.join("existing.txt"), "before\n").unwrap();
+        std::fs::write(dir.join("obsolete.txt"), "remove\n").unwrap();
+    });
+    let session_id = create_session(&server);
+    let (status, _) = post_prompt(&server, &session_id, "apply patch");
+    assert_eq!(status, 200);
+    wait_until("patch completed", || {
+        let msgs = messages(&server, &session_id);
+        assistant_messages(&msgs).iter().any(|m| m["finish"] == "stop")
+    });
+    let msgs = messages(&server, &session_id);
+    let tool = assistant_messages(&msgs)[0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["type"] == "tool")
+        .expect("patch tool part");
+    assert_eq!(tool["state"]["status"], "completed");
+    assert_eq!(
+        tool["state"]["content"][0]["text"],
+        "Success. Updated the following files:\nA nested/created.txt\nM existing.txt\nD obsolete.txt"
+    );
+    let files = tool["state"]["metadata"]["files"].as_array().expect("metadata files");
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0]["file"], "nested/created.txt");
+    assert_eq!(files[0]["status"], "added");
+    assert_eq!(files[0]["additions"], 1);
+    assert!(files[0]["patch"].as_str().unwrap().contains("+created"));
+    assert_eq!(files[1]["file"], "existing.txt");
+    assert_eq!(files[1]["status"], "modified");
+    assert_eq!(files[1]["additions"], 1);
+    assert_eq!(files[1]["deletions"], 1);
+    assert!(files[1]["patch"].as_str().unwrap().contains("-before\n+after"));
+    assert_eq!(files[2]["file"], "obsolete.txt");
+    assert_eq!(files[2]["status"], "deleted");
+    assert_eq!(files[2]["deletions"], 1);
+    assert_eq!(
+        std::fs::read_to_string(server.directory.join("nested/created.txt")).unwrap(),
+        "created\n"
+    );
+    assert_eq!(std::fs::read_to_string(server.directory.join("existing.txt")).unwrap(), "after\n");
+    assert!(!server.directory.join("obsolete.txt").exists());
+    let first = mock.request_body(0);
+    let names: Vec<&str> = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(names.contains(&"patch"), "patch offered to provider: {names:?}");
+    let second = mock.request_body(1);
+    let tool_message = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("patch result replayed");
+    assert!(
+        tool_message["content"]
+            .as_str()
+            .unwrap()
+            .contains("Success. Updated the following files")
     );
 }

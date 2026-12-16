@@ -122,6 +122,49 @@ pub fn tool_defs() -> Vec<ToolDef> {
             }),
         },
         ToolDef {
+            name: "patch".into(),
+            description: r#"Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:
+
+*** Begin Patch
+[ one or more file sections ]
+*** End Patch
+
+Within that envelope, you get a sequence of file operations.
+You MUST include a header to specify the action you are taking.
+Each operation starts with one of three headers:
+
+*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).
+*** Delete File: <path> - remove an existing file. Nothing follows.
+*** Update File: <path> - patch an existing file in place (optionally with a rename).
+
+Example patch:
+
+```
+*** Begin Patch
+*** Add File: hello.txt
++Hello world
+*** Update File: src/app.py
+*** Move to: src/main.py
+@@ def greet():
+-print("Hi")
++print("Hello, world!")
+*** Delete File: obsolete.txt
+*** End Patch
+```
+
+It is important to remember:
+
+- You must include a header with your intended action (Add/Delete/Update)
+- You must prefix new lines with `+` even when creating a new file"#.into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "patchText": {"type": "string", "description": "The full patch text describing add, update, and delete operations"}
+                },
+                "required": ["patchText"]
+            }),
+        },
+        ToolDef {
             name: "subagent".into(),
             description: "Spawns an agent in a child session to work on the specified task.\nSubagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind=\"subagent\">` message each time the child goes idle, including after later work.\nKeep working on non-overlapping tasks, or briefly tell the user what you launched and end your response. Do not sleep, poll, or proactively check on the child's progress.\nNew child sessions start with fresh context, so include all relevant context and instructions when you don't pass a sessionID.\nPass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run.".into(),
             parameters: serde_json::json!({
@@ -245,7 +288,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
     ]
 }
 
-fn resolve(cwd: &Path, p: &str) -> PathBuf {
+pub(crate) fn resolve(cwd: &Path, p: &str) -> PathBuf {
     let pb = PathBuf::from(p);
     let joined = if pb.is_absolute() { pb } else { cwd.join(pb) };
     // normalize away `.` components so emitted paths stay clean (cwd/./a.rs -> cwd/a.rs)
@@ -307,7 +350,7 @@ fn file_path_arg<'a>(args: &'a Value) -> Option<&'a str> {
 /// for relative input, or relative to the working directory when an
 /// absolute path inside it was given (upstream
 /// `tool-write.test.ts` "Created file successfully: absolute.txt").
-fn resource_name(cwd: &Path, resolved: &Path, given: &str) -> String {
+pub(crate) fn resource_name(cwd: &Path, resolved: &Path, given: &str) -> String {
     if Path::new(given).is_absolute() {
         if let Ok(rel) = resolved.strip_prefix(cwd) {
             return rel.to_string_lossy().replace('\\', "/");
@@ -344,7 +387,7 @@ fn normalize_char(c: char) -> char {
     }
 }
 
-fn normalize_for_match(value: &str) -> String {
+pub(crate) fn normalize_for_match(value: &str) -> String {
     value.chars().map(normalize_char).collect()
 }
 
@@ -1873,7 +1916,7 @@ pub struct ToolPermissionRequest {
 pub fn tool_permission_action(name: &str) -> &str {
     match name {
         "bash" | "shell" => "shell",
-        "write" | "edit" => "edit",
+        "write" | "edit" | "patch" => "edit",
         "list" => "read",
         // Machine tools: the catalog-filter action is the (flattened)
         // effective name, upstream's default for registrations without
@@ -2040,6 +2083,49 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
             Some(agent) => (vec![agent.to_string()], vec![agent.to_string()]),
             None => (Vec::new(), Vec::new()),
         },
+        "patch" => {
+            let Some(patch_text) = non_empty_str_arg(args, "patchText") else {
+                return ToolPermissionRequest {
+                    action,
+                    resources: Vec::new(),
+                    save: Vec::new(),
+                };
+            };
+            let Ok(hunks) = crate::patch_tool::parse(patch_text) else {
+                return ToolPermissionRequest {
+                    action,
+                    resources: Vec::new(),
+                    save: Vec::new(),
+                };
+            };
+            if hunks.is_empty() {
+                return ToolPermissionRequest {
+                    action,
+                    resources: Vec::new(),
+                    save: Vec::new(),
+                };
+            }
+            let mut resources: Vec<String> = Vec::new();
+            let mut push = |given: &str| {
+                let resource = resource_name(cwd, &resolve(cwd, given), given);
+                if !resources.contains(&resource) {
+                    resources.push(resource);
+                }
+            };
+            for hunk in &hunks {
+                match hunk {
+                    crate::patch_tool::Hunk::Add { path, .. } | crate::patch_tool::Hunk::Delete { path } => push(path),
+                    crate::patch_tool::Hunk::Update { path, move_path, .. } => {
+                        push(path);
+                        if let Some(move_path) = move_path {
+                            push(move_path);
+                        }
+                    }
+                }
+            }
+            let save = if resources.is_empty() { Vec::new() } else { vec!["*".to_string()] };
+            return ToolPermissionRequest { action, resources, save };
+        }
         _ => (Vec::new(), Vec::new()),
     };
     ToolPermissionRequest { action, resources, save }
@@ -3535,6 +3621,13 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
             let count = usize_arg(args, "count").unwrap_or(5);
             run_websearch(query, count)
         }
+        "patch" => {
+            let patch_text = str_arg(args, "patchText").unwrap_or("");
+            match crate::patch_tool::apply(cwd, patch_text) {
+                Ok(outcome) => outcome.text,
+                Err(error) => error,
+            }
+        }
         // `machine_list` has no driver RPC behind it (a store read),
         // so the sync dispatcher can serve it directly for non-session
         // callers; the session prompt loop routes every machine tool
@@ -3949,6 +4042,17 @@ mod tests {
             }
         );
         assert_eq!(req("edit", json!({"filePath": "c.txt"})).action, "edit");
+        assert_eq!(
+            req(
+                "patch",
+                json!({"patchText": "*** Begin Patch\n*** Add File: nested/new.txt\n+created\n*** Update File: update.txt\n@@\n-before\n+after\n*** Delete File: remove.txt\n*** End Patch"})
+            ),
+            ToolPermissionRequest {
+                action: "edit".into(),
+                resources: vec!["nested/new.txt".into(), "update.txt".into(), "remove.txt".into()],
+                save: vec!["*".into()]
+            }
+        );
         assert_eq!(
             req("bash", json!({"command": "rm -rf build"})),
             ToolPermissionRequest {

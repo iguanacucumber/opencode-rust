@@ -65,9 +65,6 @@ Date: 2026-12-16. Base commit `4bf6f42`.
 
 ## Remaining
 
-- `patch` native tool and its lark grammar/multi-file hunk application
-  remain unimplemented.
+- `patch` native tool landed in `docs/r95-native-patch.md`.
 - Skill permission versioning for MCP-origin skills (`id@version`
   resources/save) is currently plain `[id]`.
-- Subagent description does not yet append the dynamic "Available
-  subagents" list from the session context hook.
