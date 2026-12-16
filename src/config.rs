@@ -62,6 +62,105 @@ pub fn strip_jsonc(input: &str) -> String {
     out
 }
 
+/// JSON-string-escaped content (no surrounding quotes), matching
+/// `JSON.stringify(value).slice(1, -1)` in upstream `ConfigVariable`.
+fn json_escape_content(value: &str) -> String {
+    let quoted = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+    quoted[1..quoted.len().saturating_sub(1)].to_string()
+}
+
+fn replace_env_templates(text: &str, escape: bool, lookup: &dyn Fn(&str) -> Option<String>) -> String {
+    if !text.contains("{env:") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("{env:") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 5..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let name = &after[..end];
+        let value = lookup(name).unwrap_or_default();
+        if escape {
+            out.push_str(&json_escape_content(&value));
+        } else {
+            out.push_str(&value);
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn substitute_file_references(text: &str, config_dir: &Path) -> String {
+    if !text.contains("{file:") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(rel_start) = text[cursor..].find("{file:") {
+        let start = cursor + rel_start;
+        let after = &text[start + 6..];
+        let Some(rel_end) = after.find('}') else {
+            break;
+        };
+        let end = start + 6 + rel_end + 1;
+        let token = &text[start..end];
+        out.push_str(&text[cursor..start]);
+        let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+        if text[line_start..start].trim_start().starts_with("//") {
+            out.push_str(token);
+        } else {
+            let raw = &after[..rel_end];
+            let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+                std::env::var("HOME").map_or_else(|_| PathBuf::from(raw), |home| PathBuf::from(home).join(rest))
+            } else {
+                config_dir.join(raw)
+            };
+            let content = std::fs::read_to_string(&expanded).unwrap_or_default();
+            out.push_str(&json_escape_content(content.trim()));
+        }
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn config_text_parses(text: &str) -> bool {
+    serde_json::from_str::<Value>(&strip_jsonc(text)).is_ok()
+}
+
+/// Apply upstream `ConfigVariable.substituteEnv`/`substitute`: `{env:NAME}`
+/// and `{file:path}` tokens in config text, preferring raw env values and
+/// retrying with JSON-escaped values only when raw substitution breaks the
+/// JSON/JSONC document.
+fn substitute_config_text_with(text: &str, config_dir: &Path, lookup: &dyn Fn(&str) -> Option<String>) -> String {
+    if !text.contains("{env:") && !text.contains("{file:") {
+        return text.to_string();
+    }
+    if !text.contains("{file:") {
+        let raw = replace_env_templates(text, false, lookup);
+        if config_text_parses(&raw) {
+            return raw;
+        }
+        return replace_env_templates(text, true, lookup);
+    }
+    let raw_env = replace_env_templates(text, false, lookup);
+    let with_files = substitute_file_references(&raw_env, config_dir);
+    if !text.contains("{env:") || config_text_parses(&with_files) {
+        return with_files;
+    }
+    let escaped_env = replace_env_templates(text, true, lookup);
+    substitute_file_references(&escaped_env, config_dir)
+}
+
+pub(crate) fn substitute_config_text(text: &str, config_dir: &Path) -> String {
+    substitute_config_text_with(text, config_dir, &|name| std::env::var(name).ok())
+}
+
 pub fn load(directory: &str) -> LoadedConfig {
     let mut merged = serde_json::json!({});
     // root -> cwd: direct files first, then .opencode files (they override)
@@ -85,6 +184,7 @@ pub fn load(directory: &str) -> LoadedConfig {
     }
     for f in files {
         if let Ok(text) = std::fs::read_to_string(&f) {
+            let text = substitute_config_text(&text, f.parent().unwrap_or_else(|| Path::new(".")));
             if let Ok(v) = serde_json::from_str::<Value>(&strip_jsonc(&text)) {
                 merge(&mut merged, v);
             }
@@ -418,6 +518,7 @@ fn push_config_document(out: &mut Vec<Value>, seen: &mut HashSet<PathBuf>, file:
     let Ok(text) = std::fs::read_to_string(file) else {
         return;
     };
+    let text = substitute_config_text(&text, file.parent().unwrap_or_else(|| Path::new(".")));
     let Ok(parsed) = serde_json::from_str::<Value>(&strip_jsonc(&text)) else {
         return;
     };
@@ -471,6 +572,7 @@ fn push_raw_config_file(out: &mut Vec<Value>, seen: &mut HashSet<PathBuf>, file:
     let Ok(text) = std::fs::read_to_string(file) else {
         return;
     };
+    let text = substitute_config_text(&text, file.parent().unwrap_or_else(|| Path::new(".")));
     let Ok(parsed) = serde_json::from_str::<Value>(&strip_jsonc(&text)) else {
         return;
     };
@@ -3702,6 +3804,74 @@ mod tests {
     }
 
     #[test]
+    fn config_substitution_applies_env_and_file_tokens() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("opencode-rust-substitute-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("token.txt"), "file\n\"token\"\n").unwrap();
+        let missing = format!("~/.opencode-rust-missing-{nanos}/key");
+        let text = format!(
+            r#"{{
+  // Ignored reference: {{file:.}}
+  "username": "user-{{env:OPENCODE_TEST_MISSING}}",
+  "snapshots": {{env:OPENCODE_TEST_FLAG}},
+  "mcp": {{
+    "servers": {{
+      "remote": {{
+        "type": "remote",
+        "url": "https://example.com/mcp",
+        "headers": {{
+          "Authorization": "Bearer {{env:OPENCODE_TEST_MCP_TOKEN}}",
+          "X-Token": "{{file:token.txt}}",
+          "X-Missing": "Bearer {{file:{missing}}}",
+          "X-Folder": "{{file:.}}"
+        }}
+      }}
+    }}
+  }}
+}}"#
+        );
+        let lookup = |name: &str| match name {
+            "OPENCODE_TEST_FLAG" => Some("false".to_string()),
+            "OPENCODE_TEST_MCP_TOKEN" => Some(r#"C:\Users\new\"secret""#.to_string()),
+            _ => None,
+        };
+        let substituted = substitute_config_text_with(&text, &dir, &lookup);
+        assert!(substituted.contains("// Ignored reference: {file:.}"), "file token in line comment preserved");
+        let parsed: Value = serde_json::from_str(&strip_jsonc(&substituted)).expect("substituted JSON parses");
+        assert_eq!(parsed["username"], serde_json::json!("user-"));
+        assert_eq!(parsed["snapshots"], serde_json::json!(false));
+        assert_eq!(
+            parsed["mcp"]["servers"]["remote"]["headers"],
+            serde_json::json!({
+                "Authorization": "Bearer C:\\Users\\new\\\"secret\"",
+                "X-Token": "file\n\"token\"",
+                "X-Missing": "Bearer ",
+                "X-Folder": "",
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_substitution_keeps_raw_env_when_config_parses() {
+        let text = r#"{ "quoted": "{env:QUOTED}", "fragment": {env:FRAGMENT} }"#;
+        let quote = r#"a\"b"#;
+        let lookup = |name: &str| match name {
+            "QUOTED" => Some(quote.to_string()),
+            "FRAGMENT" => Some(r#"{"k":"v"}"#.to_string()),
+            _ => None,
+        };
+        let substituted = substitute_config_text_with(text, Path::new("/"), &lookup);
+        let parsed: Value = serde_json::from_str(&substituted).expect("substituted JSON parses");
+        assert_eq!(parsed["quoted"], serde_json::json!("a\"b"));
+        assert_eq!(parsed["fragment"], serde_json::json!({"k": "v"}));
+    }
+
+    #[test]
     fn parse_frontmatter_reads_key_values_and_ignores_body() {
         let map = parse_frontmatter("---\ndescription: Reviews code: thoroughly\nmode: subagent\n---\n# Body\ndescription: ignored\n");
         assert_eq!(map.len(), 2);
@@ -5019,6 +5189,8 @@ fn cors_origins_in_entries(entries: &[Value]) -> Vec<String> {
         if !info_has_cors {
             if let Some(path) = cfg_str(entry, "path") {
                 if let Ok(text) = std::fs::read_to_string(path) {
+                    let config_dir = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
+                    let text = substitute_config_text(&text, config_dir);
                     if let Ok(parsed) = serde_json::from_str::<Value>(&strip_jsonc(&text)) {
                         origins = config_cors_in(&parsed);
                     }

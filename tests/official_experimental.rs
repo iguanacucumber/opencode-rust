@@ -1728,19 +1728,14 @@ fn options_schema() {
 }
 
 /// A-class file, ported: device/session push CRUD —
-/// `push-routes.test.ts:57-154` (register/list/remove device,
+/// `push-routes.test.ts:57-164` (register/list/remove device,
 /// update phones, session bells, persisted settings). The public
 /// key is a fixed 65-byte uncompressed-point-shaped literal (the
 /// Rust route echoes it verbatim; upstream mints a real ECDH key
-/// client-side). Deliberately excluded upstream assertions, each
-/// currently returning 200 where upstream requires 400 — fix
-/// pointers in `src/routes_misc.rs`: non-https `callbackURL`
-/// (`:72-76`) and non-UUID device id (`:77-81`) in
-/// `push_device_register` (l.7946, presence checks only); a past
-/// bell `until` (`:140-144`) in `parse_bell` (l.7896, no futurity
-/// check); bells for a child session (`:152-153`) in
-/// `push_session_set` / `push_device_session_set` (l.8090 / l.8054,
-/// no parent-session check).
+/// client-side). Includes the upstream rejection assertions: a
+/// non-https `callbackURL` and non-UUID device id are 400, a past
+/// bell `until` is 400, and bells for a child session are 400 on
+/// both the device and shared session routes.
 #[test]
 fn push_device_crud() {
     let server = start_server();
@@ -1768,6 +1763,25 @@ fn push_device_crud() {
     assert_contains(&body, &format!("\"id\":\"{device_id}\""), "push list contains device");
     assert!(!body.contains("/v2/notify"), "push list must not leak the callback URL: {body}");
     assert!(!body.contains(public_key), "push list must not leak the public key: {body}");
+
+    // A non-https callback URL and a non-UUID device id are 400.
+    let bad_callback = register_body.replace("https://relay.example.com", "http://relay.example.com");
+    let (status, body) = http_request_auth(
+        "PUT",
+        server.port,
+        &format!("/api/experimental/push/device/{device_id}"),
+        Some(&bad_callback),
+        Some(AUTH),
+    );
+    assert_eq!(status, 400, "push bad callback URL body: {body}");
+    let (status, body) = http_request_auth(
+        "PUT",
+        server.port,
+        "/api/experimental/push/device/NOT-A-UUID",
+        Some(&register_body),
+        Some(AUTH),
+    );
+    assert_eq!(status, 400, "push bad device id body: {body}");
 
     // Unknown device PATCH is a 404 naming the deviceID.
     let unknown_id = "12345678-1234-1234-1234-123456789abd";
@@ -1872,11 +1886,45 @@ fn push_device_crud() {
     );
     assert_eq!(status, 400, "push bad bell level body: {body}");
 
-    // A parent session may carry a bell (and clear it); the child
-    // session assertions are excluded per the doc comment above.
+    // A past bell `until` is a 400.
+    let (status, body) = http_request_auth(
+        "PUT",
+        server.port,
+        "/api/experimental/push/session/ses_push",
+        Some("{\"level\":\"none\",\"until\":1000}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 400, "push past bell until body: {body}");
+
+    // Ordinary (parent) sessions carry bells; child/subagent sessions
+    // are rejected with 400 on both the device and shared routes.
     let (status, body) = http_request("POST", server.port, "/api/session", Some("{\"title\":\"Parent\"}"));
     assert_eq!(status, 200, "push parent session create body: {body}");
     let parent_id = json_id_with_prefix(&body, "ses_");
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        "/api/session",
+        Some(&format!("{{\"parentID\":\"{parent_id}\",\"title\":\"Child\"}}")),
+    );
+    assert_eq!(status, 200, "push child session create body: {body}");
+    let child_id = json_id_with_prefix(&body, "ses_");
+    let (status, body) = http_request_auth(
+        "PUT",
+        server.port,
+        &format!("/api/experimental/push/device/{device_id}/session/{child_id}"),
+        Some("{\"level\":\"none\"}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 400, "push device child session bell body: {body}");
+    let (status, body) = http_request_auth(
+        "PUT",
+        server.port,
+        &format!("/api/experimental/push/session/{child_id}"),
+        Some("{\"level\":\"none\"}"),
+        Some(AUTH),
+    );
+    assert_eq!(status, 400, "push shared child session bell body: {body}");
     let (status, body) = http_request_auth(
         "PUT",
         server.port,
@@ -1915,6 +1963,11 @@ fn push_device_crud() {
     let (status, body) = http_request_auth("GET", server.port, "/api/experimental/push", None, Some(AUTH));
     assert_eq!(status, 200, "push cleared list body: {body}");
     assert_contains(&body, "\"sessions\":{}", "push cleared shared bells");
+    assert_eq!(
+        body.matches("\"sessions\":{}").count(),
+        2,
+        "push cleared bells on shared and device maps: {body}"
+    );
     assert!(!body.contains("ses_push"), "push cleared bells everywhere: {body}");
 
     for _ in 0..2 {

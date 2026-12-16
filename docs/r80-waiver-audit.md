@@ -40,7 +40,7 @@ Semantics they cover are active in the wire/unit suites.
   fallback and a shadowed attach still relists on `list_changed`.
   Bounded fix: store `Vec<Arc<_>>`, top = last live, refresh tools
   on promotion, ignore list_changed for non-top. Test with two fake
-  hosts.
+  hosts. **Closed in r81** (`docs/r81-config-and-client-mcp.md`).
 - **VT emulator query replies** (`src/pty_ws.rs` `VtFeed`): uses
   `Term<VoidListener>` so DA/DSR replies from the parser are
   discarded instead of forwarded to child stdin. Needs custom
@@ -52,10 +52,10 @@ Semantics they cover are active in the wire/unit suites.
   `list_changed` notifications from modern stdio/HTTP servers do
   not trigger relist. Larger (~200-300 LOC + fake server tests).
 - **Test-only stale exclusions**: `push_device_crud`
-  (`tests/official_experimental.rs:1735-1744`) still omits
+  (`tests/official_experimental.rs:1735-1744`) omitted
   assertions that Rust now implements (non-https callback, bad
-  device id, past `until`, child-session bells). Re-add exact
-  upstream assertions from `push-routes.test.ts:72-81,140-153`.
+  device id, past `until`, child-session bells). Re-added in r81
+  (`docs/r81-config-and-client-mcp.md`).
 
 ## Structural / documented residuals
 
