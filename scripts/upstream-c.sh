@@ -109,6 +109,7 @@ FILES=(
 	handler-policy
 	job
 	machine-workspace-routes
+	persistent-pty-handoff
 	provider
 	remote-access
 	request-tracing
@@ -562,7 +563,7 @@ for f in "${FILES[@]}"; do
 	kill_server
 	rm -f "$TMP/opencode-rust.db" "$TMP/opencode-rust.db-wal" "$TMP/opencode-rust.db-shm"
 	sleep 0.3
-	if [ "$f" = "service-status" ] || [ "$f" = "handler-policy" ] || [ "$f" = "auth" ] || [ "$f" = "request-tracing" ]; then
+	if [ "$f" = "service-status" ] || [ "$f" = "handler-policy" ] || [ "$f" = "auth" ] || [ "$f" = "request-tracing" ] || [ "$f" = "persistent-pty-handoff" ]; then
 		export OPENCODE_RUST_TEST_SEAMS=1
 	else
 		unset OPENCODE_RUST_TEST_SEAMS
@@ -593,6 +594,9 @@ for f in "${FILES[@]}"; do
 	elif [ "$f" = "request-tracing" ]; then
 		run_rc=0
 		nice -n 10 env RUST_SHIM_REQUEST_TRACING=1 RUST_SHIM_PROCESS=1 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
+	elif [ "$f" = "persistent-pty-handoff" ]; then
+		run_rc=0
+		nice -n 10 env RUST_SHIM_PTY_HANDOFF=1 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
 	else
 		run_rc=0
 		nice -n 10 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?

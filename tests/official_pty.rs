@@ -491,6 +491,58 @@ fn vcs_init_then_status_and_branch_shapes() {
     assert_contains(&body, "\"data\":[]", "vcs_branches after init");
 }
 
+/// Round 52: Rust-owned per-instance handoff decisions through the
+/// env-gated `pty_handoff` seam (`persistent-pty-handoff.test.ts`):
+/// leader/follower/cached roles, cap matrix (explicit/null/default by
+/// prepare result), failure reset, shutdown reset.
+#[test]
+fn pty_handoff_seam_decisions() {
+    let server = start_server_with_test_seams();
+    let call = |body: &str| http_post(server.port, "/__rust_shim/pty_handoff", body);
+
+    let (status, _) = call(r#"{"id":"ho_1","op":"make","timeoutKind":"default"}"#);
+    assert_eq!(status, 200, "make default status");
+    let (status, _body) = call(r#"{"id":"ho_1","op":"begin"}"#);
+    assert_eq!(status, 200, "begin status");
+    assert_contains(&_body, "\"role\":\"leader\"", "first begin is leader");
+    let (_, body) = call(r#"{"id":"ho_1","op":"begin"}"#);
+    assert_contains(&body, "\"role\":\"follower\"", "second begin joins flight");
+    let (_, body) = call(r#"{"id":"ho_1","op":"prepared","prepareResult":true}"#);
+    assert_contains(&body, "\"capMs\":1000", "default cap when scripts prepared");
+    assert_contains(&body, "process daemon handoff preparation timed out", "timeout message");
+    let (_, body) = call(r#"{"id":"ho_1","op":"prepared","prepareResult":false}"#);
+    assert_contains(&body, "\"capMs\":null", "uncapped when no scripts prepared");
+    let (_, body) = call(r#"{"id":"ho_1","op":"prepared","prepareResult":null}"#);
+    assert_contains(&body, "\"capMs\":null", "uncapped when prepare void");
+    let (_, body) = call(r#"{"id":"ho_1","op":"complete","outcome":"failure"}"#);
+    assert_contains(&body, "\"inFlight\":false", "failure clears flight");
+    let (_, body) = call(r#"{"id":"ho_1","op":"begin"}"#);
+    assert_contains(&body, "\"role\":\"leader\"", "retry after failure leads again");
+    let (_, body) = call(r#"{"id":"ho_1","op":"complete","outcome":"success"}"#);
+    assert_contains(&body, "\"cached\":true", "success caches");
+    let (_, body) = call(r#"{"id":"ho_1","op":"begin"}"#);
+    assert_contains(&body, "\"role\":\"cached\"", "begin after success is cached");
+    let (_, body) = call(r#"{"id":"ho_1","op":"shutdown"}"#);
+    assert_contains(&body, "\"cached\":false", "shutdown resets cache");
+    let (_, body) = call(r#"{"id":"ho_1","op":"begin"}"#);
+    assert_contains(&body, "\"role\":\"leader\"", "begin after shutdown leads again");
+
+    let (status, _) = call(r#"{"id":"ho_2","op":"make","timeoutKind":"explicit","timeoutMs":10}"#);
+    assert_eq!(status, 200, "make explicit status");
+    let (_, body) = call(r#"{"id":"ho_2","op":"prepared","prepareResult":false}"#);
+    assert_contains(&body, "\"capMs\":10", "explicit cap wins over prepare result");
+
+    let (status, _) = call(r#"{"id":"ho_3","op":"make","timeoutKind":"null"}"#);
+    assert_eq!(status, 200, "make null status");
+    let (_, body) = call(r#"{"id":"ho_3","op":"prepared","prepareResult":true}"#);
+    assert_contains(&body, "\"capMs\":null", "null kind uncapped even with scripts");
+
+    let (status, _) = call(r#"{"id":"ho_missing","op":"begin"}"#);
+    assert_eq!(status, 404, "unknown instance 404");
+    let (status, _) = call(r#"{"op":"begin"}"#);
+    assert_eq!(status, 400, "missing id 400");
+}
+
 /// Round 48: Rust-owned SdkPlugins VCS provider outcomes through the
 /// env-gated `vcs_override` seam (`vcs.test.ts` fake legs): registered
 /// provider without init -> Rust 501 (consume-once, then native 400),

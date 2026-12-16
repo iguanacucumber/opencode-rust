@@ -2905,6 +2905,105 @@
    const ref = `err_${crypto.randomUUID().slice(0, 8)}`
    return Effect.logError("failed to decode session message").pipe(
      Effect.annotateLogs({ ref, sessionID: error.sessionID, messageID: error.messageID }),
+--- a/packages/server/src/handlers/persistent-pty-handoff.ts
++++ b/packages/server/src/handlers/persistent-pty-handoff.ts
+@@ -11,7 +11,7 @@
+  * the Code Mode hook, prepare the daemon's ticket, and answer. Concurrent requests share one run so a client retry does
+  * not prepare a second ticket or save the scripts twice.
+  */
+-export const makePersistentPtyHandoff = Effect.fn("PersistentPtyHandoff.make")(function* (input: {
++const makePersistentPtyHandoffLocal = Effect.fn("PersistentPtyHandoff.make")(function* (input: {
+   readonly pty: Pick<PersistentPty.Interface, "handoff">
+   readonly handoff: ServerHandoff.Interface
+   /**
+@@ -75,3 +75,87 @@
+     shutdown: reset,
+   }
+ })
++
++// ---- Rust shim (test-only, env-gated): seam-owned decisions, sync curl ----
++const shimEnabled = () => process.env.RUST_SHIM_PTY_HANDOFF === "1" && process.env.RUST_SHIM !== "0"
++
++const seamCallSync = (body: Record<string, unknown>): any => {
++  const bun = (globalThis as any).Bun
++  if (!bun?.spawnSync) throw new Error("RUST_SHIM_PTY_HANDOFF=1 requires Bun.spawnSync")
++  const fs = (globalThis as any).process?.getBuiltinModule?.("node:fs") ?? require("node:fs")
++  const os = (globalThis as any).process?.getBuiltinModule?.("node:os") ?? require("node:os")
++  const path = (globalThis as any).process?.getBuiltinModule?.("node:path") ?? require("node:path")
++  const base = (process.env.RUST_TEST_URL ?? "http://127.0.0.1:14301").replace(/\/+$/, "")
++  const bodyFile = path.join(os.tmpdir(), `opencode-rust-pty-handoff-${process.pid}.json`)
++  fs.writeFileSync(bodyFile, JSON.stringify(body))
++  const result = bun.spawnSync(
++    ["curl", "-sS", "-X", "POST", `${base}/__rust_shim/pty_handoff`, "-H", "content-type: application/json", "--data-binary", `@${bodyFile}`],
++    {},
++  )
++  if (result.exitCode !== 0) throw new Error(`pty_handoff seam curl failed: ${result.exitCode}`)
++  return JSON.parse(new TextDecoder().decode(result.stdout))
++}
++
++export const makePersistentPtyHandoff = Effect.fn("PersistentPtyHandoff.make")(function* (input: {
++  readonly pty: Pick<PersistentPty.Interface, "handoff">
++  readonly handoff: ServerHandoff.Interface
++  readonly prepare?: () => Effect.Effect<unknown>
++  readonly discard?: () => Effect.Effect<void>
++  readonly timeout?: Duration.Input | null
++}) {
++  if (!shimEnabled()) return yield* makePersistentPtyHandoffLocal(input)
++  const id = crypto.randomUUID()
++  const timeoutKind = input.timeout === undefined ? "default" : input.timeout === null ? "null" : "explicit"
++  yield* Effect.sync(() =>
++    seamCallSync({
++      id,
++      op: "make",
++      timeoutKind,
++      ...(timeoutKind === "explicit"
++        ? { timeoutMs: Duration.toMillis(Duration.fromInputUnsafe(input.timeout as Duration.Input)) }
++        : {}),
++    }),
++  )
++  let invalidate: Effect.Effect<void> | undefined
++  const reset = Effect.uninterruptible(
++    Effect.gen(function* () {
++      yield* Effect.sync(() => input.handoff.clear())
++      yield* Effect.ignoreCause((input.discard ?? (() => CodeModeTool.discardSaved))())
++      yield* Effect.sync(() => seamCallSync({ id, op: "complete", outcome: "failure" }))
++      yield* Effect.suspend(() => invalidate ?? Effect.void)
++    }),
++  )
++  const run = Effect.gen(function* () {
++    yield* Effect.sync(() => seamCallSync({ id, op: "begin" }))
++    yield* Effect.sync(() => input.handoff.begin())
++    const preparedScripts = yield* (input.prepare ?? (() => CodeModeTool.suspendAll))()
++    const preparedInfo: any = yield* Effect.sync(() =>
++      seamCallSync({
++        id,
++        op: "prepared",
++        prepareResult: preparedScripts === true ? true : preparedScripts === false ? false : null,
++      }),
++    )
++    const capMs = preparedInfo.capMs as number | null
++    const prepared = input.pty.handoff()
++    const withinBudget =
++      capMs === null
++        ? prepared
++        : prepared.pipe(
++            Effect.timeoutOrElse({
++              duration: Duration.millis(capMs),
++              orElse: () =>
++                Effect.fail(new PersistentPty.UnavailableError({ message: preparedInfo.message })),
++            }),
++          )
++    const handoff = yield* withinBudget
++    yield* Effect.sync(() => seamCallSync({ id, op: "complete", outcome: "success" }))
++    return { handoff }
++  }).pipe(Effect.onExit((exit) => (Exit.isFailure(exit) ? reset : Effect.void)))
++  const [handoff, invalidated] = yield* Effect.cachedInvalidateWithTTL(run, ServerHandoff.TTL)
++  invalidate = invalidated
++  return {
++    handoff,
++    shutdown: reset,
++  }
++})
 --- a/packages/server/test/fixture/routes.ts
 +++ b/packages/server/test/fixture/routes.ts
 @@ -1,37 +1,289 @@
