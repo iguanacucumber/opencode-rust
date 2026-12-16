@@ -41,12 +41,12 @@ the C rows carry the r19 C-run. See "Round 19 re-verification" at the end.
 **Round 46 current state (2026-12-15, base `6d8c057`; supersedes
 Round-42 runner counts for current work):** `scripts/official-full.sh`
 `--check` OK (69 embedded = 69 on disk), computed table **50
-runnable-unique, 9 NOT-RUN** (runner mentions A 23 / B 13 / C 25 /
-NOT-RUN 9 = 70 because `model` is in both A and B). Latest full runs,
+runnable-unique, 7 NOT-RUN** (runner mentions A 23 / B 13 / C 27 /
+NOT-RUN 7 = 70 because `model` is in both A and B). Latest full runs,
 exit 0 each: **A 64/64 (23 files)** with `machine-routes` 7/7 Rust-served
 via the process-shim dedicated spawn + real WS link; **B 42/42 (13
 files)** with `integration-policy` now Rust-forwarded via `src/routes.ts`;
-**C 77/77 (25 files)** with `codemode-api`/`provider`/`remote-access` HTTP
+**C 82/82 (27 files)** with `codemode-api`/`provider`/`remote-access` HTTP
 legs Rust-forwarded (`remote-access` third leg upstream TS boot;
 `client-mcp` forced onto upstream TS graph); r48 additionally owns the
 provider pending window in Rust (config providers omitted/404 while a
@@ -76,7 +76,7 @@ by anchored grep over `tests/official_*.rs`: 352
 Upstream runners (recorded ledgers, not re-run this round): **A 57/57
 (22 files)** incl. `persistent-pty` 7 gated (r26), `process` 4 gated
 (joined upstream-a r41; T2/T4 Rust-served, T1/T3 vacuous TS-boot) and
-`browser-tunnel` 2 gated (r42); **B 42/42 (13 files)**; **C 77/77
+`browser-tunnel` 2 gated (r42); **B 42/42 (13 files)**; **C 82/82
 (15 files)**. Method: `scripts/official-full.sh --check` OK (69 embedded
 = 69 on disk) and its computed table — **49 runnable-unique, 20 NOT-RUN**
 (runner mentions A 22 / B 13 / C 15 / NOT-RUN 20 = 70 because `model`
@@ -146,8 +146,8 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `persistent-pty.test.ts` | C (+WS) | 7 pass / 0 fail — PASS (upstream-a gated r26) | `official_pty.rs` (active) | PASS (gated) |
 | `process.test.ts` | C (+WS/SSE) | 4 pass / 0 fail — PASS (upstream-a gated; joined r41, gated evidence r33 — T2/T4 Rust-served, T1/T3 vacuous TS-boot) | `official_security.rs` (active raw-target-guard legs; `official_pty.rs` header context only for this file) | PASS (gated, 2 legs vacuous) |
 | `provider.test.ts` | C | 1 pass / 0 fail — PASS (C-run r48 Rust pending window) | `official_providers.rs` (active shapes + `provider_pending_window_hides_configured_provider`) | PASS (pending window Rust-owned via seam) |
-| `pty-socket.property.test.ts` | C | Not run | `official_pty.rs` (active property leg) + `official_pty_socket.rs` (active, in 12-test suite) | Not run · active mirrors |
-| `pty-socket.test.ts` | C | Not run | `official_pty.rs` (active wire legs) + `official_pty_socket.rs` (active, in 12-test suite) | Not run · active mirrors |
+| `pty-socket.property.test.ts` | C | 1 pass / 0 fail — PASS (C-run r73 Rust pump seam) | `official_pty.rs` + `official_pty_socket.rs` mirrors retained | PASS · Rust-served 300-run property |
+| `pty-socket.test.ts` | C | 4 pass / 0 fail — PASS (C-run r73 Rust pump seam) | `official_pty.rs` + `official_pty_socket.rs` mirrors retained | PASS · Rust-served |
 | `pty-transport.test.ts` | B | 2 pass / 0 fail — PASS (B-run r7-end) | `official_pty.rs` (ignored-only) | PASS · ignored-only port |
 | `push-routes.test.ts` | A | 2 pass / 0 fail — PASS (r3) | `official_experimental.rs` (active stub + ignored) | PASS |
 | `remote-access.test.ts` | C | 3 pass / 0 fail — PASS (C-run r48 Rust seam) | `official_security.rs` (pair-policy + `remote_access_denied_seam_*`) | PASS · all 3 legs Rust-served |
@@ -179,7 +179,7 @@ unchanged from Round-4 tracker (A headline updated here only).
 | `workerd-machine-link.test.ts` | C (+WS) | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `workerd.test.ts` | C | Not run | `official_experimental.rs` (ignored-only) | Not run · ignored-only port |
 | `worktree.test.ts` | C | 6 pass / 0 fail — PASS (C-run r48 Rust plugin-host engine) | `official_pty.rs` (active) + `plugin_host.rs` worktree roundtrip | PASS |
-| **Total** | **A 18 / B 2 / C 49 = 69** | **A (r42): 57 pass / 0 fail (57 tests, 22 files); B: 42 pass / 0 fail (42 tests, 13 files); C: 77 pass / 0 fail (77 tests, 25 files); routes 212/212 registered** | Port tally superseded — see Round-42 summary above (`flag-channel` and `process` now have active ports; full recount not redone this round) | **A fully-pass 22/22; B fully-pass 13/13; C fully-pass 25/25 (upstream-c FILES)** |
+| **Total** | **A 18 / B 2 / C 49 = 69** | **A (r42): 57 pass / 0 fail (57 tests, 22 files); B: 42 pass / 0 fail (42 tests, 13 files); C: 82 pass / 0 fail (82 tests, 27 files); routes 212/212 registered** | Port tally superseded — see Round-42 summary above (`flag-channel` and `process` now have active ports; full recount not redone this round) | **A fully-pass 22/22; B fully-pass 13/13; C fully-pass 27/27 (upstream-c FILES)** |
 
 ## Totals reconciliation (evidence vs brief)
 

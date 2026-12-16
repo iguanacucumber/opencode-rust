@@ -3317,6 +3317,256 @@
 +    shutdown: reset,
 +  }
 +})
+--- a/packages/server/src/handlers/pty-socket.ts
++++ b/packages/server/src/handlers/pty-socket.ts
+@@ -1,12 +1,12 @@
+ import { LocationLifecycle } from "@opencode/core/location-lifecycle"
+-import { Effect, Queue } from "effect"
++import { Cause, Effect, Queue } from "effect"
+ import { Socket } from "effect/socket"
+
+ export type Outbound = string | Uint8Array | Socket.CloseEvent
+
+ // Outbound frames flow through one queue drained by a single writer so replay, live output, and the close
+ // frame keep their order. Either side closing ends the connection normally, and every exit detaches.
+-export function runPtySocket<R>(input: {
++function runPtySocketUpstream<R>(input: {
+   readonly socket: Socket.Socket
+   readonly outbox: Queue.Dequeue<Outbound>
+   readonly onOpen?: Effect.Effect<void, never, R>
+@@ -33,6 +33,232 @@
+   )
+ }
+
++// --- R73 shim adapter (env-gated `RUST_SHIM_PTY_SOCKET=1`): relays
++// the socket operations to the Rust pump seam
++// (`/__rust_shim/pty_socket_pump`); ordering, serialization and
++// the exit taxonomy are Rust-owned, this side only executes
++// commands and reports outcomes. Test-owned closures (onOpen,
++// onMessage, detach, fake-socket latencies) stay TS-side, as with
++// the r52 handoff seam. ---
++type EncodedItem =
++  | { readonly t: "str"; readonly v: string }
++  | { readonly t: "bytes"; readonly v: string }
++  | { readonly t: "close"; readonly code: number; readonly reason: string }
++
++function encodeItem(item: Outbound): EncodedItem {
++  if (item instanceof Socket.CloseEvent) return { t: "close", code: item.code, reason: item.reason }
++  if (typeof item === "string") return { t: "str", v: item }
++  return { t: "bytes", v: Buffer.from(item).toString("base64") }
++}
++
++function decodeItem(item: EncodedItem): string | Uint8Array {
++  if (item.t === "str") return item.v
++  return new Uint8Array(Buffer.from(item.v, "base64"))
++}
++
++function errMessage(error: unknown): string {
++  return error instanceof Error ? error.message : String(error)
++}
++
++function runPtySocketShim<R>(input: {
++  readonly socket: Socket.Socket
++  readonly outbox: Queue.Dequeue<Outbound>
++  readonly onOpen?: Effect.Effect<void, never, R>
++  readonly onMessage: (message: string | Uint8Array) => Effect.Effect<void, never, R>
++  readonly detach: () => void
++}) {
++  const dial = () =>
++    new Promise<any>((resolve, reject) => {
++      const url = process.env.RUST_TEST_URL
++      if (!url) return reject(new Error("RUST_SHIM_PTY_SOCKET requires RUST_TEST_URL"))
++      const ws = new (globalThis as any).WebSocket(url.replace(/^http/, "ws") + "/__rust_shim/pty_socket_pump")
++      ws.binaryType = "arraybuffer"
++      ws.onopen = () => resolve(ws)
++      ws.onerror = () => reject(new Error("pty_socket_pump dial failed"))
++    })
++  return Effect.gen(function* () {
++    let detachDone = false
++    let ws: any
++    let stopped = false
++    const detachOnce = () => {
++      if (detachDone) return
++      detachDone = true
++      input.detach()
++    }
++    const exitCmd = yield* Effect.gen(function* () {
++      // Synchronous prefix (reader + onOpen before any async
++      // boundary) preserves upstream `startImmediately` ordering:
++      // the interrupt unit leg observes `opened` before the fiber
++      // can suspend.
++      const reader = yield* input.socket.reader
++      if (input.onOpen) yield* input.onOpen
++      const writer = yield* input.socket.writer
++      ws = yield* Effect.tryPromise(dial)
++      const socket: any = ws
++      type ExitCmd = { readonly kind: string; readonly tag?: string; readonly message?: string }
++      type Cmd = { readonly cmd: string; readonly item?: EncodedItem }
++      let exitResolve: ((e: ExitCmd) => void) | undefined
++      const exitPromise = new Promise<ExitCmd>((resolve) => {
++        exitResolve = resolve
++      })
++      // Buffered per-kind command queues: Rust may issue a
++      // command while the matching task is busy with the previous
++      // step (e.g. `take` during a latent write); a single-slot
++      // pending map would drop it and wedge the drain forever.
++      const buffered = new Map<string, Cmd[]>()
++      const waiters = new Map<string, ((c: Cmd) => void)[]>()
++      const waitCmd = (kind: string) =>
++        new Promise<Cmd>((resolve) => {
++          const q = buffered.get(kind)
++          if (q && q.length > 0) {
++            resolve(q.shift()!)
++            return
++          }
++          const w = waiters.get(kind) ?? []
++          w.push(resolve)
++          waiters.set(kind, w)
++        })
++      socket.onmessage = (ev: any) => {
++        const data = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data)
++        const msg = JSON.parse(data) as Cmd & ExitCmd
++        if (msg.cmd === "exit") {
++          exitResolve?.(msg)
++          return
++        }
++        const w = waiters.get(msg.cmd)
++        if (w && w.length > 0) {
++          w.shift()!(msg)
++        } else {
++          const q = buffered.get(msg.cmd) ?? []
++          q.push(msg)
++          buffered.set(msg.cmd, q)
++        }
++      }
++      const send = (obj: unknown) => {
++        try {
++          socket.send(JSON.stringify(obj))
++        } catch {
++          // Socket going away; the exit path owns teardown.
++        }
++      }
++      send({ ev: "reader_acquired" })
++      if (input.onOpen) send({ ev: "open_start" })
++      send({ ev: "open_end" })
++      const drain = Effect.gen(function* () {
++        while (!stopped) {
++          yield* Effect.promise(() => waitCmd("take"))
++          if (stopped) break
++          const taken = yield* Effect.exit(Queue.take(input.outbox))
++          if (taken._tag === "Failure") {
++            send({ ev: "take_error", message: errMessage(Cause.squash(taken.cause)) })
++            break
++          }
++          const item = taken.value
++          if (stopped) break
++          send({ ev: "outbound", item: encodeItem(item) })
++          yield* Effect.promise(() => waitCmd("write"))
++          if (stopped) break
++          // Write the locally taken original item (identity
++          // matters to observers); the Rust echo is the ordering
++          // token — Rust queues items FIFO verbatim, so
++          // head-of-queue here is exactly the item commanded.
++          const writeError = yield* Effect.exit(writer.write(item))
++          if (writeError._tag === "Failure") {
++            send({ ev: "write_error", message: errMessage(Cause.squash(writeError.cause)) })
++            break
++          }
++          send({ ev: "write_done" })
++          if (item instanceof Socket.CloseEvent) {
++            send({ ev: "drain_done" })
++            break
++          }
++        }
++      })
++      const read = Effect.gen(function* () {
++        outer: while (!stopped) {
++          yield* Effect.promise(() => waitCmd("pull"))
++          if (stopped) break
++          const pulled = yield* Effect.exit(reader.pull)
++          if (pulled._tag === "Failure") {
++            const cause = pulled.cause
++            const failure = cause._tag === "Fail" ? cause.error : Cause.squash(cause)
++            if (failure !== undefined && Socket.isSocketError(failure) && failure.reason._tag === "SocketCloseError") {
++              send({ ev: "read_closed" })
++            } else {
++              send({ ev: "read_error", message: errMessage(cause) })
++            }
++            break
++          }
++          const batch = pulled.value
++          send({ ev: "batch", messages: batch.map((m) => encodeItem(m)) })
++          for (const _msg of batch) {
++            if (stopped) break outer
++            const dcmd = yield* Effect.promise(() => waitCmd("deliver"))
++            if (stopped) break outer
++            const delivered = yield* Effect.exit(input.onMessage(decodeItem(dcmd.item!)))
++            if (delivered._tag === "Failure") {
++              send({ ev: "deliver_error", message: errMessage(delivered.cause) })
++              break outer
++            }
++            send({ ev: "deliver_done" })
++          }
++        }
++      })
++      yield* Effect.forkChild(drain)
++      yield* Effect.forkChild(read)
++      const exit = yield* Effect.tryPromise(() => exitPromise).pipe(
++        Effect.onInterrupt(() =>
++          Effect.sync(() => {
++            stopped = true
++            send({ ev: "interrupt" })
++          }),
++        ),
++      )
++      stopped = true
++      return exit
++    }).pipe(
++      Effect.ensuring(
++        Effect.sync(() => {
++          detachOnce()
++          try {
++            ws?.close()
++          } catch {}
++        }),
++      ),
++    )
++    if (exitCmd.kind === "void") return
++    if (exitCmd.kind === "die") {
++      if (exitCmd.tag === "SocketReadError") {
++        return yield* Effect.die(
++          new Socket.SocketError({
++            reason: new Socket.SocketReadError({ cause: new Error(exitCmd.message) }),
++          }),
++        )
++      }
++      if (exitCmd.tag === "SocketWriteError") {
++        return yield* Effect.die(
++          new Socket.SocketError({
++            reason: new Socket.SocketWriteError({ cause: new Error(exitCmd.message) }),
++          }),
++        )
++      }
++      return yield* Effect.die(new Error(exitCmd.message))
++    }
++    return yield* Effect.interrupt
++  })
++}
++
++export function runPtySocket<R>(input: {
++  readonly socket: Socket.Socket
++  readonly outbox: Queue.Dequeue<Outbound>
++  readonly onOpen?: Effect.Effect<void, never, R>
++  readonly onMessage: (message: string | Uint8Array) => Effect.Effect<void, never, R>
++  readonly detach: () => void
++}) {
++  if (process.env.RUST_SHIM_PTY_SOCKET === "1") return runPtySocketShim(input)
++  return runPtySocketUpstream(input)
++}
++
+ // A socket borrows its Location for as long as it stays open. Its client reconnects right away when the socket
+ // closes, so it keeps the idle sweep from evicting the Location (eviction would only boot a fresh one). Any other
+ // shutdown (reload, VCS init, debug eviction) closes the socket with 1012, which releases the borrow so the
 --- a/packages/server/test/fixture/routes.ts
 +++ b/packages/server/test/fixture/routes.ts
 @@ -1,37 +1,289 @@

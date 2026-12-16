@@ -748,7 +748,11 @@ pub(crate) async fn shim_artifact_transform(
     if !operations.is_array() {
         return err_status(
             StatusCode::BAD_REQUEST,
-            crate::types::err_body("InvalidRequestError", "operations must be an array", vec![("field", json!("operations"))]),
+            crate::types::err_body(
+                "InvalidRequestError",
+                "operations must be an array",
+                vec![("field", json!("operations"))],
+            ),
         );
     }
     match crate::plugin_host::plugin_artifact_transform_async(&dir, &operations).await {
@@ -888,14 +892,13 @@ pub(crate) async fn shim_voice_override(body: axum::body::Bytes) -> impl IntoRes
         Some("fake_service") => {
             let has_models = parsed.get("models").is_some_and(Value::is_object);
             let has_error = parsed.get("modelsError").is_some_and(Value::is_object);
-            let sessions_ok = parsed
-                .get("sessions")
-                .map(|v| v.is_array())
-                .unwrap_or(true);
+            let sessions_ok = parsed.get("sessions").map(|v| v.is_array()).unwrap_or(true);
             if (!has_models && !has_error) || !sessions_ok {
                 return err_status(
                     StatusCode::BAD_REQUEST,
-                    crate::types::invalid_request("fake_service override requires models object or modelsError object and optional sessions array"),
+                    crate::types::invalid_request(
+                        "fake_service override requires models object or modelsError object and optional sessions array",
+                    ),
                 )
                 .into_response();
             }
@@ -968,15 +971,16 @@ pub(crate) async fn shim_job_override(body: axum::body::Bytes) -> impl IntoRespo
 /// inserts canonical user/assistant rows synchronously before responding,
 /// so the test's next `/diff` read sees the turn. Replaces the shim's
 /// direct `bun:sqlite` writes into the Rust DB file.
-pub(crate) async fn shim_session_diff_execution(
-    State(s): State<crate::AppState>,
-    body: axum::body::Bytes,
-) -> impl IntoResponse {
+pub(crate) async fn shim_session_diff_execution(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
     let invalid = |field: &str| {
         err_status(
             StatusCode::BAD_REQUEST,
-            crate::types::err_body("InvalidRequestError", &format!("{field} is required"), vec![("field", json!(field))]),
+            crate::types::err_body(
+                "InvalidRequestError",
+                &format!("{field} is required"),
+                vec![("field", json!(field))],
+            ),
         )
         .into_response()
     };
@@ -988,7 +992,11 @@ pub(crate) async fn shim_session_diff_execution(
     };
     let user_text = parsed.pointer("/user/text").and_then(Value::as_str).unwrap_or("");
     let step = parsed.get("step").cloned().unwrap_or(Value::Null);
-    let agent = step.get("agent").and_then(Value::as_str).filter(|v| !v.is_empty()).unwrap_or("build");
+    let agent = step
+        .get("agent")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("build");
     let provider_id = step
         .pointer("/model/providerID")
         .and_then(Value::as_str)
@@ -1004,11 +1012,23 @@ pub(crate) async fn shim_session_diff_execution(
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())
         .map(str::to_owned);
-    match s.engine.record_fake_execution_turn(session_id, user_id, user_text, assistant_id.as_deref().unwrap_or(""), agent, provider_id, model_id) {
+    match s.engine.record_fake_execution_turn(
+        session_id,
+        user_id,
+        user_text,
+        assistant_id.as_deref().unwrap_or(""),
+        agent,
+        provider_id,
+        model_id,
+    ) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(crate::session::SessionError::NotFound(id)) => err_status(
             StatusCode::NOT_FOUND,
-            crate::types::err_body("SessionNotFoundError", &format!("Session not found: {id}"), vec![("sessionID", json!(id))]),
+            crate::types::err_body(
+                "SessionNotFoundError",
+                &format!("Session not found: {id}"),
+                vec![("sessionID", json!(id))],
+            ),
         )
         .into_response(),
         Err(crate::session::SessionError::Storage(message)) => {
@@ -1024,13 +1044,7 @@ pub(crate) async fn shim_session_diff_execution(
 /// once by the matching handler (`take_vcs_override`).
 pub(crate) async fn shim_vcs_override(body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
-    let invalid = |message: &str| {
-        err_status(
-            StatusCode::BAD_REQUEST,
-            crate::types::invalid_request(message),
-        )
-        .into_response()
-    };
+    let invalid = |message: &str| err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response();
     match parsed.get("mode").and_then(Value::as_str) {
         Some("init") => {
             if parsed.get("providerID").and_then(Value::as_str).is_none_or(|v| v.is_empty())
@@ -1069,9 +1083,7 @@ pub(crate) async fn shim_vcs_override(body: axum::body::Bytes) -> impl IntoRespo
 /// defects is accepted for logging only and never echoed.
 pub(crate) async fn shim_rpc_override(body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
-    let invalid = |message: &str| {
-        err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response()
-    };
+    let invalid = |message: &str| err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response();
     match parsed.get("mode").and_then(Value::as_str) {
         Some("outcome") => {
             let rpc_id_ok = parsed.get("rpcID").and_then(Value::as_str).is_some_and(|v| !v.is_empty());
@@ -1080,9 +1092,7 @@ pub(crate) async fn shim_rpc_override(body: axum::body::Bytes) -> impl IntoRespo
             if !rpc_id_ok || !method_ok || !matches!(kind, "ok" | "defect" | "invalid_input" | "invalid_output" | "declared_error") {
                 return invalid("outcome override requires rpcID, method, and outcome.kind");
             }
-            if kind == "declared_error"
-                && parsed.pointer("/outcome/type").and_then(Value::as_str).is_none_or(|v| v.is_empty())
-            {
+            if kind == "declared_error" && parsed.pointer("/outcome/type").and_then(Value::as_str).is_none_or(|v| v.is_empty()) {
                 return invalid("declared_error outcome requires type");
             }
             crate::routes_misc::set_rpc_override(Some(parsed));
@@ -1214,22 +1224,27 @@ pub(crate) async fn shim_stored_state(State(s): State<crate::AppState>, body: ax
 /// the shim process (hooks/tools/commands/TestLLM are in-process closures);
 /// Rust owns all HTTP-visible state — pending permissions (exact stored
 /// shape), recorded turns, and command inbox items.
-pub(crate) async fn shim_session_instance_override(
-    State(s): State<crate::AppState>,
-    body: axum::body::Bytes,
-) -> impl IntoResponse {
+pub(crate) async fn shim_session_instance_override(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
     let invalid = |field: &str| {
         err_status(
             StatusCode::BAD_REQUEST,
-            crate::types::err_body("InvalidRequestError", &format!("{field} is required"), vec![("field", json!(field))]),
+            crate::types::err_body(
+                "InvalidRequestError",
+                &format!("{field} is required"),
+                vec![("field", json!(field))],
+            ),
         )
         .into_response()
     };
     let not_found = |id: &str| {
         err_status(
             StatusCode::NOT_FOUND,
-            crate::types::err_body("SessionNotFoundError", &format!("Session not found: {id}"), vec![("sessionID", json!(id))]),
+            crate::types::err_body(
+                "SessionNotFoundError",
+                &format!("Session not found: {id}"),
+                vec![("sessionID", json!(id))],
+            ),
         )
         .into_response()
     };
@@ -1247,7 +1262,10 @@ pub(crate) async fn shim_session_instance_override(
                     .iter()
                     .find(|e| {
                         e.get("id").and_then(Value::as_str) == Some(id)
-                            && e.get("__instance").and_then(Value::as_str).unwrap_or_else(|| e.get("sessionID").and_then(Value::as_str).unwrap_or("")) == instance_id
+                            && e.get("__instance")
+                                .and_then(Value::as_str)
+                                .unwrap_or_else(|| e.get("sessionID").and_then(Value::as_str).unwrap_or(""))
+                                == instance_id
                     })
                     .cloned()
             } else {
@@ -1255,7 +1273,10 @@ pub(crate) async fn shim_session_instance_override(
                     .iter()
                     .find(|e| {
                         e.get("id").and_then(Value::as_str) == Some(id)
-                            && e.get("__instance").and_then(Value::as_str).unwrap_or_else(|| e.get("sessionID").and_then(Value::as_str).unwrap_or("")) == instance_id
+                            && e.get("__instance")
+                                .and_then(Value::as_str)
+                                .unwrap_or_else(|| e.get("sessionID").and_then(Value::as_str).unwrap_or(""))
+                                == instance_id
                     })
                     .cloned()
             };
@@ -1266,11 +1287,7 @@ pub(crate) async fn shim_session_instance_override(
                     }
                     Json(json!({"data": entry})).into_response()
                 }
-                None => err_status(
-                    StatusCode::NOT_FOUND,
-                    json!({"message": format!("not found: {id}")}),
-                )
-                .into_response(),
+                None => err_status(StatusCode::NOT_FOUND, json!({"message": format!("not found: {id}")})).into_response(),
             }
         }
         Some("permission") => {
@@ -1297,7 +1314,10 @@ pub(crate) async fn shim_session_instance_override(
                 "resources": resources,
             });
             if let Some(message) = perm.get("message").and_then(Value::as_str) {
-                entry.as_object_mut().expect("permission entry object").insert("message".to_string(), json!(message));
+                entry
+                    .as_object_mut()
+                    .expect("permission entry object")
+                    .insert("message".to_string(), json!(message));
             }
             let instance_id = parsed
                 .get("instanceID")
@@ -1311,13 +1331,17 @@ pub(crate) async fn shim_session_instance_override(
                     .insert("__instance".to_string(), json!(instance_id));
             }
             let mut guard = crate::routes_misc::lock_permission_requests();
-            if guard.iter().any(|e| {
-                e.get("id").and_then(Value::as_str) == Some(id)
-                    && e.get("sessionID").and_then(Value::as_str) == Some(session_id)
-            }) {
+            if guard
+                .iter()
+                .any(|e| e.get("id").and_then(Value::as_str) == Some(id) && e.get("sessionID").and_then(Value::as_str) == Some(session_id))
+            {
                 return err_status(
                     StatusCode::CONFLICT,
-                    crate::types::err_body("ConflictError", &format!("Permission request already pending: {id}"), vec![("resource", json!(id))]),
+                    crate::types::err_body(
+                        "ConflictError",
+                        &format!("Permission request already pending: {id}"),
+                        vec![("resource", json!(id))],
+                    ),
                 )
                 .into_response();
             }
@@ -1340,7 +1364,11 @@ pub(crate) async fn shim_session_instance_override(
                     assistant.pointer("/tool/output").and_then(Value::as_str).unwrap_or("").to_owned(),
                 )
             });
-            let agent = parsed.get("agent").and_then(Value::as_str).filter(|v| !v.is_empty()).unwrap_or("build");
+            let agent = parsed
+                .get("agent")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("build");
             let provider_id = parsed
                 .pointer("/model/providerID")
                 .and_then(Value::as_str)
@@ -1371,9 +1399,7 @@ pub(crate) async fn shim_session_instance_override(
                 for item in s.engine.list_inbox(session_id) {
                     let item_id = item.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
                     let item_text = item.pointer("/payload/text").and_then(Value::as_str).unwrap_or("");
-                    if !item_id.is_empty()
-                        && (item_id == consumed_user || item_text == consumed_text)
-                    {
+                    if !item_id.is_empty() && (item_id == consumed_user || item_text == consumed_text) {
                         s.engine.cancel_inbox(session_id, &item_id);
                     }
                 }
@@ -1418,18 +1444,14 @@ pub(crate) async fn shim_session_instance_override(
 /// of the server-lifecycle status in `/api/info`.
 pub(crate) async fn shim_service_status(body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
-    let invalid = |message: &str| {
-        err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response()
-    };
+    let invalid = |message: &str| err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response();
     let Some(id) = parsed.get("id").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
         return invalid("id is required");
     };
     let Some(op) = parsed.get("op").and_then(Value::as_str) else {
         return invalid("op is required");
     };
-    let state_of = |handle: &crate::service_status::SharedServiceStatus| {
-        Json(json!({"type": handle.state().as_str()})).into_response()
-    };
+    let state_of = |handle: &crate::service_status::SharedServiceStatus| Json(json!({"type": handle.state().as_str()})).into_response();
     match op {
         "make" => {
             let state = match parsed.get("initial").and_then(Value::as_str) {
@@ -1485,7 +1507,11 @@ pub(crate) async fn shim_service_status(body: axum::body::Bytes) -> impl IntoRes
 pub(crate) async fn shim_handler_policy(body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
     let invalid = |field: &str| {
-        err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(&format!("{field} is required"))).into_response()
+        err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(&format!("{field} is required")),
+        )
+        .into_response()
     };
     match parsed.get("mode").and_then(Value::as_str) {
         Some("missing_session") => {
@@ -1524,9 +1550,7 @@ pub(crate) async fn shim_handler_policy(body: axum::body::Bytes) -> impl IntoRes
 /// fixtures; bodies are never logged.
 pub(crate) async fn shim_auth(body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
-    let invalid = |message: &str| {
-        err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response()
-    };
+    let invalid = |message: &str| err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response();
     let password_of = |value: Option<&Value>| -> Option<String> {
         match value {
             Some(Value::String(s)) => Some(s.clone()),
@@ -1548,8 +1572,7 @@ pub(crate) async fn shim_auth(body: axum::body::Bytes) -> impl IntoResponse {
                 return invalid("authorized requires username, presentedPassword, configUsername");
             };
             let expected = password_of(parsed.get("configPassword")).unwrap_or_default();
-            Json(json!({"result": crate::pairing::authorized(&username, &presented, &config_username, &expected)}))
-                .into_response()
+            Json(json!({"result": crate::pairing::authorized(&username, &presented, &config_username, &expected)})).into_response()
         }
         Some("issue_session") => {
             let Some(now_ms) = parsed.get("nowMs").and_then(Value::as_i64) else {
@@ -1567,10 +1590,7 @@ pub(crate) async fn shim_auth(body: axum::body::Bytes) -> impl IntoResponse {
             Json(json!({"result": crate::pairing::verify_session(&token, &password)})).into_response()
         }
         Some("issue_file_ticket") => {
-            let (Some(path), Some(now_ms)) = (
-                required_str("path"),
-                parsed.get("nowMs").and_then(Value::as_i64),
-            ) else {
+            let (Some(path), Some(now_ms)) = (required_str("path"), parsed.get("nowMs").and_then(Value::as_i64)) else {
                 return invalid("issue_file_ticket requires path and nowMs");
             };
             let password = password_of(parsed.get("configPassword")).unwrap_or_default();
@@ -1589,8 +1609,7 @@ pub(crate) async fn shim_auth(body: axum::body::Bytes) -> impl IntoResponse {
                 return invalid("verify_file_ticket requires ticket, path, and nowMs");
             };
             let password = password_of(parsed.get("configPassword")).unwrap_or_default();
-            let valid = !password.is_empty()
-                && crate::routes_misc::machine_ticket_valid(&ticket, &path, &password, now_ms);
+            let valid = !password.is_empty() && crate::routes_misc::machine_ticket_valid(&ticket, &path, &password, now_ms);
             Json(json!({"result": valid})).into_response()
         }
         Some(other) => invalid(&format!("unknown auth op: {other}")),
@@ -1604,9 +1623,7 @@ pub(crate) async fn shim_auth(body: axum::body::Bytes) -> impl IntoResponse {
 /// Seam failure is loud (fixture dies on non-OK).
 pub(crate) async fn shim_defect(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
-    let invalid = |message: &str| {
-        err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response()
-    };
+    let invalid = |message: &str| err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response();
     if let Some(op) = parsed.get("op").and_then(Value::as_str) {
         return match op {
             "redact_route" => {
@@ -1616,10 +1633,7 @@ pub(crate) async fn shim_defect(State(s): State<crate::AppState>, body: axum::bo
                 ) else {
                     return invalid("redact_route requires method and url");
                 };
-                let (Ok(method), Ok(uri)) = (
-                    axum::http::Method::from_bytes(method.as_bytes()),
-                    url.parse::<axum::http::Uri>(),
-                ) else {
+                let (Ok(method), Ok(uri)) = (axum::http::Method::from_bytes(method.as_bytes()), url.parse::<axum::http::Uri>()) else {
                     return invalid("redact_route method/url malformed");
                 };
                 Json(json!({"route": crate::defect_redacted_route(&method, &uri)})).into_response()
@@ -1655,9 +1669,7 @@ pub(crate) async fn shim_defect(State(s): State<crate::AppState>, body: axum::bo
     };
     match outcome {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(message) => {
-            err_status(StatusCode::INTERNAL_SERVER_ERROR, crate::types::db_error_body(&message)).into_response()
-        }
+        Err(message) => err_status(StatusCode::INTERNAL_SERVER_ERROR, crate::types::db_error_body(&message)).into_response(),
     }
 }
 
@@ -1668,9 +1680,7 @@ pub(crate) async fn shim_defect(State(s): State<crate::AppState>, body: axum::bo
 /// it (continued ⇒ ids match, fresh ⇒ no parent). No ids are minted here.
 pub(crate) async fn shim_request_tracing(body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
-    let invalid = |message: &str| {
-        err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response()
-    };
+    let invalid = |message: &str| err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response();
     if parsed.get("mode").and_then(Value::as_str) != Some("verify") {
         return invalid("request_tracing requires mode verify");
     }
@@ -1741,18 +1751,14 @@ pub(crate) static PTY_HANDOFF_INSTANCES: std::sync::LazyLock<Mutex<HashMap<Strin
 /// production HTTP handoff path (`pty_routes`) is untouched.
 pub(crate) async fn shim_pty_handoff(body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
-    let invalid = |message: &str| {
-        err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response()
-    };
+    let invalid = |message: &str| err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response();
     let Some(id) = parsed.get("id").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
         return invalid("id is required");
     };
     let Some(op) = parsed.get("op").and_then(Value::as_str) else {
         return invalid("op is required");
     };
-    let snapshot = |state: &PtyHandoffSeamState, role: &str| {
-        json!({"role": role, "active": state.active, "cached": state.cached, "inFlight": state.in_flight})
-    };
+    let snapshot = |state: &PtyHandoffSeamState, role: &str| json!({"role": role, "active": state.active, "cached": state.cached, "inFlight": state.in_flight});
     match op {
         "make" => {
             let explicit_cap_ms = match parsed.get("timeoutKind").and_then(Value::as_str) {
@@ -1766,18 +1772,15 @@ pub(crate) async fn shim_pty_handoff(body: axum::body::Bytes) -> impl IntoRespon
                 }
                 _ => return invalid("timeoutKind must be default, explicit, or null"),
             };
-            PTY_HANDOFF_INSTANCES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    id.to_string(),
-                    PtyHandoffSeamState {
-                        explicit_cap_ms,
-                        active: false,
-                        cached: false,
-                        in_flight: false,
-                    },
-                );
+            PTY_HANDOFF_INSTANCES.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                id.to_string(),
+                PtyHandoffSeamState {
+                    explicit_cap_ms,
+                    active: false,
+                    cached: false,
+                    in_flight: false,
+                },
+            );
             Json(json!({"ok": true})).into_response()
         }
         "begin" | "prepared" | "complete" | "shutdown" => {
@@ -1867,11 +1870,7 @@ pub(crate) async fn shim_event_feed(State(s): State<crate::AppState>, body: axum
             crate::types::invalid_request(&format!("unknown event_feed op: {other}")),
         )
         .into_response(),
-        None => err_status(
-            StatusCode::BAD_REQUEST,
-            crate::types::invalid_request("event_feed op is required"),
-        )
-        .into_response(),
+        None => err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request("event_feed op is required")).into_response(),
     }
 }
 
@@ -1881,7 +1880,11 @@ pub(crate) async fn shim_event_feed(State(s): State<crate::AppState>, body: axum
 pub(crate) async fn shim_session_log_failure(body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
     let invalid = |field: &str| {
-        err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(&format!("{field} is required"))).into_response()
+        err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(&format!("{field} is required")),
+        )
+        .into_response()
     };
     let Some(session_id) = parsed.get("sessionID").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
         return invalid("sessionID");
@@ -1891,6 +1894,185 @@ pub(crate) async fn shim_session_log_failure(body: axum::body::Bytes) -> impl In
     };
     crate::routes_misc::arm_session_log_failure(session_id, message);
     Json(json!({"ok": true})).into_response()
+}
+
+/// Test-only WS seam (r73): the Rust-owned `runPtySocket` pump
+/// state machine for `pty-socket{,.property}.test.ts`. The shim
+/// adapter (`handlers/pty-socket.ts`, gated `RUST_SHIM_PTY_SOCKET`)
+/// relays the test's fake-socket operations as JSON events and
+/// executes Rust commands, so drain/read ordering, serialization
+/// (one pull/deliver/write at a time) and the exit taxonomy
+/// (void / die-SocketReadError / die-SocketWriteError /
+/// die-generic / interrupted, first terminal wins) are Rust-owned.
+pub(crate) async fn shim_pty_socket_pump(ws: axum::extract::ws::WebSocketUpgrade) -> impl axum::response::IntoResponse {
+    ws.on_upgrade(|socket| async move {
+        use futures_util::{SinkExt, StreamExt};
+        #[derive(Clone, Copy, PartialEq)]
+        enum Exit {
+            Void,
+            DieRead,
+            DieWrite,
+            DieGeneric,
+            Interrupted,
+        }
+        let mut socket = socket;
+        let mut reader_done = false;
+        let mut open_done = false;
+        let mut pull_out: Option<()> = None;
+        let mut deliver_out: Option<()> = None;
+        let mut take_out: Option<()> = None;
+        let mut write_out: Option<Value> = None;
+        let mut batch: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
+        let mut outbox: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
+        let mut exit: Option<Exit> = None;
+        let mut exit_error: Option<(String, String)> = None;
+        loop {
+            // Issue every free command slot (gate order: take,
+            // write, pull, deliver — drain may run before open,
+            // pulls wait for open_done, serial single-flight each).
+            if exit.is_none() {
+                let mut cmds: Vec<Value> = Vec::new();
+                if take_out.is_none() && outbox.is_empty() {
+                    // take is issued when the queue may be empty;
+                    // only once the adapter can produce items. The
+                    // adapter answers with an outbound event.
+                    take_out = Some(());
+                    cmds.push(json!({"cmd": "take"}));
+                }
+                if write_out.is_none() {
+                    if let Some(item) = outbox.pop_front() {
+                        write_out = Some(item.clone());
+                        cmds.push(json!({"cmd": "write", "item": item}));
+                    }
+                }
+                if open_done && pull_out.is_none() && batch.is_empty() && deliver_out.is_none() {
+                    pull_out = Some(());
+                    cmds.push(json!({"cmd": "pull"}));
+                }
+                if deliver_out.is_none() {
+                    if let Some(item) = batch.pop_front() {
+                        deliver_out = Some(());
+                        cmds.push(json!({"cmd": "deliver", "item": item}));
+                    }
+                }
+                let mut send_failed = false;
+                for cmd in cmds {
+                    if socket.send(axum::extract::ws::Message::Text(cmd.to_string().into())).await.is_err() {
+                        send_failed = true;
+                        break;
+                    }
+                }
+                if send_failed {
+                    break;
+                }
+            }
+            let Some(Ok(message)) = socket.next().await else {
+                break;
+            };
+            let axum::extract::ws::Message::Text(text) = message else {
+                continue;
+            };
+            let Ok(event) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let ev = event.get("ev").and_then(Value::as_str).unwrap_or("");
+            let decide = |exit: &mut Option<Exit>, error: &mut Option<(String, String)>, kind: Exit, tag: &str, msg: &str| {
+                if exit.is_none() {
+                    *exit = Some(kind);
+                    *error = Some((tag.to_string(), msg.to_string()));
+                }
+            };
+            match ev {
+                "reader_acquired" => reader_done = true,
+                "open_start" => {}
+                "open_end" => open_done = true,
+                "open_error" => {
+                    let msg = event.get("message").and_then(Value::as_str).unwrap_or("onOpen failed");
+                    decide(&mut exit, &mut exit_error, Exit::DieGeneric, "Error", msg);
+                }
+                "outbound" => {
+                    take_out = None;
+                    if let Some(item) = event.get("item") {
+                        outbox.push_back(item.clone());
+                    }
+                }
+                "write_done" => {
+                    let was_close = write_out.as_ref().and_then(|item| item.get("t")).and_then(Value::as_str) == Some("close");
+                    write_out = None;
+                    if was_close {
+                        decide(&mut exit, &mut exit_error, Exit::Void, "", "");
+                    }
+                }
+                "write_error" => {
+                    write_out = None;
+                    let msg = event.get("message").and_then(Value::as_str).unwrap_or("write failed");
+                    decide(&mut exit, &mut exit_error, Exit::DieWrite, "SocketWriteError", msg);
+                }
+                "drain_done" => decide(&mut exit, &mut exit_error, Exit::Void, "", ""),
+                "take_error" => {
+                    take_out = None;
+                    let msg = event.get("message").and_then(Value::as_str).unwrap_or("take failed");
+                    decide(&mut exit, &mut exit_error, Exit::DieGeneric, "Error", msg);
+                }
+                "batch" => {
+                    pull_out = None;
+                    if let Some(items) = event.get("messages").and_then(Value::as_array) {
+                        batch.extend(items.iter().cloned());
+                    }
+                }
+                "read_closed" => {
+                    pull_out = None;
+                    decide(&mut exit, &mut exit_error, Exit::Void, "", "");
+                }
+                "read_error" => {
+                    pull_out = None;
+                    let msg = event.get("message").and_then(Value::as_str).unwrap_or("read failed");
+                    decide(&mut exit, &mut exit_error, Exit::DieRead, "SocketReadError", msg);
+                }
+                "deliver_done" => deliver_out = None,
+                "deliver_error" => {
+                    deliver_out = None;
+                    let msg = event.get("message").and_then(Value::as_str).unwrap_or("onMessage failed");
+                    decide(&mut exit, &mut exit_error, Exit::DieGeneric, "Error", msg);
+                }
+                "interrupt" => decide(&mut exit, &mut exit_error, Exit::Interrupted, "", ""),
+                _ => {}
+            }
+            let _ = reader_done;
+            if let Some(kind) = exit {
+                let (tag, message) = exit_error.take().unwrap_or_default();
+                let mut cmd = json!({"cmd": "exit"});
+                match kind {
+                    Exit::Void => {
+                        cmd["kind"] = json!("void");
+                    }
+                    Exit::DieRead | Exit::DieWrite | Exit::DieGeneric => {
+                        cmd["kind"] = json!("die");
+                        cmd["tag"] = json!(tag);
+                        cmd["message"] = json!(message);
+                    }
+                    Exit::Interrupted => {
+                        cmd["kind"] = json!("interrupted");
+                    }
+                }
+                let _ = socket.send(axum::extract::ws::Message::Text(cmd.to_string().into())).await;
+                // Wait (bounded) for the adapter's close instead of
+                // dropping into it immediately: some Bun WebSocket
+                // clients discard a just-preceding message when the
+                // FIN lands in the same batch, losing the exit cmd
+                // and wedging the adapter fiber (r73 wedge runs).
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    while let Some(Ok(message)) = socket.next().await {
+                        if matches!(message, axum::extract::ws::Message::Close(_)) {
+                            break;
+                        }
+                    }
+                })
+                .await;
+                break;
+            }
+        }
+    })
 }
 
 pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
@@ -1918,6 +2100,7 @@ pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
         .route("/__rust_shim/pty_handoff", post(shim_pty_handoff))
         .route("/__rust_shim/event_feed", post(shim_event_feed))
         .route("/__rust_shim/session_log_failure", post(shim_session_log_failure))
+        .route("/__rust_shim/pty_socket_pump", get(shim_pty_socket_pump))
 }
 
 pub(crate) async fn artifact_list(
@@ -2682,8 +2865,7 @@ pub(crate) async fn voice_session_handler(State(s): State<crate::AppState>, body
                 rows.iter().find(|row| {
                     row.get("model").and_then(Value::as_str) == Some(model)
                         && row.pointer("/transport/type").and_then(Value::as_str) == Some(ttype)
-                        && (ttype != "webrtc"
-                            || row.pointer("/transport/sdp").and_then(Value::as_str) == Some(sdp))
+                        && (ttype != "webrtc" || row.pointer("/transport/sdp").and_then(Value::as_str) == Some(sdp))
                 })
             })
             .cloned();
