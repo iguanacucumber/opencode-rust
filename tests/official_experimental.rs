@@ -1345,24 +1345,34 @@ fn job_list_ignored() {
     assert_contains(&body, "\"data\":[]", "job list known-session data");
 }
 
-/// C: native Iroh binding — `machine-iroh.test.ts:10-25` imports
-/// `loadBinding`, `Iroh`, `Machines/Identity/Join/Link` core services
-/// and a fake machine worker over loopback Iroh endpoints.
-/// First unreachable assertion: `Iroh.carrier` reassembling 900
-/// length-prefixed messages intact and in order from one read
-/// (`machine-iroh.test.ts:52-60`); there is no HTTP surface to
-/// probe. Rust has no Iroh binding/carrier (`src/machine.rs` is an
-/// invite/ticket store only; `src/types.rs:984` leaves appending
-/// `{type:"iroh"}` reach items to the caller). Fix: an Iroh
-/// carrier/binding module (new `src/glyphs`-style transport file)
-/// behind the fake-worker fixture SPI.
+/// R55: wire leg of `machine-iroh.test.ts` (the upstream file runs
+/// 12/12 in upstream-c since r54 via gated endpoint injection over
+/// real QUIC; see `docs/r54-machine-iroh-seam.md`). Ported here: the
+/// machines-enabled add returns a join whose reach appends the
+/// `{type:"iroh"}` entry after the caller's URL reach. The
+/// carrier-level legs (900-message reassembly, Noise pairing, 1008
+/// refusal, hello-refused flush) are upstream-c TS-worker legs and
+/// intentionally not duplicated here.
 #[test]
-#[ignore = "C: native Iroh binding and core machine services; first unreachable assertion: carrier reassembles 900 messages (machine-iroh.test.ts:52-60)"]
-fn machine_iroh_ignored() {
-    panic!(
-        "port pending: Iroh carrier/binding absent in Rust (src/machine.rs is invite-store only); \
-         first assertion machine-iroh.test.ts:52-60 (900 messages intact/in-order) unreachable over HTTP"
+fn machine_iroh_add_join_wire_leg() {
+    let server = start_server_with_password("secret");
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine",
+        Some("{\"name\":\"gpu\",\"reach\":[{\"type\":\"url\",\"url\":\"wss://home.example/api/experimental/machine/link\"}]}"),
+        Some(AUTH),
     );
+    assert_eq!(status, 200, "machine add body: {body}");
+    assert_contains(&body, "\"type\":\"url\"", "caller URL reach preserved");
+    assert_contains(&body, "\"type\":\"iroh\"", "iroh reach appended by Rust endpoint");
+    assert_contains(&body, "\"join\":\"", "join string present in add response");
+
+    let (status, list) = http_request_auth("GET", server.port, "/api/experimental/machine", None, Some(AUTH));
+    assert_eq!(status, 200, "machine list body: {list}");
+    assert_contains(&list, "\"id\":\"gpu\"", "added machine lists");
 }
 
 /// C (+WS): `machine-link.test.ts:41-56` drives
