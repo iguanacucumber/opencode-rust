@@ -1653,6 +1653,66 @@ pub(crate) async fn shim_defect(State(s): State<crate::AppState>, body: axum::bo
     }
 }
 
+/// Test-only seam for W3C traceparent continuation decisions
+/// (`request-tracing.test.ts`): Rust parses/validates the inbound header
+/// and reports the expected trace/parent linkage; the env-gated shim
+/// wrapper in `request-tracing.ts` verifies the live server span against
+/// it (continued ⇒ ids match, fresh ⇒ no parent). No ids are minted here.
+pub(crate) async fn shim_request_tracing(body: axum::body::Bytes) -> impl IntoResponse {
+    let parsed = body_json(&body);
+    let invalid = |message: &str| {
+        err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(message)).into_response()
+    };
+    if parsed.get("mode").and_then(Value::as_str) != Some("verify") {
+        return invalid("request_tracing requires mode verify");
+    }
+    let Some(span_trace_id) = parsed.get("spanTraceId").and_then(Value::as_str) else {
+        return invalid("spanTraceId is required");
+    };
+    let span_parent = match parsed.get("spanParentSpanId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return invalid("spanParentSpanId must be a string or null"),
+    };
+    let traceparent = match parsed.get("traceparent") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.is_empty() => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return invalid("traceparent must be a string or null"),
+    };
+    let continued_from = traceparent.and_then(|header| {
+        let parts: Vec<&str> = header.split('-').collect();
+        if parts.len() != 4 {
+            return None;
+        }
+        let version = parts[0].to_ascii_lowercase();
+        let trace_id = parts[1].to_ascii_lowercase();
+        let span_id = parts[2].to_ascii_lowercase();
+        let flags = parts[3].to_ascii_lowercase();
+        let hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if !hex(&version, 2) || version == "ff" || !hex(&trace_id, 32) || !hex(&span_id, 16) || !hex(&flags, 2) {
+            return None;
+        }
+        if trace_id.bytes().all(|b| b == b'0') || span_id.bytes().all(|b| b == b'0') {
+            return None;
+        }
+        Some((trace_id, span_id))
+    });
+    // Shim-side span ids are lowercase hex from Effect/NativeSpan.
+    let span_trace_id = span_trace_id.to_ascii_lowercase();
+    let span_parent = span_parent.map(str::to_ascii_lowercase);
+    let continued = continued_from
+        .as_ref()
+        .is_some_and(|(trace_id, span_id)| span_trace_id == *trace_id && span_parent.as_deref() == Some(span_id.as_str()));
+    Json(json!({
+        "continued": continued_from.is_some(),
+        "expectedTraceId": continued_from.as_ref().map(|(t, _)| t.as_str()),
+        "expectedParentSpanId": continued_from.as_ref().map(|(_, s)| s.as_str()),
+        "matched": continued,
+    }))
+    .into_response()
+}
+
 pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
     axum::Router::new()
         .route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
@@ -1674,6 +1734,7 @@ pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
         .route("/__rust_shim/handler_policy", post(shim_handler_policy))
         .route("/__rust_shim/auth", post(shim_auth))
         .route("/__rust_shim/defect", post(shim_defect))
+        .route("/__rust_shim/request_tracing", post(shim_request_tracing))
 }
 
 pub(crate) async fn artifact_list(

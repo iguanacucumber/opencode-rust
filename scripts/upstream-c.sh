@@ -111,6 +111,7 @@ FILES=(
 	machine-workspace-routes
 	provider
 	remote-access
+	request-tracing
 	rpc-handler-errors
 	schema-error
 	service-status
@@ -561,7 +562,7 @@ for f in "${FILES[@]}"; do
 	kill_server
 	rm -f "$TMP/opencode-rust.db" "$TMP/opencode-rust.db-wal" "$TMP/opencode-rust.db-shm"
 	sleep 0.3
-	if [ "$f" = "service-status" ] || [ "$f" = "handler-policy" ] || [ "$f" = "auth" ]; then
+	if [ "$f" = "service-status" ] || [ "$f" = "handler-policy" ] || [ "$f" = "auth" ] || [ "$f" = "request-tracing" ]; then
 		export OPENCODE_RUST_TEST_SEAMS=1
 	else
 		unset OPENCODE_RUST_TEST_SEAMS
@@ -589,6 +590,9 @@ for f in "${FILES[@]}"; do
 	elif [ "$f" = "defect-response" ]; then
 		run_rc=0
 		nice -n 10 env RUST_SHIM_DEFECT_RESPONSE=1 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
+	elif [ "$f" = "request-tracing" ]; then
+		run_rc=0
+		nice -n 10 env RUST_SHIM_REQUEST_TRACING=1 RUST_SHIM_PROCESS=1 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?
 	else
 		run_rc=0
 		nice -n 10 bun run ../core/script/test.ts "test/$f.test.ts" >"$log" 2>&1 || run_rc=$?

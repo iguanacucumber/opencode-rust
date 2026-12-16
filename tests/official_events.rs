@@ -2292,6 +2292,43 @@ fn handler_policy_seam_error_shapes() {
     assert_eq!(malformed.status, 400, "malformed seam body: {}", malformed.body);
 }
 
+/// Round 51: Rust-owned W3C traceparent continuation decisions through
+/// the env-gated `request_tracing` seam (`request-tracing.test.ts`):
+/// valid header continues (ids echoed), absent/invalid/zero fresh,
+/// malformed mode 400.
+#[test]
+fn request_tracing_seam_verify_cases() {
+    let server = start_server_with_env(&[("OPENCODE_RUST_TEST_SEAMS", "1")]);
+    let call = |body: &str| post_json(server.port, "/__rust_shim/request_tracing", body);
+
+    let continued = call(
+        r#"{"mode":"verify","traceparent":"00-11111111111111111111111111111111-2222222222222222-01","spanTraceId":"11111111111111111111111111111111","spanParentSpanId":"2222222222222222"}"#,
+    );
+    assert_eq!(continued.status, 200, "continued body: {}", continued.body);
+    assert_contains(&continued.body, "\"continued\":true", "valid header continues");
+    assert_contains(&continued.body, "\"expectedTraceId\":\"11111111111111111111111111111111\"", "expected trace id");
+    assert_contains(&continued.body, "\"expectedParentSpanId\":\"2222222222222222\"", "expected parent span id");
+
+    let fresh = call(
+        r#"{"mode":"verify","traceparent":null,"spanTraceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","spanParentSpanId":null}"#,
+    );
+    assert_contains(&fresh.body, "\"continued\":false", "absent header is fresh");
+    assert_contains(&fresh.body, "\"expectedTraceId\":null", "fresh expected nulls");
+
+    let zero = call(
+        r#"{"mode":"verify","traceparent":"00-00000000000000000000000000000000-2222222222222222-01","spanTraceId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","spanParentSpanId":null}"#,
+    );
+    assert_contains(&zero.body, "\"continued\":false", "all-zero trace id is fresh");
+
+    let garbage = call(
+        r#"{"mode":"verify","traceparent":"not-a-traceparent","spanTraceId":"cccccccccccccccccccccccccccccccc","spanParentSpanId":null}"#,
+    );
+    assert_contains(&garbage.body, "\"continued\":false", "garbage header is fresh");
+
+    let bad_mode = call(r#"{"mode":"nope","spanTraceId":"x"}"#);
+    assert_eq!(bad_mode.status, 400, "bad mode body: {}", bad_mode.body);
+}
+
 /// ACTIVE Round 13. Real-server `session.log` wire slice (upstream
 /// `handlers/session.ts:671-678`): unknown session -> 404
 /// `SessionNotFoundError` JSON pre-stream; created session -> 200

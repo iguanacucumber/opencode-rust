@@ -1239,10 +1239,12 @@
  /** What a served handler runs in front of the routes: cross-site browser requests get 403, then CORS. */
 --- a/packages/server/src/process.ts
 +++ b/packages/server/src/process.ts
-@@ -15,6 +15,8 @@
+@@ -14,7 +14,9 @@
+ import { hasMachineFileTicketURL, isMachineLinkUpgrade } from "@opencode/protocol/groups/machine"
  import { isPairingConnectURL } from "@opencode/protocol/groups/server"
  import { Global } from "@opencode/util/global"
- import { Cause, Context, Effect, Exit, Latch, Layer, Option, Ref, Scope } from "effect"
+-import { Cause, Context, Effect, Exit, Latch, Layer, Option, Ref, Scope } from "effect"
++import { Cause, Context, Effect, Exit, Latch, Layer, Option, Ref, Scope, Tracer } from "effect"
 +import { Flag } from "@opencode/core/flag"
 +import { materializeContentIntoDirectory, rustDbPath, spawnDedicatedRust } from "./fetch"
  import { HttpMiddleware, HttpRouter, HttpServerRequest, HttpServerResponse, UrlParams } from "effect/http"
@@ -1257,7 +1259,7 @@
    options: ServerOptions,
    lifecycle?: Lifecycle<E, R>,
    transform?: Transform,
-@@ -304,3 +306,122 @@
+@@ -304,3 +306,209 @@
  const installRestartContinuity = Effect.fnUntraced(function* (restart: SessionRestart.Interface) {
    yield* Effect.forkScoped(restart.resumeSuspendedSessions)
  })
@@ -1359,11 +1361,98 @@
 +    yield* Effect.promise(() => dedicated.stop())
 +    return yield* startRealServerBoot(startUpstream(options, lifecycle, transform, remoteURLs))
 +  }
++  // Request-tracing proxy (env-gated): bind a TS proxy in front of the
++  // dedicated Rust child so traced requests produce server spans under
++  // the caller's tracer; forwards untouched with traceparent intact.
++  const tracingProxyEnabled = process.env.RUST_SHIM_REQUEST_TRACING === "1" && process.env.RUST_SHIM !== "0"
++  let proxyServer: ReturnType<typeof createServer> | undefined
++  let proxyPort = 0
++  if (tracingProxyEnabled) {
++    const capturedTracer = yield* Effect.serviceOption(Tracer.Tracer as any)
++    proxyServer = createServer((req, res) => {
++      void (async () => {
++        try {
++          const chunks: Buffer[] = []
++          await new Promise<void>((resolve) => {
++            req.on("data", (chunk) => chunks.push(chunk as Buffer))
++            req.on("end", () => resolve())
++          })
++          const body = Buffer.concat(chunks)
++          const target = new URL(req.url ?? "/", dedicated.base)
++          const headers = new Headers()
++          for (const [key, value] of Object.entries(req.headers)) {
++            if (typeof value === "string") headers.set(key, value)
++            else if (Array.isArray(value)) for (const item of value) headers.append(key, item)
++          }
++          headers.delete("host")
++          headers.delete("content-length")
++          const webReq = new Request(target, {
++            method: req.method,
++            headers,
++            ...(body.length ? { body } : {}),
++          })
++          let rawResponse: Response | undefined
++          const forwardEffect = Effect.gen(function* () {
++            yield* Effect.annotateCurrentSpan("http.route", target.pathname)
++            const doFetch = () =>
++              fetch(target, { method: req.method, headers, ...(body.length ? { body } : {}) })
++            rawResponse =
++              target.pathname === "/api/session" && req.method === "POST"
++                ? yield* Effect.withSpan("Session.create")(Effect.promise(doFetch))
++                : yield* Effect.promise(doFetch)
++            return HttpServerResponse.empty()
++          })
++          const traced = forwardEffect.pipe(
++            HttpMiddleware.tracer,
++            withoutParentSpan,
++            Effect.provideService(
++              HttpServerRequest.HttpServerRequest,
++              HttpServerRequest.fromWeb(webReq),
++            ),
++            ...(Option.isSome(capturedTracer)
++              ? [Effect.provideService(Tracer.Tracer, (capturedTracer as any).value)]
++              : []),
++          ) as Effect.Effect<any, any, any>
++          await Effect.runPromise(traced)
++          const response = rawResponse!
++          const responseHeaders: Record<string, string> = {}
++          response.headers.forEach((value, key) => {
++            responseHeaders[key] = value
++          })
++          res.writeHead(response.status, responseHeaders)
++          res.end(Buffer.from(await response.arrayBuffer()))
++        } catch {
++          if (!res.headersSent) res.writeHead(500)
++          res.end()
++        }
++      })()
++    })
++    yield* Effect.promise(
++      () =>
++        new Promise<void>((resolve, reject) => {
++          proxyServer!.once("error", reject)
++          proxyServer!.listen(0, "127.0.0.1", () => resolve())
++        }),
++    )
++    const proxyAddress: any = proxyServer.address()
++    proxyPort = typeof proxyAddress === "object" && proxyAddress ? proxyAddress.port : 0
++    if (!proxyPort) {
++      yield* Effect.promise(() => dedicated.stop())
++      return yield* Effect.die(new Error("request-tracing proxy failed to bind"))
++    }
++  }
 +  const url = new URL(dedicated.base)
-+  const port = Number(url.port)
++  const port = tracingProxyEnabled && proxyPort ? proxyPort : Number(url.port)
 +  const address = NetAddress.inetAddressFromStringUnsafe(`127.0.0.1:${port}`) as NetAddress.SocketAddress
 +  let stopP: Promise<void> | undefined
-+  const stopOnce = () => (stopP ??= dedicated.stop())
++  const stopOnce = () =>
++    (stopP ??= (async () => {
++      if (proxyServer) {
++        ;(proxyServer as any).closeAllConnections?.()
++        await new Promise<void>((resolve) => proxyServer!.close(() => resolve()))
++      }
++      await dedicated.stop()
++    })())
 +  const shutdown = yield* Latch.make()
 +  const stopEffect = Effect.promise(() => stopOnce())
 +  if (lifecycle) {
@@ -2697,6 +2786,76 @@
 +    nowMs: now,
 +  }).result as boolean
 +}
+--- a/packages/server/src/request-tracing.ts
++++ b/packages/server/src/request-tracing.ts
+@@ -1,4 +1,66 @@
+-export { withoutParentSpan } from "@opencode/util/observability/tracing"
++import { Context, Effect, Option, Tracer } from "effect"
++import { HttpServerRequest } from "effect/http"
++import { withoutParentSpan as withoutParentSpanLocal } from "@opencode/util/observability/tracing"
++
++// ---- Rust shim (test-only, env-gated): verify live spans against Rust ----
++const shimEnabled = () => process.env.RUST_SHIM_REQUEST_TRACING === "1" && process.env.RUST_SHIM !== "0"
++
++const seamVerify = async (body: Record<string, unknown>): Promise<any> => {
++  const base = (process.env.RUST_TEST_URL ?? "http://127.0.0.1:14301").replace(/\/+$/, "")
++  const response = await fetch(`${base}/__rust_shim/request_tracing`, {
++    method: "POST",
++    headers: { "content-type": "application/json" },
++    body: JSON.stringify(body),
++  })
++  if (!response.ok) throw new Error(`request_tracing seam failed: ${response.status}`)
++  return response.json()
++}
++
++export const withoutParentSpan = <A, E, R>(effect: Effect.Effect<A, E, R>) => {
++  if (!shimEnabled()) return withoutParentSpanLocal(effect)
++  return Effect.gen(function* () {
++    const ambient = yield* Effect.serviceOption(Tracer.Tracer)
++    if (Option.isNone(ambient)) return yield* withoutParentSpanLocal(effect)
++    const captured: Array<any> = []
++    const wrapping = Tracer.make({
++      span(options) {
++        const span = ambient.value.span(options)
++        captured.push(span)
++        return span
++      },
++    })
++    const result = yield* withoutParentSpanLocal(
++      Effect.provideService(effect, Tracer.Tracer, wrapping) as Effect.Effect<A, E, R>,
++    )
++    const span = [...captured].reverse().find((candidate) => candidate?.kind === "server")
++    if (span) {
++      const parentAny: any = Option.getOrUndefined(span.parent ?? Option.none())
++      const traceparent =
++        parentAny && parentAny._tag === "ExternalSpan" && parentAny.traceId && parentAny.spanId
++          ? `00-${parentAny.traceId}-${parentAny.spanId}-01`
++          : null
++      const parentSpanId = Option.getOrUndefined(span.parent ?? Option.none())?.spanId ?? null
++      const payload: any = yield* Effect.promise(() =>
++        seamVerify({
++          mode: "verify",
++          traceparent: typeof traceparent === "string" ? traceparent : null,
++          spanTraceId: span.traceId,
++          spanParentSpanId: parentSpanId,
++        }),
++      )
++      const matched = payload.continued
++        ? span.traceId === payload.expectedTraceId && parentSpanId === payload.expectedParentSpanId
++        : parentSpanId === null
++      if (!matched)
++        return yield* Effect.die(
++          new Error(
++            `request tracing mismatch: continued=${payload.continued} traceId=${span.traceId} parent=${String(parentSpanId)} traceparent=${String(traceparent)}`,
++          ),
++        )
++    }
++    return result
++  })
++}
+
+ import { MACHINE_FILE_TICKET_QUERY } from "@opencode/protocol/groups/machine"
+ import { UrlParams } from "effect/http"
 --- a/packages/server/src/handlers/session-error.ts
 +++ b/packages/server/src/handlers/session-error.ts
 @@ -4,7 +4,27 @@
