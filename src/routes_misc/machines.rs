@@ -1101,6 +1101,14 @@ pub(crate) async fn machine_workspace_create(
     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let (status, value) = crate::machine_workspace::global().create(&parsed);
     if status == 200 {
+        // workerd profile: a newly attached workspace arms the DO idle
+        // suspension alarm (20 minutes; W7, workerd.test.ts:164).
+        if let Some(profile) = &s.workerd
+            && let Some(id) = value.get("id").and_then(Value::as_str)
+            && let Err(err) = profile.touch_workspace_idle(id, crate::types::now_ms())
+        {
+            tracing::warn!(workspace = id, error = %err, "workerd workspace idle schedule failed");
+        }
         machine_workspace_response(status, json!({"data": value}))
     } else {
         machine_workspace_response(status, value)

@@ -140,6 +140,13 @@ fn spawn_process(
     command.spawn().expect("spawn opencode-rust binary")
 }
 
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
 fn unique_suffix() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -537,6 +544,63 @@ fn workerd_profile_no_idle_timers_and_plugin_update_npm_error() {
     assert_eq!(value["message"], "Npm.add is not supported in this runtime");
 
     drop(server);
+}
+
+/// R84 (workerd.test.ts:164 W7, BB-PROF labelled): creating a
+/// workspace under the workerd profile arms the 20-minute Durable
+/// Object idle alarm (persisted alarm + idle deadline), and a wake
+/// with a due alarm sweeps the deadline and clears the alarm.
+#[test]
+fn workerd_profile_workspace_create_arms_idle_alarm_and_sweep_clears() {
+    let mut server = start_server(true, Some("secret"), Some("workerd-test"), true);
+    let state_path = server.state_path.clone().expect("state path");
+    let before = now_ms();
+    let (status, body) = request(
+        "POST",
+        "/api/experimental/machine/workspace",
+        Some(r#"{"directory":"/tmp"}"#),
+        Some(AUTH),
+    );
+    assert_eq!(status, 200, "workspace create body: {body}");
+    let created: serde_json::Value = serde_json::from_str(&body).expect("workspace create JSON");
+    let id = created["data"]["id"].as_str().expect("workspace id").to_string();
+    let after = now_ms();
+
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).expect("read state")).expect("state JSON");
+    let alarm = snapshot["alarm"].as_i64().expect("workspace create arms DO alarm");
+    assert!(
+        alarm >= before + 20 * 60 * 1000 && alarm <= after + 20 * 60 * 1000,
+        "idle alarm is 20 minutes ahead: {alarm} not in [{before},{after}]+1200000"
+    );
+    let idle_key = format!("workspace.idle.{id}");
+    assert!(
+        snapshot["entries"].get(&idle_key).is_some(),
+        "idle deadline entry persisted: {snapshot}"
+    );
+
+    // Simulate the DO waking with the deadline/alarm already due:
+    // the alarm loop sweeps the workspace deadline and clears the alarm.
+    let mut due = snapshot;
+    due["alarm"] = serde_json::json!(1);
+    due["entries"][&idle_key] = serde_json::json!([49]); // "1" ms deadline
+    std::fs::write(&state_path, serde_json::to_string(&due).expect("serialize due state")).expect("write due state");
+    server.restart();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut swept = serde_json::Value::Null;
+    while Instant::now() < deadline {
+        swept = serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap_or_default()).unwrap_or(serde_json::Value::Null);
+        if swept["alarm"].is_null() && swept["entries"].get(&idle_key).is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(swept["alarm"].is_null(), "due alarm swept and cleared: {swept}");
+    assert!(
+        swept["entries"].get(&idle_key).is_none(),
+        "due workspace idle deadline removed: {swept}"
+    );
+    server.stop();
 }
 
 #[test]

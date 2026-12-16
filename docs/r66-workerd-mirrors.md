@@ -62,7 +62,8 @@ update: ML6/ML15 throwing-socket fault mirrors landed —
 remains structural. r79 update: workerd profile startup parity
 (bundled models snapshot ignores host cache/config discovery, no
 automation idle timer, PTY create message, plugin-update npm
-shapes) — `docs/r79-workerd-startup-parity.md`.)
+shapes) — `docs/r79-workerd-startup-parity.md`. r84 update: W7
+workspace-create idle alarm wired — `docs/r84-workerd-workspace-idle-wire.md`.)
 
 Ledger rows in `scripts/official-full.sh` updated from "no
 substrate" to the substrate-exists/unwired reason. Official attrs
