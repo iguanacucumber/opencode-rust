@@ -53,7 +53,9 @@ W8 attached-workspace FS routing done —
 are now closed. r74 update: ML3 scope-close mid-handshake
 1008+release done — `docs/r74-workerd-scope-close.md`. r75
 update: ML16 fallible-accept permit release done —
-`docs/r75-workerd-accept-permit.md`.)
+`docs/r75-workerd-accept-permit.md`. r76 update: ML8 maker
+gate (404 off / 503 scope-closed) done —
+`docs/r76-workerd-maker-gate.md`.)
 
 Ledger rows in `scripts/official-full.sh` updated from "no
 substrate" to the substrate-exists/unwired reason. Official attrs

@@ -31,7 +31,8 @@ Remaining workerd-machine-link legs without mirrors: ML6/ML15
 (throwing send/serialize JS-object faults — structural), ML8
 scope-closed 503 in scope/Pair-class form (wire 404 half is
 BB-covered), ML9 cold-boot resume (crypto-structural). ML3
-(r74) and ML16 (this slice) are closed.
+(r74) and ML16 (this slice) are closed. ML8 pair-level gate
+closed in r76 (`docs/r76-workerd-maker-gate.md`).
 
 ## Verification
 

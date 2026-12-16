@@ -23,7 +23,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
@@ -2294,6 +2294,88 @@ pub fn prepare_machine_link_pair_claimed(
     })
 }
 
+/// The `make()` scope of upstream `WorkerdMachineLink.make`
+/// (`workerd-machine-link.ts`): captured when the maker is built;
+/// closing it interrupts every forked serve (ML3's suspend models
+/// the running-link half) and flips later upgrades to 503.
+#[derive(Debug, Default)]
+pub struct PairLinkScope {
+    closed: AtomicBool,
+}
+
+impl PairLinkScope {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Close the scope (terminal; upstream `Scope.close`).
+    /// Idempotent.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+}
+
+/// Why a pair upgrade was refused. The gate variants answer with
+/// an HTTP status before any pair is created (upstream `upgrade`:
+/// machines-off → 404, scope closed → 503); `Prepare` is the
+/// post-gate accept/responder failure (ML16 — a defect upstream,
+/// mapped to a 1008 close by `serve_machine_link_pair`).
+#[derive(Debug)]
+pub enum PairUpgradeRefusal {
+    MachinesOff,
+    ScopeClosed,
+    Prepare(MachineLinkRefused),
+}
+
+impl PairUpgradeRefusal {
+    /// HTTP status for gate refusals; `None` for post-gate
+    /// prepare failures (no HTTP response is produced).
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            PairUpgradeRefusal::MachinesOff => Some(404),
+            PairUpgradeRefusal::ScopeClosed => Some(503),
+            PairUpgradeRefusal::Prepare(_) => None,
+        }
+    }
+}
+
+/// Pair-level mirror of upstream `WorkerdMachineLink.make`'s
+/// upgrade gate: captures `enabled` and the scope at make time,
+/// then per upgrade checks machines-off (404) before
+/// scope-closed (503) — upstream's ordering — and only then
+/// prepares the pair server. The handshake-permit check
+/// (`takeIfAvailable`, also 503) stays with the binary route's
+/// permit semaphore (`tunnel_ws`), already wire-covered.
+pub struct PairLinkMaker {
+    enabled: bool,
+    scope: Arc<PairLinkScope>,
+    claims: Arc<PairClaims>,
+}
+
+impl PairLinkMaker {
+    pub fn new(enabled: bool, scope: Arc<PairLinkScope>, claims: Arc<PairClaims>) -> Self {
+        Self { enabled, scope, claims }
+    }
+
+    pub fn scope(&self) -> Arc<PairLinkScope> {
+        Arc::clone(&self.scope)
+    }
+
+    pub fn upgrade(&self, config: MachineLinkConfig, server: WebSocketEndpoint) -> Result<PairMachineLinkServer, PairUpgradeRefusal> {
+        if !self.enabled {
+            return Err(PairUpgradeRefusal::MachinesOff);
+        }
+        if self.scope.is_closed() {
+            return Err(PairUpgradeRefusal::ScopeClosed);
+        }
+        prepare_machine_link_pair_claimed(config, server, Arc::clone(&self.claims)).map_err(PairUpgradeRefusal::Prepare)
+    }
+}
+
 /// Serve the home side of a machine link over the server half of a pair.
 pub async fn serve_machine_link_pair(config: MachineLinkConfig, server: WebSocketEndpoint) -> PairServeOutcome {
     match prepare_machine_link_pair(config, server.clone()) {
@@ -3621,6 +3703,64 @@ mod tests {
             LINK_CLOSE_CODE,
             "peer observes the 1008 close"
         );
+    }
+
+    /// R76 mirror (workerd-machine-link.test.ts:320-360, ML8):
+    /// `make` answers 404 while machines are off and 503 once its
+    /// scope has closed — machines-off is checked first, refused
+    /// upgrades touch neither accept nor claims, and a maker
+    /// whose scope is still open prepares normally. CR-labelled:
+    /// pair-level maker gate; the 404 wire half is BB-covered on
+    /// the binary route (r66) and permit-full 503 in `tunnel_ws`.
+    #[tokio::test]
+    async fn serve_machine_link_pair_maker_404_off_503_scope_closed() {
+        let config = link_test_config();
+        let claims = Arc::new(PairClaims::new());
+
+        // Machines off → 404, endpoint untouched, no claim.
+        let scope = Arc::new(PairLinkScope::new());
+        let off = PairLinkMaker::new(false, Arc::clone(&scope), Arc::clone(&claims));
+        let pair = WebSocketPair::new();
+        let refused = off.upgrade(config.clone(), pair.server.clone()).err().expect("upgrade must refuse");
+        assert!(matches!(refused, PairUpgradeRefusal::MachinesOff));
+        assert_eq!(refused.status(), Some(404));
+        assert!(!pair.server.is_accepted(), "404 upgrade never accepts");
+        assert_eq!(lock(&claims.entries).len(), 0, "404 upgrade takes no claim");
+
+        // Scope open + enabled → prepares (the 101 analog).
+        let on = PairLinkMaker::new(true, Arc::clone(&scope), Arc::clone(&claims));
+        let pair = WebSocketPair::new();
+        let server = on.upgrade(config.clone(), pair.server.clone()).unwrap();
+        assert!(pair.server.is_accepted());
+        assert_eq!(lock(&claims.entries).len(), 1, "open-scope upgrade claims");
+        // The prepared link serves (101 analog) and releases its
+        // claim at link end (r70 owner-only release in the loop).
+        let task = tokio::spawn(server.run());
+        let (_transport, _) = dial_pair(&pair, &config).await;
+        pair.client.hang_up();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        assert_eq!(lock(&claims.entries).len(), 0, "claim released at link end");
+
+        // Scope closed → 503, endpoint untouched, no claim.
+        scope.close();
+        assert!(scope.is_closed());
+        let pair = WebSocketPair::new();
+        let refused = on.upgrade(config.clone(), pair.server.clone()).err().expect("upgrade must refuse");
+        assert!(matches!(refused, PairUpgradeRefusal::ScopeClosed));
+        assert_eq!(refused.status(), Some(503));
+        assert!(!pair.server.is_accepted(), "503 upgrade never accepts");
+        assert_eq!(lock(&claims.entries).len(), 0, "503 upgrade takes no claim");
+
+        // Machines-off still wins over scope-closed (upstream order),
+        // and closing twice stays closed.
+        let pair = WebSocketPair::new();
+        let refused = off.upgrade(config.clone(), pair.server.clone()).err().expect("upgrade must refuse");
+        assert!(matches!(refused, PairUpgradeRefusal::MachinesOff));
+        assert_eq!(refused.status(), Some(404));
+        scope.close();
+        let pair = WebSocketPair::new();
+        let refused = on.upgrade(config.clone(), pair.server.clone()).err().expect("upgrade must refuse");
+        assert_eq!(refused.status(), Some(503), "closed scope stays 503");
     }
 
     /// R75 mirror (workerd-machine-link.test.ts:755-779, ML16):

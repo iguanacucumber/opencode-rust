@@ -24,11 +24,12 @@ observing the 1008 close. CR-labelled (pair emulation, not
 binary-served) per r66.
 
 Remaining workerd-machine-link legs without mirrors: ML6/ML15
-(throwing-JS-object fault injection — structural), ML8
-scope-closed 503 (scope/Pair-class form), ML9 cold-boot resume
-(crypto-structural). ML16 accept-throw permit closed in r75
-(`docs/r75-workerd-accept-permit.md`). All other ML legs are
-mirrored CR or BB.
+(throwing-JS-object fault injection — structural), ML9
+cold-boot resume (crypto-structural), ML7 `isUpgrade` matching
+(in-process form). ML16 accept-throw permit closed in r75
+(`docs/r75-workerd-accept-permit.md`); ML8 maker gate (404/503)
+closed in r76 (`docs/r76-workerd-maker-gate.md`). All other ML
+legs are mirrored CR or BB.
 
 ## Verification
 
