@@ -1165,6 +1165,16 @@ pub(crate) async fn shim_client_mcp_call(body: axum::body::Bytes) -> impl IntoRe
     }
 }
 
+/// Test-only seam for `ServerProcess.start`'s `remoteAccessDenied` report
+/// (`remote-access.test.ts` leg 3): computed from the same policy documents
+/// as the pair gate (`pair_create`), replacing the shim's former hardcoded
+/// `undefined`. Returns `{"denied": <message|null>}`.
+pub(crate) async fn shim_remote_access_denied(State(s): State<crate::AppState>) -> impl IntoResponse {
+    let documents = crate::config::policy_documents(&s.directory);
+    let denied = crate::pairing::remote_access_denied_message(&Value::Array(documents));
+    Json(json!({"denied": denied})).into_response()
+}
+
 pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
     axum::Router::new()
         .route("/__rust_shim/artifact_transform", post(shim_artifact_transform))
@@ -1179,6 +1189,7 @@ pub(crate) fn test_seam_router() -> axum::Router<crate::AppState> {
         .route("/__rust_shim/rpc_override", post(shim_rpc_override))
         .route("/__rust_shim/client_mcp_tools", post(shim_client_mcp_tools))
         .route("/__rust_shim/client_mcp_call", post(shim_client_mcp_call))
+        .route("/__rust_shim/remote_access_denied", post(shim_remote_access_denied))
 }
 
 pub(crate) async fn artifact_list(

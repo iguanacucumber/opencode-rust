@@ -132,8 +132,7 @@ graph (unchanged from the prior baseline).
   live-xAI entitlement), 2 in `tests/official_experimental.rs`
   (Iroh-fixture placeholder, workerd WebSocketPair).
 - **Still shim/intercept-assisted C/B legs:**
-  session-instances,
-  flag-channel, and the third remote-access leg.
+  session-instances and flag-channel (both NOT-RUN).
   `session-admit-location` routes now reach Rust through the r48
   `createEmbeddedRoutes` forwarder (Session create/inbox remain shim
   HTTP proxies); `artifact` is Rust-served end to end through the r48
@@ -151,7 +150,8 @@ graph (unchanged from the prior baseline).
   (`docs/r48-vcs-seam.md`); rpc-handler-errors is Rust-served via
   zero-override embedded forwarding + RPC outcome seam
   (`docs/r48-rpc-handler-seam.md`); client-mcp is Rust-served via WS
-  bridge + MCP seams (`docs/r48-client-mcp-seam.md`);
+  bridge + MCP seams (`docs/r48-client-mcp-seam.md`); remote-access
+  leg 3 is Rust-owned via denied-message seam (`docs/r48-remote-access-seam.md`);
   `worktree` is Rust-served through the r48 plugin-host worktree
   engine (`ctx.worktree`/`ctx.storage`, delegate setup create, strategy
   list/remove, Rust inventory merge) with the Bun-side shim engine
