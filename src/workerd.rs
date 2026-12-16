@@ -1797,6 +1797,7 @@ impl MachineLinkParked {
             socket_id: self.store.socket_id,
             bound_machine: self.store.machine,
             keepalive_interval: self.keepalive_interval,
+            busy_tx: watch::channel(false).0,
         })
     }
 
@@ -1831,6 +1832,11 @@ pub struct PairMachineLinkServer {
     socket_id: u64,
     bound_machine: Option<String>,
     keepalive_interval: Option<Duration>,
+    /// Busy signal for the keeper (upstream `Machines.connect`
+    /// `busy` callback): true while machine work is in flight.
+    /// CR seam — the binary pair path has no driver process work
+    /// to source this from yet.
+    busy_tx: watch::Sender<bool>,
 }
 
 impl PairMachineLinkServer {
@@ -1842,6 +1848,22 @@ impl PairMachineLinkServer {
     #[must_use]
     pub fn outcome(&self) -> &PairServeOutcome {
         &self.outcome
+    }
+
+    /// Mark machine work in flight (upstream `keeper.busy` via
+    /// the `Machines.connect` busy callback): while busy the
+    /// attachment is cleared so a wake closes instead of resuming.
+    pub fn set_machine_busy(&self, busy: bool) {
+        let _ = self.busy_tx.send(busy);
+    }
+
+    /// Whether the link currently counts as keeping the object
+    /// awake (upstream `keepingAwake()`: a busy socket pins the
+    /// object with a pending timer; here the busy state itself is
+    /// the observable, no timer task is spawned).
+    #[must_use]
+    pub fn keeping_awake(&self) -> bool {
+        *self.busy_tx.borrow()
     }
 
     /// Enable WebSocket ping/pong keepalive with `interval`. The first ping is
@@ -1860,12 +1882,22 @@ impl PairMachineLinkServer {
             socket_id,
             bound_machine,
             keepalive_interval,
+            busy_tx,
         } = self;
         let mut store = Some(PairStoreBinding {
             socket_id,
             machine: bound_machine,
         });
-        let result = run_pair_link_loop(endpoint, responder, outcome, keepalive_interval, suspend, &mut store).await;
+        let result = run_pair_link_loop(
+            endpoint,
+            responder,
+            outcome,
+            keepalive_interval,
+            suspend,
+            &mut store,
+            busy_tx.subscribe(),
+        )
+        .await;
         if matches!(result, PairRunEnd::Finished(_)) {
             if let Some(mut binding) = store.take() {
                 binding.drop_link();
@@ -1899,6 +1931,7 @@ enum PairWait {
     Event(PairEvent),
     Tick,
     Suspend,
+    BusySync,
 }
 
 async fn run_pair_link_loop(
@@ -1908,6 +1941,7 @@ async fn run_pair_link_loop(
     keepalive_interval: Option<Duration>,
     mut suspend: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     store: &mut Option<PairStoreBinding>,
+    mut busy_rx: watch::Receiver<bool>,
 ) -> PairRunEnd {
     let Some(mut responder) = responder else {
         endpoint.close(LINK_CLOSE_CODE);
@@ -1924,6 +1958,9 @@ async fn run_pair_link_loop(
         return PairRunEnd::Finished(outcome);
     }
     loop {
+        // Sync busy state before waiting (also covers a busy flip
+        // racing the suspend arm, which persists right after).
+        attachment_keeper.set_busy(&endpoint, *busy_rx.borrow());
         let wait = {
             let ping_at = next_ping_at;
             let tick = async move {
@@ -1937,17 +1974,23 @@ async fn run_pair_link_loop(
                     biased;
                     () = fut.as_mut() => PairWait::Suspend,
                     () = tick => PairWait::Tick,
+                    _ = busy_rx.changed() => PairWait::BusySync,
                     event = endpoint.next_event() => PairWait::Event(event),
                 }
             } else {
                 tokio::select! {
                     biased;
                     () = tick => PairWait::Tick,
+                    _ = busy_rx.changed() => PairWait::BusySync,
                     event = endpoint.next_event() => PairWait::Event(event),
                 }
             }
         };
         match wait {
+            PairWait::BusySync => {
+                attachment_keeper.set_busy(&endpoint, *busy_rx.borrow());
+                continue;
+            }
             PairWait::Suspend => {
                 if responder.is_open() {
                     attachment_keeper.persist(&endpoint, &responder);
@@ -2117,6 +2160,7 @@ pub fn prepare_machine_link_pair(
         socket_id: next_pair_socket_id(),
         bound_machine: None,
         keepalive_interval: None,
+        busy_tx: watch::channel(false).0,
     })
 }
 
@@ -2144,11 +2188,20 @@ pub async fn serve_machine_link_pair(config: MachineLinkConfig, server: WebSocke
 /// upstream `attach` returning false.
 struct AttachmentKeeper {
     cleared: bool,
+    /// Machine work in flight (upstream `keeper.busy`): while
+    /// busy nothing is resumable, so the attachment stays cleared
+    /// and the link counts as keeping the object awake.
+    busy: bool,
+    state: Option<crate::tunnel_ws::LinkResumeSnapshot>,
 }
 
 impl AttachmentKeeper {
     fn new() -> Self {
-        Self { cleared: false }
+        Self {
+            cleared: false,
+            busy: false,
+            state: None,
+        }
     }
 
     fn clear(&mut self, endpoint: &WebSocketEndpoint) {
@@ -2159,12 +2212,32 @@ impl AttachmentKeeper {
         endpoint.clear_attachment();
     }
 
+    /// Mark work in flight / idle (upstream `keeper.busy(busy)`):
+    /// busy clears the attachment (deduped); idle re-attaches the
+    /// last persisted state.
+    fn set_busy(&mut self, endpoint: &WebSocketEndpoint, busy: bool) {
+        if self.busy == busy {
+            return;
+        }
+        self.busy = busy;
+        self.write_out(endpoint);
+    }
+
+    fn persist(&mut self, endpoint: &WebSocketEndpoint, responder: &MachineLinkResponder) {
+        self.state = responder.resume_snapshot();
+        self.write_out(endpoint);
+    }
+
     /// Build the bounded resumable attachment for `Link.Resumable`:
     /// machine, hello without processes/links, and transport
     /// counters (snow live keys are not exportable; the live
     /// transport stays in-process for resume).
-    fn persist(&mut self, endpoint: &WebSocketEndpoint, responder: &MachineLinkResponder) {
-        let Some(snapshot) = responder.resume_snapshot() else {
+    fn write_out(&mut self, endpoint: &WebSocketEndpoint) {
+        if self.busy {
+            self.clear(endpoint);
+            return;
+        }
+        let Some(snapshot) = self.state.as_ref() else {
             self.clear(endpoint);
             return;
         };
@@ -2186,7 +2259,7 @@ impl AttachmentKeeper {
         }
         let mut attachment = json!({
             "v": 1,
-            "machine": snapshot.machine,
+            "machine": snapshot.machine.clone(),
             "hello": hello_json,
             "send_nonce": snapshot.send_nonce,
             "receive_nonce": snapshot.receive_nonce,
@@ -3012,6 +3085,87 @@ mod tests {
 
         pair.client.hang_up();
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// R69 mirror (workerd-machine-link.test.ts:565-590, ML10):
+    /// busy keeper — while machine work is in flight the
+    /// attachment is cleared (nothing resumable) and the link
+    /// counts as keeping the object awake; on idle the attachment
+    /// is restored; a wake mid-work closes 1008 instead of
+    /// resuming. CR-labelled (pair emulation, not binary-served).
+    #[tokio::test]
+    async fn serve_machine_link_pair_busy_keeper_clears_and_wake_mid_work_closes() {
+        async fn wait_attachment(endpoint: &WebSocketEndpoint, present: bool) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let attachment = endpoint.deserialize_attachment();
+                let is_null = attachment == Value::Null;
+                if is_null != present {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "attachment did not reach present={present} within deadline (now {attachment})"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        // Part 1: busy clears + keeps awake; idle restores.
+        let config = link_test_config();
+        let pair = WebSocketPair::new();
+        let server = prepare_machine_link_pair(config.clone(), pair.server.clone()).unwrap();
+        let busy_tx = server.busy_tx.clone();
+        assert!(!server.keeping_awake(), "idle at open: not keeping awake");
+        let task = tokio::spawn(server.run());
+        let (mut transport, _) = dial_pair(&pair, &config).await;
+        pair.client.send_bytes(&encrypt_frame(&mut transport, HELLO)).unwrap();
+        let ping = encrypt_frame(&mut transport, br#"{"type":"ping"}"#);
+        pair.client.send_bytes(&ping).unwrap();
+        let _ = recv_bytes(&pair.client).await;
+        let saved = pair.server.deserialize_attachment();
+        assert_eq!(saved["machine"], "gpu", "attachment present while idle: {saved}");
+
+        busy_tx.send(true).expect("set busy");
+        wait_attachment(&pair.server, false).await;
+        assert!(*busy_tx.borrow(), "keeping awake while busy");
+        busy_tx.send(false).expect("clear busy");
+        wait_attachment(&pair.server, true).await;
+        assert!(!*busy_tx.borrow(), "not keeping awake once idle");
+        let restored = pair.server.deserialize_attachment();
+        assert_eq!(restored["v"], 1);
+        assert_eq!(restored["machine"], "gpu", "attachment restored on idle: {restored}");
+        pair.client.hang_up();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+
+        // Part 2: wake mid-work closes 1008 (never resumes).
+        let pair2 = WebSocketPair::new();
+        let server2 = prepare_machine_link_pair(config.clone(), pair2.server.clone()).unwrap();
+        let busy2 = server2.busy_tx.clone();
+        let (suspend_tx, suspend_rx) = tokio::sync::oneshot::channel::<()>();
+        let task2 = tokio::spawn(server2.run_until_suspended(async move {
+            let _ = suspend_rx.await;
+        }));
+        let (mut transport2, _) = dial_pair(&pair2, &config).await;
+        pair2.client.send_bytes(&encrypt_frame(&mut transport2, HELLO)).unwrap();
+        let ping2 = encrypt_frame(&mut transport2, br#"{"type":"ping"}"#);
+        pair2.client.send_bytes(&ping2).unwrap();
+        let _ = recv_bytes(&pair2.client).await;
+        busy2.send(true).expect("set busy (part 2)");
+        wait_attachment(&pair2.server, false).await;
+        // Park mid-work: the saved attachment must be the cleared one.
+        let _ = suspend_tx.send(());
+        let parked = match tokio::time::timeout(Duration::from_secs(2), task2).await {
+            Ok(Ok(PairRunEnd::Suspended(parked))) => parked,
+            Ok(Ok(PairRunEnd::Finished(_))) => panic!("expected suspended park, got Finished"),
+            Ok(Err(err)) => panic!("park task failed: {err:?}"),
+            Err(_) => panic!("park task timed out"),
+        };
+        assert_eq!(parked.endpoint().deserialize_attachment(), Value::Null, "parked mid-work attachment is null");
+        let refused = parked.reconcile(true, |_| true);
+        assert_eq!(refused, Err(LINK_CLOSE_CODE), "wake mid-work closes 1008");
+        assert_eq!(pair2.server.closed_code(), Some(LINK_CLOSE_CODE));
+        assert!(*busy2.borrow(), "still marked busy at park (wake closed instead of resuming)");
     }
 
     #[tokio::test]
