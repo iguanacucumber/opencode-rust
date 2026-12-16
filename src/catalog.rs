@@ -957,29 +957,47 @@ pub fn merge_models(mut models: Vec<ModelInfo>, extra: Vec<ModelInfo>) -> Vec<Mo
 /// maps are transient and dropped on return. Idempotent: re-running on
 /// already-interned models is a no-op in effect.
 pub fn intern_models(models: &mut [ModelInfo]) {
-    fn intern<T: serde::Serialize + ?Sized>(map: &mut HashMap<String, Arc<T>>, current: &Arc<T>) -> Arc<T> {
-        // `current` is already shared when a previous model interned the
-        // same key; serializing anyway keeps one simple correct path.
+    fn intern<T: serde::Serialize + ?Sized>(
+        map: &mut HashMap<String, Arc<T>>,
+        seen_ptrs: &mut HashMap<usize, Arc<T>>,
+        current: &Arc<T>,
+    ) -> Arc<T> {
+        // Already-shared values from an earlier intern pass reuse the
+        // canonical Arc without serializing again (idempotent re-runs on
+        // startup/refresh stay cheap); distinct ptrs with equal content
+        // still hash through the canonical string map.
+        let ptr = std::ptr::from_ref::<T>(current) as *const () as usize;
+        if let Some(shared) = seen_ptrs.get(&ptr) {
+            return Arc::clone(shared);
+        }
         let key = serde_json::to_string(current).unwrap_or_default();
-        Arc::clone(map.entry(key).or_insert_with(|| Arc::clone(current)))
+        let canonical = Arc::clone(map.entry(key).or_insert_with(|| Arc::clone(current)));
+        seen_ptrs.insert(ptr, Arc::clone(&canonical));
+        canonical
     }
     let mut settings: HashMap<String, Arc<Value>> = HashMap::new();
+    let mut settings_ptrs: HashMap<usize, Arc<Value>> = HashMap::new();
     let mut capabilities: HashMap<String, Arc<Value>> = HashMap::new();
+    let mut capabilities_ptrs: HashMap<usize, Arc<Value>> = HashMap::new();
     let mut variants: HashMap<String, Arc<[Value]>> = HashMap::new();
+    let mut variants_ptrs: HashMap<usize, Arc<[Value]>> = HashMap::new();
     let mut headers: HashMap<String, Arc<BTreeMap<String, String>>> = HashMap::new();
+    let mut headers_ptrs: HashMap<usize, Arc<BTreeMap<String, String>>> = HashMap::new();
     let mut costs: HashMap<String, Arc<Value>> = HashMap::new();
+    let mut costs_ptrs: HashMap<usize, Arc<Value>> = HashMap::new();
     let mut limits: HashMap<String, Arc<Value>> = HashMap::new();
+    let mut limits_ptrs: HashMap<usize, Arc<Value>> = HashMap::new();
     for model in models.iter_mut() {
-        model.settings = intern(&mut settings, &model.settings);
-        model.capabilities = intern(&mut capabilities, &model.capabilities);
-        model.variants = intern(&mut variants, &model.variants);
-        model.headers = intern(&mut headers, &model.headers);
+        model.settings = intern(&mut settings, &mut settings_ptrs, &model.settings);
+        model.capabilities = intern(&mut capabilities, &mut capabilities_ptrs, &model.capabilities);
+        model.variants = intern(&mut variants, &mut variants_ptrs, &model.variants);
+        model.headers = intern(&mut headers, &mut headers_ptrs, &model.headers);
         if let Some(current) = &model.cost {
-            let shared = intern(&mut costs, current);
+            let shared = intern(&mut costs, &mut costs_ptrs, current);
             model.cost = Some(shared);
         }
         if let Some(current) = &model.limit {
-            let shared = intern(&mut limits, current);
+            let shared = intern(&mut limits, &mut limits_ptrs, current);
             model.limit = Some(shared);
         }
     }

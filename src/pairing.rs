@@ -67,13 +67,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// `seed_ms`, pid and a process-wide counter (same pattern as
 /// `crate::events::stream_id`).
 fn fill_random(buf: &mut [u8], seed_ms: i64) {
-    use std::io::Read as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static CTR: AtomicU64 = AtomicU64::new(0);
 
-    let filled = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(buf)).is_ok();
-    if filled {
+    if crate::types::read_urandom(buf) {
         return;
     }
     let ctr = CTR.fetch_add(1, Ordering::Relaxed);
