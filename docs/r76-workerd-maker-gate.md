@@ -35,11 +35,10 @@ wins over closed; double-close stays 503. CR-labelled
 (pair-level maker gate).
 
 Remaining workerd-machine-link legs without mirrors: ML6/ML15
-(throwing send/serialize JS-object faults — structural), ML7
-`isUpgrade` same-site/path matching (in-process form; binary
-route shape covered), ML9 cold-boot resume
-(crypto-structural). ML3 (r74), ML16 (r75), ML8 (this slice)
-are closed.
+(throwing send/serialize JS-object faults — structural), ML9
+cold-boot resume (crypto-structural). ML3 (r74), ML16 (r75),
+ML8 (this slice) are closed, as is ML7 `isUpgrade` (r77,
+`docs/r77-workerd-is-upgrade.md`).
 
 ## Verification
 

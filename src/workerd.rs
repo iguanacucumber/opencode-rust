@@ -2376,6 +2376,108 @@ impl PairLinkMaker {
     }
 }
 
+/// Path the router matches for the machine link
+/// (`MACHINE_LINK_PATH`, protocol `groups/machine.ts`).
+pub const PAIR_MACHINE_LINK_PATH: &str = "/api/experimental/machine/link";
+
+fn pair_header<'a>(headers: &'a [(&str, &str)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim())
+}
+
+/// Pathname of `url` as `URL.parse(url, "http://localhost")?.pathname`:
+/// the part after scheme/authority (or the whole string when
+/// path-only), without query/fragment. Relative references resolve
+/// against the base, so a bare `api/...` reads as `/api/...`.
+fn pair_url_pathname(url: &str) -> String {
+    let path: &str = if url.starts_with('/') {
+        url
+    } else if let Some(scheme_end) = url.find("//") {
+        match url[scheme_end + 2..].find('/') {
+            Some(i) => &url[scheme_end + 2 + i..],
+            None => "/",
+        }
+    } else {
+        url
+    };
+    let end = path.find(|c| c == '?' || c == '#').unwrap_or(path.len());
+    let path = &path[..end];
+    if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    }
+}
+
+fn pair_url_authority(url: &str) -> Option<&str> {
+    let scheme_end = url.find("//")?;
+    let rest = &url[scheme_end + 2..];
+    let end = rest.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// Pair-level mirror of upstream `WorkerdMachineLink.isUpgrade`
+/// (`workerd-machine-link.ts:390`): a GET with `Upgrade: websocket`
+/// (value case-insensitive; `Connection` is hop-by-hop and NOT
+/// checked) whose URL pathname is exactly the machine-link path,
+/// and which `RequestSite.rejected` does not refuse (cross-site
+/// browser upgrades from unallowed origins are left for the
+/// router's 403). Site rejection reuses the binary route's
+/// `is_cross_site_api_request` so both surfaces share one impl.
+pub fn pair_is_upgrade(method: &str, url: &str, headers: &[(&str, &str)], extra_origins: &[String]) -> bool {
+    if !method.eq_ignore_ascii_case("GET") {
+        return false;
+    }
+    if !pair_header(headers, "upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket")) {
+        return false;
+    }
+    let pathname = pair_url_pathname(url);
+    if pathname != PAIR_MACHINE_LINK_PATH {
+        return false;
+    }
+    let mut map = axum::http::HeaderMap::new();
+    for (key, value) in headers {
+        if let (Ok(name), Ok(val)) = (
+            axum::http::HeaderName::from_bytes(key.as_bytes()),
+            axum::http::HeaderValue::from_str(value),
+        ) {
+            map.append(name, val);
+        }
+    }
+    // `HttpServerRequest.fromWeb` reads the host from the URL when
+    // no Host header rode along (fetch Requests carry none).
+    if !map.contains_key(axum::http::header::HOST) {
+        if let Some(authority) = pair_url_authority(url) {
+            if let Ok(val) = axum::http::HeaderValue::from_str(authority) {
+                map.insert(axum::http::header::HOST, val);
+            }
+        }
+    }
+    !crate::is_cross_site_api_request(&map, &axum::http::Method::GET, &pathname, extra_origins)
+}
+
+impl PairLinkMaker {
+    /// Upstream handler shape (`make`'s return): `None` (the
+    /// router answers) unless `pair_is_upgrade`, else the upgrade
+    /// gate + prepare. `extra_origins` is the CORS allowlist.
+    pub fn handle(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        extra_origins: &[String],
+        config: MachineLinkConfig,
+        server: WebSocketEndpoint,
+    ) -> Option<Result<PairMachineLinkServer, PairUpgradeRefusal>> {
+        if !pair_is_upgrade(method, url, headers, extra_origins) {
+            return None;
+        }
+        Some(self.upgrade(config, server))
+    }
+}
+
 /// Serve the home side of a machine link over the server half of a pair.
 pub async fn serve_machine_link_pair(config: MachineLinkConfig, server: WebSocketEndpoint) -> PairServeOutcome {
     match prepare_machine_link_pair(config, server.clone()) {
@@ -3703,6 +3805,103 @@ mod tests {
             LINK_CLOSE_CODE,
             "peer observes the 1008 close"
         );
+    }
+
+    /// R77 mirror (workerd-machine-link.test.ts:298-319, ML7):
+    /// `isUpgrade` matches only a same-site GET WebSocket upgrade
+    /// to exactly the machine-link path — cross-site upgrades
+    /// from unallowed origins, non-upgrades and other paths are
+    /// left to the router (`None` from the handler shape).
+    /// `Connection` is not required (hop-by-hop on workerd).
+    /// CR-labelled: pair-level predicate over plain request data,
+    /// delegating site rejection to the binary's shared impl.
+    #[test]
+    fn pair_is_upgrade_matches_only_same_site_get_link_upgrades() {
+        let link = "http://opencode.local/api/experimental/machine/link";
+        // The four upstream assertions.
+        assert!(pair_is_upgrade("GET", link, &[("upgrade", "websocket")], &[]));
+        assert!(!pair_is_upgrade(
+            "GET",
+            link,
+            &[
+                ("upgrade", "websocket"),
+                ("sec-fetch-site", "cross-site"),
+                ("origin", "https://evil.example"),
+            ],
+            &[]
+        ));
+        assert!(!pair_is_upgrade("GET", link, &[], &[]));
+        assert!(!pair_is_upgrade(
+            "GET",
+            "http://opencode.local/api/other",
+            &[("upgrade", "websocket")],
+            &[]
+        ));
+        // Direct consequences of the source: header value case,
+        // query strings, non-GET, and same-host origins pass.
+        assert!(pair_is_upgrade(
+            "GET",
+            "http://opencode.local/api/experimental/machine/link?ticket=abc",
+            &[("Upgrade", "WebSocket")],
+            &[]
+        ));
+        assert!(!pair_is_upgrade("POST", link, &[("upgrade", "websocket")], &[]));
+        assert!(pair_is_upgrade(
+            "GET",
+            link,
+            &[
+                ("upgrade", "websocket"),
+                ("sec-fetch-site", "cross-site"),
+                ("origin", "http://opencode.local"),
+            ],
+            &[]
+        ));
+        assert!(!pair_is_upgrade(
+            "GET",
+            link,
+            &[
+                ("upgrade", "websocket"),
+                ("sec-fetch-site", "cross-site"),
+                ("sec-fetch-mode", "navigate"),
+            ],
+            &[]
+        ));
+    }
+
+    /// R77 mirror (handler half of ML7): non-upgrades return
+    /// `None` (untouched endpoint, no claim); a real upgrade
+    /// reaches the maker gate.
+    #[test]
+    fn pair_maker_handle_leaves_non_upgrades_to_the_router() {
+        let config = link_test_config();
+        let claims = Arc::new(PairClaims::new());
+        let maker = PairLinkMaker::new(true, Arc::new(PairLinkScope::new()), Arc::clone(&claims));
+        let pair = WebSocketPair::new();
+        let none = maker.handle(
+            "GET",
+            "http://opencode.local/api/experimental/machine/link",
+            &[],
+            &[],
+            config.clone(),
+            pair.server.clone(),
+        );
+        assert!(none.is_none(), "non-upgrade is not handled");
+        assert!(!pair.server.is_accepted());
+        assert_eq!(lock(&claims.entries).len(), 0);
+
+        let pair = WebSocketPair::new();
+        let handled = maker
+            .handle(
+                "GET",
+                "http://opencode.local/api/experimental/machine/link",
+                &[("upgrade", "websocket")],
+                &[],
+                config,
+                pair.server.clone(),
+            )
+            .expect("upgrade is handled");
+        assert!(handled.is_ok(), "open-scope upgrade prepares");
+        assert!(pair.server.is_accepted());
     }
 
     /// R76 mirror (workerd-machine-link.test.ts:320-360, ML8):
