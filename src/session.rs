@@ -1168,13 +1168,7 @@ impl Engine {
         if let Some(s) = lock_unpoisoned(&self.sessions).get(id) {
             return Ok((s.info.clone(), s.messages.clone()));
         }
-        let info = self
-            .db
-            .list_sessions()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(id))
-            .context("session not found")?;
+        let info = self.db.get_active_session(id).unwrap_or_default().context("session not found")?;
         let messages = self.db.list_messages(id).unwrap_or_default();
         lock_unpoisoned(&self.sessions).insert(
             id.to_string(),

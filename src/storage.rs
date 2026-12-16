@@ -1582,6 +1582,16 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// One active (non-archived) session row by id, matching the predicate
+    /// `list_sessions` uses, without reading/parsing every session.
+    pub fn get_active_session(&self, id: &str) -> anyhow::Result<Option<Value>> {
+        let c = self.conn.lock().unwrap();
+        let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1 AND COALESCE(archived, 0) = 0");
+        let mut stmt = c.prepare(&sql)?;
+        let mut rows = stmt.query_map([id], session_from_row)?;
+        Ok(rows.next().transpose()?)
+    }
+
     /// Same JSON shape as `list_sessions` entries. Archived sessions are still
     /// returned here; only listing hides them.
     pub fn get_session(&self, id: &str) -> anyhow::Result<Option<Value>> {

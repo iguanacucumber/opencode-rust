@@ -474,6 +474,12 @@ async fn list_providers(
     let pending_config = pending_config_provider_ids(&dir);
     // Managed-policy gate: providers whose integration is denied by
     // `integration.use` (or denied by id via `provider.use`) are dropped.
+    // Load policy documents once for the whole listing rather than per rule.
+    let policy_docs = if s.registry.infos.is_empty() {
+        Vec::new()
+    } else {
+        config::policy_documents(&dir)
+    };
     let infos: Vec<_> = s
         .registry
         .infos
@@ -489,8 +495,10 @@ async fn list_providers(
                     p.id.clone()
                 }
             });
-            routes_misc::policy_match_effect(&dir, "integration.use", &integration).as_deref() != Some("deny")
-                && routes_misc::policy_match_effect(&dir, "provider.use", &p.id).as_deref() != Some("deny")
+            routes_misc::policy_match_effect_in_documents(&policy_docs, "integration.use", &integration).as_deref()
+                != Some("deny")
+                && routes_misc::policy_match_effect_in_documents(&policy_docs, "provider.use", &p.id).as_deref()
+                    != Some("deny")
         })
         .cloned()
         .collect();

@@ -9633,6 +9633,15 @@ impl ClientMcpAttach {
         Err("client MCP tools/list pagination exceeded 100 pages".to_string())
     }
 
+    /// Bounded `tools/list` refresh used when an attach is promoted
+    /// from below the stack (it may have changed tools while hidden).
+    async fn refresh_tools_bounded(&self) -> Result<Vec<serde_json::Value>, String> {
+        match tokio::time::timeout(self.catalog_timeout, self.list_tools()).await {
+            Ok(result) => result,
+            Err(_) => Err(format!("timed out after {:?} refreshing client MCP tools", self.catalog_timeout)),
+        }
+    }
+
     /// Relay one `tools/call` to this attached host and return its
     /// raw result. `params` is `{name, arguments}` plus, only when a
     /// session id is given, `_meta: {"ai.opencode/sessionID": ...}`
@@ -9749,17 +9758,16 @@ fn client_mcp_file_uri(directory: &str) -> String {
     uri
 }
 
-/// Live attached hosts keyed by `(directory, name)` — the attach
+/// Live attached hosts stacked per `(directory, name)` — the attach
 /// registry behind [`client_mcp_attach_tools`] and
 /// [`client_mcp_call_tool`]. An attach registers only after its
 /// handshake + `tools/list` succeed (upstream registers the entry
 /// the same way, after `connect` + `tools()`), and deregisters on
-/// socket end. A second attach under the same key shadows the
-/// first (latest wins); upstream stacks attaches per name with
-/// fallback to the previous entry on close — that stack/fallback
-/// is a remaining gap here (the shadowed socket stays connected,
-/// it just stops serving the registry).
-static CLIENT_MCP_ATTACHES: std::sync::LazyLock<Mutex<HashMap<(String, String), Arc<ClientMcpAttach>>>> =
+/// socket end. A second attach under the same key is pushed on top
+/// and serves tools (latest wins); closing it falls back to the
+/// previous live attach, which is refreshed so changes hidden behind
+/// the top attach become visible.
+static CLIENT_MCP_ATTACHES: std::sync::LazyLock<Mutex<HashMap<(String, String), Vec<Arc<ClientMcpAttach>>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn register_client_mcp_attach(attach: Arc<ClientMcpAttach>) {
@@ -9769,22 +9777,49 @@ fn register_client_mcp_attach(attach: Arc<ClientMcpAttach>) {
     if attach.is_closed() {
         return;
     }
-    registry.insert((attach.directory.clone(), attach.name.clone()), attach);
+    let stack = registry.entry((attach.directory.clone(), attach.name.clone())).or_default();
+    stack.retain(|existing| !existing.is_closed());
+    stack.push(attach);
+}
+
+fn schedule_client_mcp_attach_refresh(attach: Arc<ClientMcpAttach>) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let _ = attach.refresh_tools_bounded().await;
+    });
 }
 
 fn unregister_client_mcp_attach(attach: &Arc<ClientMcpAttach>) {
-    let mut registry = lock(&*CLIENT_MCP_ATTACHES);
-    let key = (attach.directory.clone(), attach.name.clone());
-    if registry.get(&key).is_some_and(|current| Arc::ptr_eq(current, attach)) {
-        registry.remove(&key);
+    let promoted = {
+        let mut registry = lock(&*CLIENT_MCP_ATTACHES);
+        let key = (attach.directory.clone(), attach.name.clone());
+        let mut promoted = None;
+        if let Some(stack) = registry.get_mut(&key) {
+            let was_top = stack.last().is_some_and(|current| Arc::ptr_eq(current, attach));
+            stack.retain(|existing| !Arc::ptr_eq(existing, attach) && !existing.is_closed());
+            if was_top {
+                promoted = stack.last().cloned();
+            }
+            if stack.is_empty() {
+                registry.remove(&key);
+            }
+        }
+        promoted
+    };
+    if let Some(attach) = promoted {
+        schedule_client_mcp_attach_refresh(attach);
     }
 }
 
-/// The live attach registered for `(directory, name)`, if any.
+/// The top live attach registered for `(directory, name)`, if any.
 #[must_use]
 #[allow(dead_code)]
 pub(crate) fn client_mcp_attach_for(directory: &str, name: &str) -> Option<Arc<ClientMcpAttach>> {
-    lock(&*CLIENT_MCP_ATTACHES).get(&(directory.to_string(), name.to_string())).cloned()
+    lock(&*CLIENT_MCP_ATTACHES)
+        .get(&(directory.to_string(), name.to_string()))
+        .and_then(|stack| stack.iter().rev().find(|attach| !attach.is_closed()).cloned())
 }
 
 /// Cached tool definitions of the attach registered for
@@ -9805,7 +9840,7 @@ pub(crate) fn client_mcp_attaches(directory: &str) -> Vec<String> {
     let registry = lock(&*CLIENT_MCP_ATTACHES);
     let mut names: Vec<String> = registry
         .iter()
-        .filter(|((dir, _), attach)| dir == directory && !attach.is_closed())
+        .filter(|((dir, _), stack)| dir == directory && stack.iter().any(|attach| !attach.is_closed()))
         .map(|((_, name), _)| name.clone())
         .collect();
     names.sort();
@@ -10058,6 +10093,36 @@ mod client_mcp_lifecycle_tests {
         assert_eq!(result, Ok(()));
     }
 
+    async fn handshaken_attach(
+        name: &str,
+        directory: &str,
+        tools: serde_json::Value,
+    ) -> (Arc<ClientMcpAttach>, mpsc::UnboundedReceiver<String>) {
+        let (attach, mut rx) = fake_attach(name, directory, Duration::from_secs(2));
+        drive_handshake(&attach, &mut rx, tools).await;
+        register_client_mcp_attach(attach.clone());
+        (attach, rx)
+    }
+
+    fn tool_names(attach: &Arc<ClientMcpAttach>) -> Vec<String> {
+        attach
+            .tools_snapshot()
+            .iter()
+            .filter_map(|tool| tool.get("name").and_then(serde_json::Value::as_str).map(str::to_string))
+            .collect()
+    }
+
+    async fn wait_for_tool_names(attach: &Arc<ClientMcpAttach>, expected: &[&str]) {
+        let expected: Vec<String> = expected.iter().map(|name| (*name).to_string()).collect();
+        for _ in 0..200 {
+            if tool_names(attach) == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("tools did not refresh to {expected:?}, got {:?}", tool_names(attach));
+    }
+
     #[tokio::test]
     async fn server_initiated_handshake_lists_tools_call_relays_and_disconnect_deregisters() {
         let directory = "/tmp/opencode-client-mcp-unit-1";
@@ -10302,6 +10367,198 @@ mod client_mcp_lifecycle_tests {
         unregister_client_mcp_attach(&gamma);
         assert_eq!(client_mcp_attaches(dir_a), Vec::<String>::new());
         assert_eq!(client_mcp_attaches(dir_b), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn stacked_attaches_latest_wins() {
+        let directory = "/tmp/opencode-client-mcp-stack-latest";
+        let name = "stacklatest";
+        let (first, _rx_first) = handshaken_attach(
+            name,
+            directory,
+            serde_json::json!([{"name": "first", "inputSchema": {"type": "object"}}]),
+        )
+        .await;
+        let (second, _rx_second) = handshaken_attach(
+            name,
+            directory,
+            serde_json::json!([{"name": "second", "inputSchema": {"type": "object"}}]),
+        )
+        .await;
+
+        let top = client_mcp_attach_for(directory, name).expect("top attach registered");
+        assert!(Arc::ptr_eq(&top, &second), "latest attach wins");
+        assert_eq!(tool_names(&second), vec!["second".to_string()]);
+        assert_eq!(client_mcp_attaches(directory), vec![name.to_string()]);
+
+        // Remove the lower entry before the top so no promotion refresh is left pending.
+        unregister_client_mcp_attach(&first);
+        let top = client_mcp_attach_for(directory, name).expect("top remains");
+        assert!(Arc::ptr_eq(&top, &second), "closing a lower attach leaves top serving");
+        unregister_client_mcp_attach(&second);
+        assert!(client_mcp_attach_for(directory, name).is_none());
+        assert!(client_mcp_attaches(directory).is_empty());
+    }
+
+    #[tokio::test]
+    async fn closing_top_falls_back_and_refreshes_promoted_attach() {
+        let directory = "/tmp/opencode-client-mcp-stack-fallback";
+        let name = "stackfallback";
+        let (first, mut rx_first) = handshaken_attach(
+            name,
+            directory,
+            serde_json::json!([{"name": "first-old", "inputSchema": {"type": "object"}}]),
+        )
+        .await;
+        let (second, _rx_second) = handshaken_attach(
+            name,
+            directory,
+            serde_json::json!([{"name": "second", "inputSchema": {"type": "object"}}]),
+        )
+        .await;
+
+        // A hidden attach's list_changed may relist its own cache, but the
+        // served top attach and its tools stay unchanged.
+        first.deliver(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+        let hidden_relist = recv_frame(&mut rx_first).await;
+        assert_eq!(hidden_relist["method"], "tools/list", "{hidden_relist}");
+        assert_eq!(hidden_relist["id"], 3);
+        reply_result(
+            &first,
+            &hidden_relist["id"],
+            serde_json::json!({"tools": [{"name": "first-hidden", "inputSchema": {"type": "object"}}]}),
+        );
+        wait_for_tool_names(&first, &["first-hidden"]).await;
+        assert_eq!(tool_names(&second), vec!["second".to_string()]);
+        assert_eq!(
+            client_mcp_attach_tools(directory, name).expect("top tools"),
+            second.tools_snapshot(),
+            "hidden relist must not change served tools"
+        );
+
+        // Closing the top promotes the lower live attach and triggers a
+        // bounded tools/list refresh that reflects changes made while hidden.
+        second.fail_all("client MCP connection closed");
+        unregister_client_mcp_attach(&second);
+        let promoted = client_mcp_attach_for(directory, name).expect("fallback attach");
+        assert!(Arc::ptr_eq(&promoted, &first), "previous attach takes over");
+
+        let refresh = recv_frame(&mut rx_first).await;
+        assert_eq!(refresh["method"], "tools/list", "{refresh}");
+        assert_eq!(refresh["id"], 4);
+        reply_result(
+            &first,
+            &refresh["id"],
+            serde_json::json!({"tools": [{"name": "first-promoted", "inputSchema": {"type": "object"}}]}),
+        );
+        wait_for_tool_names(&first, &["first-promoted"]).await;
+        assert_eq!(tool_names(&promoted), vec!["first-promoted".to_string()]);
+        assert_eq!(client_mcp_attaches(directory), vec![name.to_string()]);
+
+        unregister_client_mcp_attach(&first);
+        assert!(client_mcp_attach_for(directory, name).is_none());
+    }
+
+    #[tokio::test]
+    async fn closing_lower_attach_leaves_top_unchanged() {
+        let directory = "/tmp/opencode-client-mcp-stack-lower";
+        let name = "stacklower";
+        let (first, _rx_first) = handshaken_attach(
+            name,
+            directory,
+            serde_json::json!([{"name": "lower", "inputSchema": {"type": "object"}}]),
+        )
+        .await;
+        let (second, mut rx_second) = handshaken_attach(
+            name,
+            directory,
+            serde_json::json!([{"name": "top", "inputSchema": {"type": "object"}}]),
+        )
+        .await;
+
+        first.fail_all("client MCP connection closed");
+        unregister_client_mcp_attach(&first);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let top = client_mcp_attach_for(directory, name).expect("top remains");
+        assert!(Arc::ptr_eq(&top, &second));
+        assert_eq!(tool_names(&top), vec!["top".to_string()]);
+        assert_eq!(client_mcp_attach_tools(directory, name), Some(second.tools_snapshot()));
+        assert!(rx_second.try_recv().is_err(), "removing a lower attach must not refresh the top");
+        assert_eq!(client_mcp_attaches(directory), vec![name.to_string()]);
+
+        unregister_client_mcp_attach(&second);
+        assert!(client_mcp_attach_for(directory, name).is_none());
+    }
+
+    #[test]
+    fn attach_stack_prunes_closed_entries_and_skips_closed_registration() {
+        let directory = "/tmp/opencode-client-mcp-stack-prune";
+        let name = "stackprune";
+        let key = (directory.to_string(), name.to_string());
+
+        let (closed, _rx_closed) = fake_attach(name, directory, Duration::from_secs(2));
+        closed.fail_all("closed before register");
+        register_client_mcp_attach(closed);
+        assert!(client_mcp_attach_for(directory, name).is_none());
+        assert!(
+            lock(&*CLIENT_MCP_ATTACHES).get(&key).is_none(),
+            "closed attach must never be registered"
+        );
+
+        let (below, _rx_below) = fake_attach(name, directory, Duration::from_secs(2));
+        register_client_mcp_attach(below.clone());
+        let (dead_middle, _rx_dead_middle) = fake_attach(name, directory, Duration::from_secs(2));
+        register_client_mcp_attach(dead_middle.clone());
+        dead_middle.fail_all("closed while below top");
+        let (top, _rx_top) = fake_attach(name, directory, Duration::from_secs(2));
+        register_client_mcp_attach(top.clone());
+        {
+            let registry = lock(&*CLIENT_MCP_ATTACHES);
+            let stack = registry.get(&key).expect("stack present");
+            assert_eq!(stack.len(), 2, "closed middle entry pruned on register");
+            assert!(Arc::ptr_eq(&stack[0], &below));
+            assert!(Arc::ptr_eq(&stack[1], &top));
+        }
+        assert!(Arc::ptr_eq(&client_mcp_attach_for(directory, name).expect("top live"), &top));
+
+        // A closed attach registered later leaves the live stack untouched.
+        let (late_closed, _rx_late_closed) = fake_attach(name, directory, Duration::from_secs(2));
+        late_closed.fail_all("closed before late register");
+        register_client_mcp_attach(late_closed);
+        assert_eq!(lock(&*CLIENT_MCP_ATTACHES).get(&key).expect("stack present").len(), 2);
+
+        // Removing the top without a runtime falls back without panicking.
+        unregister_client_mcp_attach(&top);
+        assert!(Arc::ptr_eq(&client_mcp_attach_for(directory, name).expect("fallback live"), &below));
+
+        // unregister removes by pointer identity anywhere in the stack and
+        // prunes closed entries even when removing a non-top entry.
+        let (middle, _rx_middle) = fake_attach(name, directory, Duration::from_secs(2));
+        let (top2, _rx_top2) = fake_attach(name, directory, Duration::from_secs(2));
+        register_client_mcp_attach(middle);
+        register_client_mcp_attach(top2.clone());
+        below.fail_all("closed lower");
+        let middle = {
+            let registry = lock(&*CLIENT_MCP_ATTACHES);
+            let stack = registry.get(&key).expect("stack present");
+            assert_eq!(stack.len(), 3);
+            stack[1].clone()
+        };
+        unregister_client_mcp_attach(&middle);
+        {
+            let registry = lock(&*CLIENT_MCP_ATTACHES);
+            let stack = registry.get(&key).expect("stack present");
+            assert_eq!(stack.len(), 1, "removed middle and pruned closed lower entry");
+            assert!(Arc::ptr_eq(&stack[0], &top2));
+        }
+        assert!(Arc::ptr_eq(&client_mcp_attach_for(directory, name).expect("top2 live"), &top2));
+
+        top2.fail_all("closed top");
+        unregister_client_mcp_attach(&top2);
+        assert!(lock(&*CLIENT_MCP_ATTACHES).get(&key).is_none(), "empty stack key removed");
+        assert!(client_mcp_attach_for(directory, name).is_none());
+        assert!(client_mcp_attaches(directory).is_empty());
     }
 
     #[test]

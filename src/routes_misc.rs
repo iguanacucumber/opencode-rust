@@ -1104,7 +1104,14 @@ fn provider_use_denied(directory: &str, resource: &str) -> bool {
 /// project allow cannot erase a system/global/managed deny by replacing the
 /// `policies` array. `None` when no rule matches (defaults to allow).
 pub(crate) fn policy_match_effect(directory: &str, action: &str, resource: &str) -> Option<String> {
-    for doc in crate::config::policy_documents(directory) {
+    policy_match_effect_in_documents(&crate::config::policy_documents(directory), action, resource)
+}
+
+/// [`policy_match_effect`] against already-loaded raw policy documents, for
+/// callers evaluating several actions/resources in one request without
+/// re-walking and re-parsing every config file each time.
+pub(crate) fn policy_match_effect_in_documents(docs: &[Value], action: &str, resource: &str) -> Option<String> {
+    for doc in docs {
         let mut found: Option<String> = None;
         for section in [doc.pointer("/experimental/policies"), doc.get("policies")] {
             let Some(rules) = section.and_then(|v| v.as_array()) else {
