@@ -8,6 +8,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 const SESSION_COLUMNS: &str = "id, project_id, directory, agent, model_json, title, cost, tokens_json, time_created, time_updated, parent_id, location_json, metadata_json, permissions_json, time_archived, revert_json";
 
+fn next_message_seq_on(conn: &Connection, session_id: &str) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(COALESCE(seq, rowid)), 0) + 1 FROM messages WHERE session_id = ?1",
+        [session_id],
+        |r| r.get(0),
+    )
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1455,7 +1463,7 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
            id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER, seq INTEGER, time_updated INTEGER);
          CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, time_created);
          CREATE TABLE IF NOT EXISTS inbox_items (
-           id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT, payload_json TEXT, delivery TEXT, time_created INTEGER, consumed INTEGER DEFAULT 0);
+           id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT, payload_json TEXT, delivery TEXT, time_created INTEGER, consumed INTEGER DEFAULT 0, enqueued_seq INTEGER DEFAULT 0);
          CREATE INDEX IF NOT EXISTS idx_inbox_session ON inbox_items(session_id, time_created);
          CREATE TABLE IF NOT EXISTS events (
            seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER);
@@ -1486,6 +1494,10 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
     ] {
         let _ = conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {col}"), []);
     }
+    // DBs created before revert inbox truncation: track the enqueue sequence
+    // so `session.revert.committed` can drop pending items from the boundary
+    // onward (upstream `SessionInbox.enqueued_seq`). Legacy rows keep 0.
+    let _ = conn.execute("ALTER TABLE inbox_items ADD COLUMN enqueued_seq INTEGER DEFAULT 0", []);
     // DBs created before the r10 blob wire columns: add them (no-op if
     // present, incl. fresh DBs whose CREATE above already has them).
     migrate_blob_catalog(conn);
@@ -1795,6 +1807,22 @@ impl Db {
     /// wire shape: `id`, `sessionID`, `type` (-> `kind`), `payload`,
     /// `delivery`, `time.created` (defaults to now when absent).
     pub fn insert_inbox(&self, item: &Value) -> anyhow::Result<()> {
+        let seq = {
+            let c = self.conn.lock().unwrap();
+            let session_id = item
+                .get("sessionID")
+                .or_else(|| item.get("session_id"))
+                .and_then(|v| v.as_str())
+                .filter(|session_id| !session_id.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("inbox item missing string `sessionID`"))?;
+            next_message_seq_on(&c, session_id).unwrap_or(0)
+        };
+        self.insert_inbox_with_seq(item, seq)
+    }
+
+    /// Like [`Db::insert_inbox`], storing the caller-assigned `enqueued_seq`
+    /// used by revert commit to drop pending items from the boundary onward.
+    pub fn insert_inbox_with_seq(&self, item: &Value, enqueued_seq: i64) -> anyhow::Result<()> {
         let id = item
             .get("id")
             .and_then(|v| v.as_str())
@@ -1817,19 +1845,36 @@ impl Db {
             .unwrap_or_else(now_ms);
         let c = self.conn.lock().unwrap();
         c.execute(
-            "INSERT OR REPLACE INTO inbox_items(id, session_id, kind, payload_json, delivery, time_created, consumed) VALUES(?1,?2,?3,?4,?5,?6,0)",
-            rusqlite::params![id, session_id, kind, payload, delivery, created],
+            "INSERT OR REPLACE INTO inbox_items(id, session_id, kind, payload_json, delivery, time_created, consumed, enqueued_seq) VALUES(?1,?2,?3,?4,?5,?6,0,?7)",
+            rusqlite::params![id, session_id, kind, payload, delivery, created, enqueued_seq],
         )?;
         Ok(())
+    }
+
+    /// Next per-session message sequence (`max(effective seq) + 1`, the same
+    /// allocation `message_insert_on` and the compat trigger use).
+    pub fn next_message_seq(&self, session_id: &str) -> anyhow::Result<i64> {
+        let c = self.conn.lock().unwrap();
+        Ok(next_message_seq_on(&c, session_id)?)
     }
 
     /// Pending (unconsumed) inbox items for `session_id`, oldest first.
     /// Wire shape: `{"id", "sessionID", "type", "payload", "delivery",
     /// "time": {"created"}}` (`type` is the stored `kind`).
     pub fn list_inbox(&self, session_id: &str) -> anyhow::Result<Vec<Value>> {
+        Ok(self
+            .list_inbox_with_seq(session_id)?
+            .into_iter()
+            .map(|(item, _)| item)
+            .collect())
+    }
+
+    /// [`Db::list_inbox`] paired with each stored `enqueued_seq` so `Engine`
+    /// can hydrate pending items with their revert-truncation position.
+    pub fn list_inbox_with_seq(&self, session_id: &str) -> anyhow::Result<Vec<(Value, i64)>> {
         let c = self.conn.lock().unwrap();
         let mut stmt = c.prepare(
-            "SELECT id, session_id, kind, payload_json, delivery, time_created FROM inbox_items \
+            "SELECT id, session_id, kind, payload_json, delivery, time_created, enqueued_seq FROM inbox_items \
              WHERE session_id = ?1 AND COALESCE(consumed, 0) = 0 ORDER BY time_created ASC, rowid ASC",
         )?;
         let rows = stmt.query_map([session_id], |r| {
@@ -1842,12 +1887,26 @@ impl Db {
                 .unwrap_or(Value::Null);
             let delivery: Option<String> = r.get(4)?;
             let created: i64 = r.get::<_, Option<i64>>(5)?.unwrap_or(0);
-            Ok(serde_json::json!({
-                "id": id, "sessionID": session_id, "type": kind, "payload": payload,
-                "delivery": delivery, "time": {"created": created}
-            }))
+            let enqueued_seq: i64 = r.get::<_, Option<i64>>(6)?.unwrap_or(0);
+            Ok((
+                serde_json::json!({
+                    "id": id, "sessionID": session_id, "type": kind, "payload": payload,
+                    "delivery": delivery, "time": {"created": created}
+                }),
+                enqueued_seq,
+            ))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Delete pending inbox rows enqueued at/after `seq` (revert commit).
+    pub fn delete_inbox_from_seq(&self, session_id: &str, seq: i64) -> anyhow::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "DELETE FROM inbox_items WHERE session_id = ?1 AND enqueued_seq >= ?2",
+            rusqlite::params![session_id, seq],
+        )?;
+        Ok(())
     }
 
     /// Delete an inbox item by id; `Ok(true)` iff a row was removed.
@@ -2072,6 +2131,70 @@ impl Db {
     pub fn count_messages(&self, session_id: &str) -> anyhow::Result<i64> {
         let c = self.conn.lock().unwrap();
         Ok(c.query_row("SELECT COUNT(*) FROM messages WHERE session_id = ?1", [session_id], |r| r.get(0))?)
+    }
+
+    /// Ordered message ids only (`(time_created, id)`, the [`Db::list_messages`]
+    /// order) without reading/parsing any `data_json` payload. Used by
+    /// `Engine::messages` to detect that every persisted id is already in the
+    /// RAM cache and skip a full transcript reload.
+    pub fn message_ids(&self, session_id: &str) -> anyhow::Result<Vec<String>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT id FROM messages WHERE session_id = ?1 ORDER BY time_created, id")?;
+        let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Whether any stored row still has a residual NULL `seq` (direct-table
+    /// writers). Durable pagination orders by `seq` only when every row has
+    /// one; otherwise callers fall back to the rowid-based full path so
+    /// NULL-`seq` rows stay ordered exactly as before.
+    pub fn has_null_message_seq(&self, session_id: &str) -> anyhow::Result<bool> {
+        let c = self.conn.lock().unwrap();
+        let found: Option<i64> = c
+            .query_row(
+                "SELECT 1 FROM messages WHERE session_id = ?1 AND seq IS NULL LIMIT 1",
+                [session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Raw SQL page over durable order (`seq`), with `type` filtered in SQL
+    /// (`json_extract(data_json, '$.type')`) and bounded to `limit` rows so a
+    /// page costs O(page) instead of parsing the whole transcript. Returns
+    /// `(id, data_json)` pairs for the caller to decode outside the DB lock,
+    /// preserving its stored-decode-failure logging/fallback. `descending`
+    /// selects `seq < anchor_seq` ordered DESC (the next page toward older
+    /// rows); otherwise `seq > anchor_seq` ordered ASC. An absent anchor opens
+    /// the first page in that direction. Residual NULL-`seq` rows are guarded
+    /// by [`Db::has_null_message_seq`] before callers use this path.
+    pub fn list_messages_page_by_seq(
+        &self,
+        session_id: &str,
+        type_filter: Option<&str>,
+        descending: bool,
+        anchor_seq: Option<i64>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let c = self.conn.lock().unwrap();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql = if descending {
+            "SELECT id, data_json FROM messages WHERE session_id = ?1 \
+             AND (?2 IS NULL OR json_extract(data_json, '$.type') = ?2) \
+             AND (?3 IS NULL OR seq < ?3) \
+             ORDER BY seq DESC, rowid DESC LIMIT ?4"
+        } else {
+            "SELECT id, data_json FROM messages WHERE session_id = ?1 \
+             AND (?2 IS NULL OR json_extract(data_json, '$.type') = ?2) \
+             AND (?3 IS NULL OR seq > ?3) \
+             ORDER BY seq ASC, rowid ASC LIMIT ?4"
+        };
+        let mut stmt = c.prepare(sql)?;
+        let rows = stmt.query_map(rusqlite::params![session_id, type_filter, anchor_seq, limit], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Latest `limit` messages strictly before `before` (a message id; `None` =
@@ -2974,11 +3097,9 @@ impl Db {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<(String, i64)> = tx
-            .query_row(
-                "SELECT owner, expires FROM automation_leader WHERE name = ?1",
-                [name],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            .query_row("SELECT owner, expires FROM automation_leader WHERE name = ?1", [name], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()?;
         let can_claim = match &existing {
             None => true,

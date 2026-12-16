@@ -39,6 +39,9 @@ pub struct InboxItem {
     pub payload: Value,
     pub delivery: String,
     pub time_created: i64,
+    /// Per-session enqueue sequence (`max message seq + 1` at enqueue), used
+    /// by revert commit to drop pending items at/after the boundary.
+    pub enqueued_seq: i64,
 }
 
 impl InboxItem {
@@ -83,6 +86,7 @@ impl InboxItem {
             payload: wire.get("payload").cloned().unwrap_or(Value::Null),
             delivery: normalize_inbox_delivery(delivery),
             time_created,
+            enqueued_seq: wire.get("enqueuedSeq").and_then(Value::as_i64).unwrap_or(0),
         })
     }
 }
@@ -175,8 +179,12 @@ pub enum SessionError {
     /// Revert boundary (or commit target) message id, absent from the
     /// session's durable messages.
     MessageNotFound(String),
-    /// `commit_revert` was called with no revert staged on the session.
-    NoRevertStaged,
+    /// The session has an active prompt execution (`is_running`); revert
+    /// stage/clear/commit and compact refuse with upstream `SessionBusyError`.
+    Busy(String),
+    /// A staged revert's boundary message vanished before commit (upstream
+    /// projector defect: 500 `UnknownError`, not a typed 404).
+    RevertBoundaryMissing(String),
     /// A synchronous DB write failed with a *permanent* storage
     /// error (r43 propagation table: `13 FULL`, `8 READONLY`,
     /// `11 CORRUPT`, `26 NOTADB`, `14 CANTOPEN`). Carries the raw
@@ -196,8 +204,9 @@ impl std::fmt::Display for SessionError {
             SessionError::NotFound(id) => write!(f, "session not found: {id}"),
             SessionError::DirMissing(abs) => write!(f, "Directory does not exist: {abs}"),
             SessionError::NotDir(abs) => write!(f, "Not a directory: {abs}"),
-            SessionError::MessageNotFound(id) => write!(f, "message not found: {id}"),
-            SessionError::NoRevertStaged => write!(f, "no staged revert"),
+            SessionError::MessageNotFound(id) => write!(f, "Message not found: {id}"),
+            SessionError::Busy(id) => write!(f, "Session is busy: {id}"),
+            SessionError::RevertBoundaryMissing(id) => write!(f, "Revert boundary message not found: {id}"),
             SessionError::Storage(message) => write!(f, "{message}"),
         }
     }
@@ -954,14 +963,26 @@ impl Engine {
 
     pub fn messages(&self, id: &str) -> Vec<Value> {
         let ram = { lock_unpoisoned(&self.sessions).get(id).map(|s| s.messages.clone()) };
-        let db_msgs = self.db.list_messages(id).unwrap_or_default();
         match ram {
-            None => db_msgs,
-            Some(mut m) => {
-                let known: std::collections::HashSet<String> = m
+            None => self.db.list_messages(id).unwrap_or_default(),
+            Some(ram) if ram.is_empty() => self.db.list_messages(id).unwrap_or_default(),
+            Some(ram) => {
+                // Fast path: every persisted id is already in the RAM cache, so
+                // the DB transcript parse/clone would append nothing. Only
+                // ordered ids are read from SQLite (no JSON decode).
+                let covers = self.db.message_ids(id).ok().is_some_and(|db_ids| {
+                    let known: std::collections::HashSet<&str> = ram.iter().filter_map(|x| x.get("id").and_then(Value::as_str)).collect();
+                    db_ids.iter().all(|x| known.contains(x.as_str()))
+                });
+                if covers {
+                    return ram;
+                }
+                let known: std::collections::HashSet<String> = ram
                     .iter()
-                    .filter_map(|x| x.get("id").and_then(|v| v.as_str()).map(|x| x.to_string()))
+                    .filter_map(|x| x.get("id").and_then(Value::as_str).map(str::to_owned))
                     .collect();
+                let db_msgs = self.db.list_messages(id).unwrap_or_default();
+                let mut m = ram;
                 m.extend(
                     db_msgs
                         .into_iter()
@@ -1026,7 +1047,11 @@ impl Engine {
             CursorDirection::Previous => requested.flipped(),
         };
 
-        let all = self.durable_messages(session_id);
+        let all =
+            match self.try_list_messages_page_sql(session_id, type_filter.as_deref(), limit, &decoded, requested, direction, effective) {
+                Some(page) => return Ok(page),
+                None => self.durable_messages(session_id),
+            };
         // The anchor is located in the full, unfiltered durable sequence
         // (upstream looks its `seq` up without the type condition).
         let anchor = match &decoded {
@@ -1067,6 +1092,76 @@ impl Engine {
             .and_then(|m| m.get("id").and_then(|v| v.as_str()))
             .map(|id| encode_message_cursor(id, requested, CursorDirection::Next));
         Ok((page, previous, next))
+    }
+
+    /// SQL fast path for [`Engine::list_messages_page_ordered`]: filters and
+    /// limits in SQLite (`idx_messages_session_seq` / `json_extract`), decoding
+    /// only the returned page instead of materializing/parsing the whole
+    /// transcript. Returns `None` for residual shapes the full path still owns
+    /// (NULL `seq` rows, RAM-only messages, unreadable DB, RAM-only anchor).
+    #[allow(clippy::too_many_arguments)]
+    fn try_list_messages_page_sql(
+        &self,
+        session_id: &str,
+        type_filter: Option<&str>,
+        limit: usize,
+        decoded: &Option<MessageCursor>,
+        requested: MessageOrder,
+        direction: CursorDirection,
+        effective: MessageOrder,
+    ) -> Option<(Vec<Value>, Option<String>, Option<String>)> {
+        let stored = self.db.count_messages(session_id).ok()?;
+        let ram_len = lock_unpoisoned(&self.sessions).get(session_id).map_or(0, |s| s.messages.len());
+        if ram_len > usize::try_from(stored).unwrap_or(usize::MAX) {
+            return None;
+        }
+        if self.db.has_null_message_seq(session_id).ok()? {
+            return None;
+        }
+        let anchor = match decoded {
+            None => None,
+            Some(cursor) => match self.db.message_seq(session_id, &cursor.id).ok()? {
+                Some(seq) => Some(seq),
+                None => {
+                    let in_ram = lock_unpoisoned(&self.sessions).get(session_id).is_some_and(|s| {
+                        s.messages
+                            .iter()
+                            .any(|m| m.get("id").and_then(Value::as_str) == Some(cursor.id.as_str()))
+                    });
+                    if in_ram {
+                        return None;
+                    }
+                    return Some((Vec::new(), None, None));
+                }
+            },
+        };
+        let descending = effective == MessageOrder::Desc;
+        let raw = self
+            .db
+            .list_messages_page_by_seq(session_id, type_filter, descending, anchor, limit)
+            .ok()?;
+        let mut page: Vec<Value> = raw
+            .into_iter()
+            .map(|(message_id, text)| match serde_json::from_str::<Value>(&text) {
+                Ok(v) => v,
+                Err(_) => {
+                    log_message_decode_failure(&error_ref(), session_id, &message_id);
+                    Value::Null
+                }
+            })
+            .collect();
+        if direction == CursorDirection::Previous {
+            page.reverse();
+        }
+        let previous = page
+            .first()
+            .and_then(|m| m.get("id").and_then(Value::as_str))
+            .map(|id| encode_message_cursor(id, requested, CursorDirection::Previous));
+        let next = page
+            .last()
+            .and_then(|m| m.get("id").and_then(Value::as_str))
+            .map(|id| encode_message_cursor(id, requested, CursorDirection::Next));
+        Some((page, previous, next))
     }
 
     /// Messages in durable (insertion) sequence — the order upstream
@@ -1788,6 +1883,14 @@ impl Engine {
     pub fn compact(&self, id: &str) -> Result<Value, SessionError> {
         let info = self.find_info(id).ok_or_else(|| SessionError::NotFound(id.to_string()))?;
         self.ensure_loaded(id, &info);
+        self.ensure_not_running(id)?;
+        // Upstream `Session.compact` commits a staged revert before admitting
+        // the compaction (`session.ts:282-300`).
+        let info = if info.get("revert").is_some_and(|v| !v.is_null()) {
+            self.commit_revert_core(id, &info)?
+        } else {
+            info
+        };
         let messages = self.durable_messages(id);
         let first_user_text = messages
             .iter()
@@ -2160,7 +2263,7 @@ impl Engine {
     /// every inbox operation, so a fresh engine over an existing DB
     /// sees the pending items without any other load first.
     fn ensure_inbox_loaded(&self, id: &str) {
-        let rows = match self.db.list_inbox(id) {
+        let rows = match self.db.list_inbox_with_seq(id) {
             Ok(rows) => rows,
             Err(e) => {
                 tracing::error!("failed to load persisted inbox for session {id}: {e}");
@@ -2172,8 +2275,9 @@ impl Engine {
         }
         let mut guard = lock_unpoisoned(&self.inbox);
         let items = guard.entry(id.to_string()).or_default();
-        for row in &rows {
-            let Some(item) = InboxItem::from_wire(row) else { continue };
+        for (row, enqueued_seq) in &rows {
+            let Some(mut item) = InboxItem::from_wire(row) else { continue };
+            item.enqueued_seq = *enqueued_seq;
             match items.iter_mut().find(|i| i.id == item.id) {
                 Some(existing) => *existing = item,
                 None => items.push(item),
@@ -2236,10 +2340,11 @@ impl Engine {
             payload,
             delivery: normalize_inbox_delivery(delivery),
             time_created: now_ms(),
+            enqueued_seq: self.db.next_message_seq(id).unwrap_or(0),
         };
         if checked {
             // Persist first so a permanent-failure abort leaves no RAM item.
-            if let Err(e) = self.db.insert_inbox(&item.to_wire()) {
+            if let Err(e) = self.db.insert_inbox_with_seq(&item.to_wire(), item.enqueued_seq) {
                 tracing::error!("failed to persist inbox item {} for session {id}: {e}", item.id);
                 if let Some(storage_err) = storage_permanent_error(&e) {
                     return Err(storage_err);
@@ -2248,7 +2353,7 @@ impl Engine {
             lock_unpoisoned(&self.inbox).entry(id.to_string()).or_default().push(item.clone());
         } else {
             lock_unpoisoned(&self.inbox).entry(id.to_string()).or_default().push(item.clone());
-            if let Err(e) = self.db.insert_inbox(&item.to_wire()) {
+            if let Err(e) = self.db.insert_inbox_with_seq(&item.to_wire(), item.enqueued_seq) {
                 tracing::error!("failed to persist inbox item {} for session {id}: {e}", item.id);
             }
         }
@@ -2807,8 +2912,32 @@ impl Engine {
     }
 
     fn to_chat(&self, session_id: &str) -> Vec<ChatMessage> {
+        // Fast path: when the RAM transcript already covers every persisted
+        // id, convert borrowed values under the lock instead of deep-cloning
+        // the whole transcript (and reloading/parsing it from SQLite) on every
+        // tool-loop step.
+        let db_ids = self.db.message_ids(session_id).ok();
+        {
+            let sessions = lock_unpoisoned(&self.sessions);
+            if let Some(state) = sessions.get(session_id)
+                && !state.messages.is_empty()
+            {
+                let covers = db_ids.as_ref().is_some_and(|ids| {
+                    let known: HashSet<&str> = state.messages.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).collect();
+                    ids.iter().all(|id| known.contains(id.as_str()))
+                });
+                if covers {
+                    return self.to_chat_values(state.messages.iter());
+                }
+            }
+        }
+        let messages = self.messages(session_id);
+        self.to_chat_values(messages.iter())
+    }
+
+    fn to_chat_values<'a>(&self, messages: impl IntoIterator<Item = &'a Value>) -> Vec<ChatMessage> {
         let mut out = Vec::new();
-        for m in self.messages(session_id) {
+        for m in messages {
             // Internal messages carry `role`; V2-shaped ones may only carry `type`.
             let role = m
                 .get("role")
@@ -3058,6 +3187,14 @@ impl Engine {
     ) -> anyhow::Result<Value> {
         lock_unpoisoned(&self.cancelled).remove(session_id);
         let info = self.get(session_id).context("session not found")?;
+        // Upstream `Session.prompt`: a staged revert is committed before new
+        // work is admitted (`session.ts:184-194`).
+        let info = if info.get("revert").is_some_and(|v| !v.is_null()) {
+            self.commit_revert_core(session_id, &info)
+                .map_err(anyhow::Error::new)?
+        } else {
+            info
+        };
         let agent = info.get("agent").and_then(|v| v.as_str()).unwrap_or("build").to_string();
         let (pid, mid) = {
             let m = info.get("model").cloned().unwrap_or(Value::Null);
@@ -3896,14 +4033,7 @@ impl Engine {
                         message_id: assistant_id.clone(),
                         tool_call_id: call.id.clone(),
                     };
-                    let outcome = execute_automation_or_events_tool(
-                        self,
-                        &self.directory,
-                        &call.name,
-                        &call.input,
-                        invocation,
-                    )
-                    .await;
+                    let outcome = execute_automation_or_events_tool(self, &self.directory, &call.name, &call.input, invocation).await;
                     match outcome {
                         Ok(text) if !lock_unpoisoned(&self.cancelled).contains(session_id) => {
                             successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), text.clone()));
@@ -4559,18 +4689,16 @@ async fn execute_automation_or_events_tool(
             };
             let directory = default_directory.to_string();
             let server_for_call = server.clone();
-            let types = tokio::task::spawn_blocking(move || {
-                crate::mcp_runtime::list_mcp_events_blocking(&directory, &server_for_call)
-            })
-            .await
-            .map_err(|error| format!("MCP events list task failed: {error}"))?
-            .map_err(|error| {
-                if error.ends_with("not connected or offers no events") {
-                    format!("MCP server \"{server}\" is not connected or sends no events")
-                } else {
-                    error
-                }
-            })?;
+            let types = tokio::task::spawn_blocking(move || crate::mcp_runtime::list_mcp_events_blocking(&directory, &server_for_call))
+                .await
+                .map_err(|error| format!("MCP events list task failed: {error}"))?
+                .map_err(|error| {
+                    if error.ends_with("not connected or offers no events") {
+                        format!("MCP server \"{server}\" is not connected or sends no events")
+                    } else {
+                        error
+                    }
+                })?;
             let events: Vec<Value> = types
                 .into_iter()
                 .filter(|event| {
@@ -4600,20 +4728,14 @@ async fn execute_automation_or_events_tool(
             Ok(serde_json::json!({"events": events}).to_string())
         }
         "automation_create" => {
-            let directory = session_lookup_directory(engine, &invocation.session_id)
-                .unwrap_or_else(|| default_directory.to_string());
+            let directory = session_lookup_directory(engine, &invocation.session_id).unwrap_or_else(|| default_directory.to_string());
             let mut parsed = if args.is_object() { args.clone() } else { serde_json::json!({}) };
             if let Some(obj) = parsed.as_object_mut() {
                 obj.insert("sessionID".to_string(), serde_json::json!(invocation.session_id));
             }
-            let entry = crate::routes_misc::create_automation_internal(
-                engine,
-                &directory,
-                parsed,
-                Some(invocation),
-            )
-            .await
-            .map_err(|error| error.message())?;
+            let entry = crate::routes_misc::create_automation_internal(engine, &directory, parsed, Some(invocation))
+                .await
+                .map_err(|error| error.message())?;
             Ok(crate::routes_misc::automation_info(&entry).to_string())
         }
         "automation_list" => {
@@ -5441,28 +5563,52 @@ fn max_steps_from_env() -> usize {
 }
 
 impl Engine {
-    /// Stage (or move) a reversible revert boundary at `message_id`, in
-    /// spec `Session.Revert` shape (`{"messageID": ...}` — the schema's
-    /// only required field; no `partID`/`snapshot`/`files` are invented
-    /// here, and there is no `type` discriminator on the value itself).
-    /// The message must exist in the session's durable messages in
-    /// rowid (insertion) sequence — see `durable_messages` — otherwise
-    /// [`SessionError::MessageNotFound`]; an unknown session is
-    /// [`SessionError::NotFound`] (checked first). Staging only records
-    /// the boundary on `info["revert"]` (memory + DB via `update_info`
-    /// and `Db::set_revert`): no message is removed and no file is
-    /// touched until [`Engine::commit_revert`]. Re-staging replaces any
-    /// previously staged boundary. Emits `session.revert.staged` with
-    /// data `{"sessionID", "revert"}` (plus the usual `session.updated`
-    /// from `update_info`). Returns the stored revert value.
+    fn ensure_not_running(&self, id: &str) -> Result<(), SessionError> {
+        if self.is_running(id) {
+            return Err(SessionError::Busy(id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Stage (or move) a reversible revert boundary at `message_id` with no
+    /// explicit `files` preference (see [`Engine::stage_revert_with_files`]).
     pub fn stage_revert(&self, id: &str, message_id: &str) -> Result<Value, SessionError> {
+        self.stage_revert_with_files(id, message_id, None)
+    }
+
+    /// Stage (or move) a reversible revert boundary at `message_id`.
+    ///
+    /// Canonical upstream `Session.Revert` shape: `{"messageID", "files": []}`
+    /// (preserving a previously stored `snapshot` id when one exists). This
+    /// slice owns the boundary/history/inbox side; filesystem snapshots are
+    /// not captured yet, so `files` stays empty whether `files` is omitted,
+    /// `true`, or `false`. A running session is
+    /// [`SessionError::Busy`]; unknown session is
+    /// [`SessionError::NotFound`] (checked before busy/validation); unknown
+    /// boundary is [`SessionError::MessageNotFound`] with any prior staged
+    /// boundary untouched. Emits `session.revert.staged` with
+    /// `{"sessionID", "revert"}` plus the usual `session.updated`.
+    pub fn stage_revert_with_files(
+        &self,
+        id: &str,
+        message_id: &str,
+        _files: Option<bool>,
+    ) -> Result<Value, SessionError> {
         let info = self.find_info(id).ok_or_else(|| SessionError::NotFound(id.to_string()))?;
         self.ensure_loaded(id, &info);
+        self.ensure_not_running(id)?;
         let durable = self.durable_messages(id);
         if !durable.iter().any(|m| m.get("id").and_then(|v| v.as_str()) == Some(message_id)) {
             return Err(SessionError::MessageNotFound(message_id.to_string()));
         }
-        let revert = serde_json::json!({"messageID": message_id});
+        let previous_snapshot = info
+            .pointer("/revert/snapshot")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut revert = serde_json::json!({"messageID": message_id, "files": []});
+        if let Some(snapshot) = previous_snapshot {
+            revert["snapshot"] = Value::String(snapshot);
+        }
         self.set_revert_state(id, Some(&revert))?;
         let data = serde_json::json!({"sessionID": id, "revert": revert.clone()});
         self.bus.session_event("session.revert.staged", id, data.clone());
@@ -5471,55 +5617,83 @@ impl Engine {
     }
 
     /// Clear any staged revert boundary, leaving messages untouched.
-    /// Idempotent: clearing a session with nothing staged is `Ok` and
-    /// emits no event. Unknown session is [`SessionError::NotFound`].
-    /// Returns the updated session info (no `revert` key).
+    /// Idempotent: clearing a session with nothing staged is `Ok` and performs
+    /// no DB write, time update, or event (upstream `SessionRevert.clear`
+    /// returns before publishing). Running session is
+    /// [`SessionError::Busy`]; unknown session is [`SessionError::NotFound`].
+    /// Returns the updated session info (no `revert` key when one was staged;
+    /// otherwise the current info unchanged).
     pub fn clear_revert(&self, id: &str) -> Result<Value, SessionError> {
         let info = self.find_info(id).ok_or_else(|| SessionError::NotFound(id.to_string()))?;
         self.ensure_loaded(id, &info);
+        self.ensure_not_running(id)?;
         let had_revert = info.get("revert").is_some_and(|v| !v.is_null());
-        let cleared = self.set_revert_state(id, None)?;
-        if had_revert {
-            let data = serde_json::json!({"sessionID": id});
-            self.bus.session_event("session.revert.cleared", id, data.clone());
-            self.record_event(id, "session.revert.cleared", &data);
+        if !had_revert {
+            return Ok(info);
         }
+        let cleared = self.set_revert_state(id, None)?;
+        let data = serde_json::json!({"sessionID": id});
+        self.bus.session_event("session.revert.cleared", id, data.clone());
+        self.record_event(id, "session.revert.cleared", &data);
         Ok(cleared)
     }
 
-    /// Commit the staged revert: truncate the session to the staged
-    /// boundary message (inclusive — messages up to and including
-    /// `revert.messageID` in durable sequence are kept, all later
-    /// messages are deleted — their blob refs are released with them,
-    /// upstream `releaseFrom` — in memory and in the DB (see
-    /// `truncate_messages_after`), then clear the staged state. The
-    /// boundary message itself is kept; to end *before* a message,
-    /// stage its predecessor. Unknown session is
-    /// [`SessionError::NotFound`], no staged revert is
-    /// [`SessionError::NoRevertStaged`], and a staged boundary whose
-    /// message no longer exists is [`SessionError::MessageNotFound`]
-    /// (state left untouched, so the caller can clear and re-stage).
-    /// Emits `session.revert.committed` with data
-    /// `{"sessionID", "to": <boundary message id>}`. Returns the
-    /// updated session info (no `revert` key).
+    /// Commit the staged revert: delete messages from the boundary onward
+    /// (inclusive — boundary message itself is removed, matching upstream
+    /// projector `seq >= boundary.seq`), drop pending inbox items from that
+    /// sequence, release the dropped messages' blob refs, then clear staged
+    /// state and emit `session.revert.committed {sessionID, to}`.
+    ///
+    /// No staged revert is an idempotent `Ok(info)` no-op (HTTP 204, no event
+    /// or write). Running session is [`SessionError::Busy`]; unknown session
+    /// is [`SessionError::NotFound`]. A staged boundary that vanished is
+    /// [`SessionError::RevertBoundaryMissing`] (upstream projector defect,
+    /// state left untouched).
     pub fn commit_revert(&self, id: &str) -> Result<Value, SessionError> {
         let info = self.find_info(id).ok_or_else(|| SessionError::NotFound(id.to_string()))?;
         self.ensure_loaded(id, &info);
-        let message_id = info
-            .get("revert")
-            .and_then(|r| r.get("messageID"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .ok_or(SessionError::NoRevertStaged)?;
+        self.ensure_not_running(id)?;
+        self.commit_revert_core(id, &info)
+    }
+
+    /// Shared commit body (no busy check): [`Engine::commit_revert`],
+    /// [`Engine::compact`], and [`Engine::run_prompt_inner`] all commit a
+    /// staged revert before admitting new work (upstream `Session.prompt` /
+    /// `Session.compact` auto-commit).
+    fn commit_revert_core(&self, id: &str, info: &Value) -> Result<Value, SessionError> {
+        let Some(revert) = info.get("revert").filter(|v| v.is_object()) else {
+            return Ok(info.clone());
+        };
+        let Some(message_id) = revert.get("messageID").and_then(Value::as_str).map(str::to_owned) else {
+            return Ok(info.clone());
+        };
         let durable = self.durable_messages(id);
         let boundary = durable
             .iter()
             .position(|m| m.get("id").and_then(|v| v.as_str()) == Some(message_id.as_str()))
-            .ok_or_else(|| SessionError::MessageNotFound(message_id.clone()))?;
-        let kept: Vec<Value> = durable[..=boundary].to_vec();
-        self.truncate_messages_after(id, &durable, boundary)?;
+            .ok_or_else(|| SessionError::RevertBoundaryMissing(message_id.clone()))?;
+        let boundary_seq = self
+            .db
+            .message_seq(id, &message_id)
+            .ok()
+            .flatten()
+            .or_else(|| self.db.next_message_seq(id).ok())
+            .unwrap_or(1);
+        self.truncate_messages_from(id, &durable, boundary)?;
+        if let Err(e) = self.db.delete_inbox_from_seq(id, boundary_seq) {
+            tracing::error!("failed to delete inbox items from seq {boundary_seq} for session {id}: {e}");
+        }
+        {
+            let mut inbox = lock_unpoisoned(&self.inbox);
+            if let Some(items) = inbox.get_mut(id) {
+                items.retain(|item| item.enqueued_seq < boundary_seq);
+                if items.is_empty() {
+                    inbox.remove(id);
+                }
+            }
+        }
         if let Some(state) = lock_unpoisoned(&self.sessions).get_mut(id) {
-            state.messages = kept;
+            state.messages = durable[..boundary].to_vec();
         }
         let committed = self.set_revert_state(id, None)?;
         let data = serde_json::json!({"sessionID": id, "to": message_id});
@@ -5548,9 +5722,6 @@ impl Engine {
             .map_err(|e| storage_permanent_error(&e).unwrap_or_else(|| SessionError::NotFound(id.to_string())))?;
         if let Err(e) = self.db.set_revert(id, revert) {
             tracing::error!("failed to persist revert state for session {id}: {e}");
-            // `update_info` above already persisted the info blob
-            // (incl. the revert value, coalesced); a permanent failure on the
-            // explicit mirror write still surfaces as the 500.
             if let Some(storage_err) = storage_permanent_error(&e) {
                 return Err(storage_err);
             }
@@ -5558,54 +5729,40 @@ impl Engine {
         Ok(info)
     }
 
-    /// Delete, from the `messages` table, every row after `boundary`
-    /// (an index into `durable`) for this session, then release the
-    /// dropped messages' blob refs (upstream projector revert →
-    /// `SessionBlob.releaseFrom`, `session/projector.ts:1204` with
-    /// `session/blob.ts:498-499`; here the dropped set is the messages
-    /// after the inclusive boundary this engine keeps). Storage has
-    /// no truncate method, so the row deletion goes through the pub
-    /// `Db::conn`: prefer the boundary row's `rowid`
-    /// (`DELETE ... AND rowid > ?`, which also drops id-less rows
-    /// after it); when the boundary message exists only in memory,
-    /// fall back to deleting the dropped ids one by one. Delete
-    /// failures are logged (the boundary `rowid` lookup itself stays
-    /// best-effort: a missing row is the expected memory-only case,
-    /// not an error), and ref release likewise logs and continues.
-    /// A permanent storage failure (r43) delete failure is propagated as
-    /// [`SessionError::Storage`] (first failure wins; blob-ref
-    /// release is then skipped, since the rows it counted on are
-    /// still present) so `commit_revert` surfaces the 500 before
-    /// touching memory.
-    fn truncate_messages_after(&self, id: &str, durable: &[Value], boundary: usize) -> Result<(), SessionError> {
-        if boundary + 1 >= durable.len() {
+    /// Delete, from the `messages` table, every row from `boundary` (an index
+    /// into `durable`) onward, then release the dropped messages' blob refs
+    /// (upstream projector revert deletes `seq >= boundary.seq` and calls
+    /// `SessionBlob.releaseFrom`). Prefer the boundary row's `rowid`
+    /// (`DELETE ... AND rowid >= ?`); if the boundary exists only in memory
+    /// delete dropped ids one by one. Permanent delete failures propagate as
+    /// [`SessionError::Storage`] before memory is touched.
+    fn truncate_messages_from(&self, id: &str, durable: &[Value], boundary: usize) -> Result<(), SessionError> {
+        if boundary >= durable.len() {
             return Ok(());
         }
         let boundary_id = durable[boundary].get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let dropped_ids: Vec<String> = durable[boundary + 1..]
+        let dropped_ids: Vec<String> = durable[boundary..]
             .iter()
             .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
             .collect();
         let mut permanent: Option<SessionError> = None;
         {
             let conn = self.db.conn.lock_unpoisoned();
-            let seq: Option<i64> = conn
+            let rowid: Option<i64> = conn
                 .query_row(
                     "SELECT rowid FROM messages WHERE session_id = ?1 AND id = ?2",
                     rusqlite::params![id, boundary_id],
                     |r| r.get(0),
                 )
                 .ok();
-            match seq {
-                Some(seq) => {
+            match rowid {
+                Some(rowid) => {
                     if let Err(e) = conn.execute(
-                        "DELETE FROM messages WHERE session_id = ?1 AND rowid > ?2",
-                        rusqlite::params![id, seq],
+                        "DELETE FROM messages WHERE session_id = ?1 AND rowid >= ?2",
+                        rusqlite::params![id, rowid],
                     ) {
-                        tracing::error!("failed to truncate messages after rowid {seq} for session {id}: {e}");
-                        if permanent.is_none() {
-                            permanent = storage_permanent_error(&anyhow::Error::new(e));
-                        }
+                        tracing::error!("failed to truncate messages from rowid {rowid} for session {id}: {e}");
+                        permanent = storage_permanent_error(&anyhow::Error::new(e));
                     }
                 }
                 None => {
@@ -5626,8 +5783,6 @@ impl Engine {
         if let Some(storage_err) = permanent {
             return Err(storage_err);
         }
-        // `Db::release_refs_for_messages` takes the connection lock
-        // itself, so it runs after the block above releases it.
         let dropped_refs: Vec<&str> = dropped_ids.iter().map(String::as_str).collect();
         if let Err(e) = self.db.release_refs_for_messages(id, &dropped_refs) {
             tracing::error!("failed to release blob refs of truncated messages for session {id}: {e}");

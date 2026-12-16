@@ -3402,13 +3402,34 @@ fn blob_malformed_id_400() {
     assert_eq!(resp.status, 400, "malformed blob id body: {}", resp.body);
 }
 
-/// ACTIVE Round 16 (flipped; `routes_misc.rs` `voice_models` landed the
-/// static catalog in r15). Upstream `voice.test.ts` exact catalog: the
-/// service is stubbed upstream, so this pins that fake catalog's
-/// entries/default (`available: true,true,false,false` upstream;
-/// per-model availability is not needle-asserted here). Spawned via
-/// key-stripped `start_server` — the handler's static shape is
-/// env-independent by design (see the divergence note there).
+/// One voice-catalog entry's JSON segment (entries serialize in list
+/// order), for per-model availability/provider assertions.
+fn voice_entry_segment<'a>(body: &'a str, model: &str) -> &'a str {
+    let model_at = body
+        .find(&format!("\"model\":\"{model}\""))
+        .unwrap_or_else(|| panic!("voice entry {model} in: {body}"));
+    // Keys serialize sorted, so `available` precedes `model` in the entry.
+    let start = body[..model_at].rfind('{').unwrap_or(model_at);
+    let rest = &body[model_at + 1..];
+    let end = rest.find("\"model\":").map(|pos| model_at + 1 + pos).unwrap_or(body.len());
+    &body[start..end]
+}
+
+fn voice_entry_available(body: &str, model: &str) -> bool {
+    voice_entry_segment(body, model).contains("\"available\":true")
+}
+
+fn voice_entry_provider(body: &str, model: &str) -> String {
+    field_str(voice_entry_segment(body, model), "\"provider\":\"")
+}
+
+/// ACTIVE Round 16 shapes + R90 credential-derived availability
+/// (upstream core `voice.ts` `models()`): the four entries are always
+/// listed; `available`/`default` derive from provider connections.
+/// Spawned key-stripped via `start_server`, so no provider connection
+/// exists: every entry is unavailable and `default` is omitted (the
+/// upstream fake-service catalog in `voice.test.ts` pins
+/// `true,true,false,false` only because the service is stubbed there).
 #[test]
 fn voice_models_exact_catalog_shape() {
     let server = start_server();
@@ -3420,10 +3441,90 @@ fn voice_models_exact_catalog_shape() {
         "\"model\":\"gpt-realtime-2.1\"",
         "\"model\":\"grok-voice-3.0\"",
         "\"model\":\"gemini-3.8-live\"",
-        "\"default\":\"gpt-live-1\"",
     ] {
         assert_contains(&resp.body, needle, "voice catalog entry");
     }
+    for model in ["gpt-live-1", "gpt-realtime-2.1", "grok-voice-3.0", "gemini-3.8-live"] {
+        assert!(
+            !voice_entry_available(&resp.body, model),
+            "keyless {model} must be unavailable: {}",
+            resp.body
+        );
+    }
+    assert!(
+        !resp.body.contains("\"default\":"),
+        "keyless catalog must omit default: {}",
+        resp.body
+    );
+}
+
+/// R90 (upstream `voice.ts` `source()`/`offered()`): availability and
+/// default follow provider connections — env keys per provider, the
+/// hosted OpenCode fallback for `openai-live` (entry provider becomes
+/// `opencode`), and a stored `xai` key credential.
+#[test]
+fn voice_models_availability_from_credentials() {
+    // OpenAI env key: both OpenAI engines available, provider openai.
+    let server = start_server_with_env(&[("OPENAI_API_KEY", "test-openai-key")]);
+    let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
+    assert_eq!(resp.status, 200, "openai-env models body: {}", resp.body);
+    assert!(voice_entry_available(&resp.body, "gpt-live-1"), "openai env: gpt-live-1 available: {}", resp.body);
+    assert!(
+        voice_entry_available(&resp.body, "gpt-realtime-2.1"),
+        "openai env: gpt-realtime-2.1 available: {}",
+        resp.body
+    );
+    assert!(!voice_entry_available(&resp.body, "grok-voice-3.0"), "openai env: grok unavailable: {}", resp.body);
+    assert!(
+        !voice_entry_available(&resp.body, "gemini-3.8-live"),
+        "openai env: gemini unavailable: {}",
+        resp.body
+    );
+    assert_eq!(voice_entry_provider(&resp.body, "gpt-live-1"), "openai");
+    assert_contains(&resp.body, "\"default\":\"gpt-live-1\"", "openai env default");
+
+    // xAI env key: only grok available, and it becomes the default.
+    let server = start_server_with_env(&[("XAI_API_KEY", "test-xai-key")]);
+    let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
+    assert_eq!(resp.status, 200, "xai-env models body: {}", resp.body);
+    assert!(!voice_entry_available(&resp.body, "gpt-live-1"), "xai env: gpt-live-1 unavailable: {}", resp.body);
+    assert!(voice_entry_available(&resp.body, "grok-voice-3.0"), "xai env: grok available: {}", resp.body);
+    assert_contains(&resp.body, "\"default\":\"grok-voice-3.0\"", "xai env default");
+
+    // Google env key (GEMINI_API_KEY spelling): only gemini available.
+    let server = start_server_with_env(&[("GEMINI_API_KEY", "test-google-key")]);
+    let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
+    assert_eq!(resp.status, 200, "google-env models body: {}", resp.body);
+    assert!(voice_entry_available(&resp.body, "gemini-3.8-live"), "google env: gemini available: {}", resp.body);
+    assert!(!voice_entry_available(&resp.body, "gpt-live-1"), "google env: gpt-live-1 unavailable: {}", resp.body);
+    assert_contains(&resp.body, "\"default\":\"gemini-3.8-live\"", "google env default");
+
+    // Hosted OpenCode connection only: gpt-live available as provider
+    // `opencode` (upstream hosted fallback), gpt-realtime unavailable.
+    let server = start_server_with_env(&[("OPENCODE_API_KEY", "test-opencode-key")]);
+    let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
+    assert_eq!(resp.status, 200, "hosted-env models body: {}", resp.body);
+    assert!(voice_entry_available(&resp.body, "gpt-live-1"), "hosted env: gpt-live-1 available: {}", resp.body);
+    assert_eq!(voice_entry_provider(&resp.body, "gpt-live-1"), "opencode");
+    assert!(
+        !voice_entry_available(&resp.body, "gpt-realtime-2.1"),
+        "hosted env: gpt-realtime-2.1 unavailable: {}",
+        resp.body
+    );
+    assert_contains(&resp.body, "\"default\":\"gpt-live-1\"", "hosted env default");
+
+    // Stored xai key credential (no env key): grok available.
+    let server = start_server();
+    let seeded = post_json(
+        server.port,
+        "/api/credential",
+        r#"{"integrationID":"xai","value":{"type":"key","key":"stored-xai-key"}}"#,
+    );
+    assert_eq!(seeded.status, 200, "seed xai credential body: {}", seeded.body);
+    let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
+    assert_eq!(resp.status, 200, "stored-xai models body: {}", resp.body);
+    assert!(voice_entry_available(&resp.body, "grok-voice-3.0"), "stored xai: grok available: {}", resp.body);
+    assert!(!resp.body.contains("stored-xai-key"), "stored key leaked in catalog: {}", resp.body);
 }
 
 /// ACTIVE Round 21 (extracted leg (c) from the former ignored

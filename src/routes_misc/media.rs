@@ -170,11 +170,7 @@ pub(crate) async fn generate_text_handler(
             }
             Some("config_model") => {
                 let base = crate::config::base_config_for(&s.directory);
-                let payload = match base
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .and_then(|value| value.split_once('/'))
-                {
+                let payload = match base.get("model").and_then(Value::as_str).and_then(|value| value.split_once('/')) {
                     Some((provider_id, model_id)) => json!({
                         "model": {"providerID": provider_id, "model": model_id}
                     }),
@@ -721,7 +717,10 @@ pub(crate) fn complete_fake_video_job(s: &crate::AppState, job: &Value) -> Value
     });
     {
         let mut jobs = lock_video_jobs();
-        if let Some(entry) = jobs.iter_mut().find(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+        if let Some(entry) = jobs
+            .iter_mut()
+            .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str()))
+        {
             *entry = completed.clone();
         } else {
             jobs.push(completed.clone());
@@ -823,18 +822,13 @@ pub(crate) async fn generate_video_get(State(s): State<crate::AppState>, Path(id
             if job.get("fakeProvider").and_then(Value::as_bool) == Some(true)
                 && job.get("status").and_then(Value::as_str) == Some("completed")
             {
-                let blob_gone = job
-                    .get("blobs")
-                    .and_then(Value::as_array)
-                    .is_some_and(|blobs| {
-                        blobs.iter().any(|blob| {
-                            blob.get("id")
-                                .and_then(Value::as_str)
-                                .is_some_and(|blob_id| {
-                                    s.engine.db.get_catalog_wire(blob_id).ok().flatten().is_none()
-                                })
-                        })
-                    });
+                let blob_gone = job.get("blobs").and_then(Value::as_array).is_some_and(|blobs| {
+                    blobs.iter().any(|blob| {
+                        blob.get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|blob_id| s.engine.db.get_catalog_wire(blob_id).ok().flatten().is_none())
+                    })
+                });
                 if blob_gone {
                     return video_not_found(&id);
                 }

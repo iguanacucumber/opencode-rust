@@ -299,10 +299,10 @@ pub(crate) async fn pty_connect_token(
     let header_ok = header_str(&headers, "x-opencode-ticket").as_deref() == Some("1");
     let origin_ok = match header_str(&headers, "origin") {
         None => true,
-        Some(origin) => crate::is_allowed_request_origin(
+        Some(origin) => crate::is_allowed_request_origin_in(
             &origin,
             header_str(&headers, "host").as_deref(),
-            &crate::config::cors_origins(&s.directory),
+            &s.directory,
         ),
     };
     if !header_ok || !origin_ok {
@@ -339,7 +339,7 @@ pub(crate) async fn pty_connect(
     let host_header = header_str(req.headers(), "host");
     let origin_allowed = match origin_header.as_deref() {
         None => true,
-        Some(origin) => crate::is_allowed_request_origin(origin, host_header.as_deref(), &crate::config::cors_origins(&s.directory)),
+        Some(origin) => crate::is_allowed_request_origin_in(origin, host_header.as_deref(), &s.directory),
     };
     if !origin_allowed {
         return err_status(
@@ -1679,7 +1679,7 @@ pub(crate) async fn persistent_connect_token(
     let header_ok = header_str(&headers, "x-opencode-ticket").as_deref() == Some("1");
     let origin_ok = match (header_str(&headers, "origin"), header_str(&headers, "host")) {
         (Some(origin), Some(host)) => {
-            origin.contains(&host) || crate::is_allowed_cors_origin(&origin, &crate::config::cors_origins(&s.directory))
+            origin.contains(&host) || crate::is_allowed_cors_origin_in(&origin, &s.directory)
         }
         _ => true,
     };
@@ -1736,7 +1736,7 @@ pub(crate) async fn persistent_connect(
         // No ticket: a disallowed Origin is rejected before cursor
         // validation; allowed/same-host origins proceed to it.
         let origin_ok = match (header_str(&headers, "origin"), header_str(&headers, "host")) {
-            (Some(o), Some(h)) => o.contains(&h) || crate::is_allowed_cors_origin(&o, &crate::config::cors_origins(&s.directory)),
+            (Some(o), Some(h)) => o.contains(&h) || crate::is_allowed_cors_origin_in(&o, &s.directory),
             _ => true,
         };
         if !origin_ok {

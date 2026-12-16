@@ -815,9 +815,9 @@ impl EventBus {
         }
         let ty = event.get("type").and_then(Value::as_str);
         if self.filtered.fail_next_encoding.swap(false, Ordering::SeqCst) {
-            let any_match = snapshot.iter().any(|(_, types, _, _)| {
-                types.as_ref().is_none_or(|set| ty.is_some_and(|t| set.contains(t)))
-            });
+            let any_match = snapshot
+                .iter()
+                .any(|(_, types, _, _)| types.as_ref().is_none_or(|set| ty.is_some_and(|t| set.contains(t))));
             if any_match {
                 self.filtered.encode_count.fetch_add(1, Ordering::Relaxed);
                 for (_, _, _, lagged) in &snapshot {

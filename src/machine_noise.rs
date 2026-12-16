@@ -87,10 +87,10 @@
 //! small-order keys at construction, so such keys verify as `false`
 //! here. Honest keys (every key this module derives) are unaffected.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use std::fmt;
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use std::fmt;
 
 /// Noise protocol name: XX pattern, X25519 DH, AES-256-GCM cipher,
 /// SHA-256 hash (`noise.ts:13`).
@@ -747,13 +747,7 @@ impl fmt::Debug for Transport {
 
 #[allow(dead_code)]
 impl Transport {
-    fn new(
-        send_key: [u8; KEY_LEN],
-        receive_key: [u8; KEY_LEN],
-        rekey_interval: u64,
-        send_nonce: u64,
-        receive_nonce: u64,
-    ) -> Self {
+    fn new(send_key: [u8; KEY_LEN], receive_key: [u8; KEY_LEN], rekey_interval: u64, send_nonce: u64, receive_nonce: u64) -> Self {
         Self {
             send_key,
             receive_key,
@@ -782,10 +776,14 @@ impl Transport {
             return Err(MachineNoiseError::InvalidRekeyInterval { interval: 0 });
         }
         if snapshot.send_nonce >= RESERVED_NONCE {
-            return Err(MachineNoiseError::InvalidNonce { nonce: snapshot.send_nonce });
+            return Err(MachineNoiseError::InvalidNonce {
+                nonce: snapshot.send_nonce,
+            });
         }
         if snapshot.receive_nonce >= RESERVED_NONCE {
-            return Err(MachineNoiseError::InvalidNonce { nonce: snapshot.receive_nonce });
+            return Err(MachineNoiseError::InvalidNonce {
+                nonce: snapshot.receive_nonce,
+            });
         }
         if snapshot.sent_messages != snapshot.send_nonce || snapshot.received_messages != snapshot.receive_nonce {
             return Err(MachineNoiseError::WrongStep);
@@ -916,11 +914,7 @@ impl Transport {
     /// [`MachineNoiseError::WrongStep`] once either direction has
     /// failed or its nonce is spent.
     pub fn snapshot(&self) -> Result<TransportSnapshot, MachineNoiseError> {
-        if self.send_failed
-            || self.receive_failed
-            || self.send_nonce >= RESERVED_NONCE
-            || self.receive_nonce >= RESERVED_NONCE
-        {
+        if self.send_failed || self.receive_failed || self.send_nonce >= RESERVED_NONCE || self.receive_nonce >= RESERVED_NONCE {
             return Err(MachineNoiseError::WrongStep);
         }
         Ok(TransportSnapshot {

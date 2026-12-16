@@ -1083,14 +1083,26 @@ pub(crate) async fn rpc_plugin_dispatch(
                     _ => Json(json!({})).into_response(),
                 },
                 Some("invalid_input") => rpc_invalid_input(
-                    outcome.get("message").and_then(Value::as_str).unwrap_or("Invalid RPC input").to_string(),
+                    outcome
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Invalid RPC input")
+                        .to_string(),
                 ),
                 Some("invalid_output") => rpc_invalid_output(
-                    outcome.get("message").and_then(Value::as_str).unwrap_or("Invalid RPC output").to_string(),
+                    outcome
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Invalid RPC output")
+                        .to_string(),
                 ),
                 Some("declared_error") => rpc_declared_error(
                     outcome.get("type").and_then(Value::as_str).unwrap_or("rpc.error").to_string(),
-                    outcome.get("message").and_then(Value::as_str).unwrap_or("RPC call failed").to_string(),
+                    outcome
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("RPC call failed")
+                        .to_string(),
                     outcome.get("data").cloned(),
                 ),
                 _ => {

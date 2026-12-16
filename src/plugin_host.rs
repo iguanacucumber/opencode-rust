@@ -2013,9 +2013,7 @@ pub(crate) fn host_fs_exists(path: &str) -> bool {
 /// (`Bun.spawn`). Args/options arrive as JSON from the plugin host prelude;
 /// output is returned as JSON `{code, stdout, stderr}`.
 pub(crate) fn host_spawn(args_json: &str, options_json: &str) -> String {
-    let error_json = |message: String| {
-        serde_json::json!({"code": -1, "stdout": "", "stderr": message}).to_string()
-    };
+    let error_json = |message: String| serde_json::json!({"code": -1, "stdout": "", "stderr": message}).to_string();
     let args: Vec<String> = match serde_json::from_str(args_json) {
         Ok(value) => value,
         Err(error) => return error_json(format!("Bun.spawn argv parse failed: {error}")),
@@ -2064,12 +2062,7 @@ fn host_request(location: &str, op: &str, payload: JsonValue) -> Result<JsonValu
     crate::plugin_rpc::host_request(location, op, payload)
 }
 
-fn worktree_host_request(
-    location: &str,
-    boot: &JsonValue,
-    op: &str,
-    payload: JsonValue,
-) -> Result<JsonValue, String> {
+fn worktree_host_request(location: &str, boot: &JsonValue, op: &str, payload: JsonValue) -> Result<JsonValue, String> {
     crate::plugin_rpc::host_request_with_boot(location, Some(boot.clone()), op, payload)
 }
 
@@ -2081,12 +2074,7 @@ pub(crate) fn plugin_worktree_boot(location: &str, boot: &JsonValue) -> Result<J
 
 /// Create through a selected plugin worktree strategy. `input` carries the
 /// precomputed `{directory, sourceDirectory, branch?}` target.
-pub(crate) fn plugin_worktree_create(
-    location: &str,
-    boot: &JsonValue,
-    strategy_id: &str,
-    input: &JsonValue,
-) -> Result<JsonValue, String> {
+pub(crate) fn plugin_worktree_create(location: &str, boot: &JsonValue, strategy_id: &str, input: &JsonValue) -> Result<JsonValue, String> {
     let payload = serde_json::json!({
         "boot": boot,
         "projectID": boot.get("projectID").cloned().unwrap_or(JsonValue::Null),
@@ -2096,12 +2084,7 @@ pub(crate) fn plugin_worktree_create(
     worktree_host_request(location, boot, "worktree_create", payload)
 }
 
-pub(crate) fn plugin_worktree_remove(
-    location: &str,
-    boot: &JsonValue,
-    strategy_id: &str,
-    input: &JsonValue,
-) -> Result<JsonValue, String> {
+pub(crate) fn plugin_worktree_remove(location: &str, boot: &JsonValue, strategy_id: &str, input: &JsonValue) -> Result<JsonValue, String> {
     let payload = serde_json::json!({
         "boot": boot,
         "projectID": boot.get("projectID").cloned().unwrap_or(JsonValue::Null),
@@ -2111,11 +2094,7 @@ pub(crate) fn plugin_worktree_remove(
     worktree_host_request(location, boot, "worktree_remove", payload)
 }
 
-pub(crate) fn plugin_worktree_refresh(
-    location: &str,
-    boot: &JsonValue,
-    roots: &[String],
-) -> Result<JsonValue, String> {
+pub(crate) fn plugin_worktree_refresh(location: &str, boot: &JsonValue, roots: &[String]) -> Result<JsonValue, String> {
     let payload = serde_json::json!({
         "boot": boot,
         "projectID": boot.get("projectID").cloned().unwrap_or(JsonValue::Null),
@@ -2406,11 +2385,7 @@ pub(crate) async fn plugin_worktree_remove_async(
         .map_err(|error| format!("plugin worktree remove task failed: {error}"))?
 }
 
-pub(crate) async fn plugin_worktree_refresh_async(
-    location: &str,
-    boot: &JsonValue,
-    roots: &[String],
-) -> Result<JsonValue, String> {
+pub(crate) async fn plugin_worktree_refresh_async(location: &str, boot: &JsonValue, roots: &[String]) -> Result<JsonValue, String> {
     let location = location.to_string();
     let boot = boot.clone();
     let roots = roots.to_vec();
@@ -2652,7 +2627,17 @@ mod host_tests {
             assert!(status.success(), "git {args:?} failed");
         };
         git(&["init", "-q"]);
-        git(&["-c", "user.email=test@opencode.test", "-c", "user.name=Test", "commit", "--allow-empty", "-q", "-m", "root"]);
+        git(&[
+            "-c",
+            "user.email=test@opencode.test",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "root",
+        ]);
 
         let destination = root.join("copies");
         let plugin = r#"
@@ -2738,16 +2723,16 @@ export default Plugin.define({
         let delegated = destination.join("delegated");
         assert!(delegated.is_dir(), "delegate setup created directory: {booted}");
         assert!(
-            booted["rows"]
-                .as_array()
-                .is_some_and(|rows| rows.iter().any(|row| row["directory"] == json!(delegated.display().to_string()) && row["strategy"] == json!("target-copy"))),
+            booted["rows"].as_array().is_some_and(|rows| rows
+                .iter()
+                .any(|row| row["directory"] == json!(delegated.display().to_string()) && row["strategy"] == json!("target-copy"))),
             "delegate setup row recorded: {booted}"
         );
         let refreshed = plugin_worktree_refresh(&repo_str, &boot, &[repo_str.clone()]).expect("worktree refresh");
         assert!(
-            refreshed["entries"]
-                .as_array()
-                .is_some_and(|rows| rows.iter().any(|row| row["directory"] == json!(delegated.display().to_string()) && row["strategy"] == json!("target-copy"))),
+            refreshed["entries"].as_array().is_some_and(|rows| rows
+                .iter()
+                .any(|row| row["directory"] == json!(delegated.display().to_string()) && row["strategy"] == json!("target-copy"))),
             "strategy list discovers delegated worktree: {refreshed}"
         );
 
@@ -2928,8 +2913,8 @@ export default Plugin.define({
         )
         .expect("artifact create");
         assert_eq!(created["result"]["url"], json!("https://typed.test/art_1"));
-        let transformed = plugin_artifact_transform(&location, &json!([{"op": "remove", "id": "typed-store"}]))
-            .expect("artifact transform remove");
+        let transformed =
+            plugin_artifact_transform(&location, &json!([{"op": "remove", "id": "typed-store"}])).expect("artifact transform remove");
         assert_eq!(transformed["providers"], json!([]));
         let (after, _) = plugin_artifact_providers(&location);
         assert!(after.is_empty(), "removed provider stays removed across rebuilds: {after:?}");
@@ -2938,8 +2923,7 @@ export default Plugin.define({
             Ok(json!({"__not_found": true}))
         );
         // Removing built-in local is ignored like upstream editor.remove("local").
-        let _ = plugin_artifact_transform(&location, &json!([{"op": "remove", "id": "local"}]))
-            .expect("local remove is a no-op");
+        let _ = plugin_artifact_transform(&location, &json!([{"op": "remove", "id": "local"}])).expect("local remove is a no-op");
         let _ = std::fs::remove_dir_all(&root);
     }
 

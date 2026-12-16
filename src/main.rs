@@ -495,10 +495,8 @@ async fn list_providers(
                     p.id.clone()
                 }
             });
-            routes_misc::policy_match_effect_in_documents(&policy_docs, "integration.use", &integration).as_deref()
-                != Some("deny")
-                && routes_misc::policy_match_effect_in_documents(&policy_docs, "provider.use", &p.id).as_deref()
-                    != Some("deny")
+            routes_misc::policy_match_effect_in_documents(&policy_docs, "integration.use", &integration).as_deref() != Some("deny")
+                && routes_misc::policy_match_effect_in_documents(&policy_docs, "provider.use", &p.id).as_deref() != Some("deny")
         })
         .cloned()
         .collect();
@@ -825,6 +823,31 @@ async fn patch_session(State(s): State<AppState>, Path(id): Path<String>, Json(b
     }
 }
 
+fn session_busy_response(id: &str) -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "_tag": "SessionBusyError",
+            "sessionID": id,
+            "message": format!("Session is busy: {id}"),
+        })),
+    )
+        .into_response()
+}
+
+fn message_not_found_response(session_id: &str, message_id: &str) -> axum::response::Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "_tag": "MessageNotFoundError",
+            "sessionID": session_id,
+            "messageID": message_id,
+            "message": format!("Message not found: {message_id}"),
+        })),
+    )
+        .into_response()
+}
+
 async fn session_revert_stage(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
     let Some(message_id) = body
         .get("messageID")
@@ -834,20 +857,30 @@ async fn session_revert_stage(State(s): State<AppState>, Path(id): Path<String>,
     else {
         return (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request("missing messageID"))).into_response();
     };
-    match s.engine.stage_revert(&id, &message_id) {
+    let files = match body.get("files") {
+        None => None,
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(crate::types::err_body(
+                    "InvalidRequestError",
+                    "files must be a boolean",
+                    vec![("field", json!("files"))],
+                )),
+            )
+                .into_response();
+        }
+    };
+    match s.engine.stage_revert_with_files(&id, &message_id, files) {
         Ok(revert) => Json(json!({"data": revert})).into_response(),
         Err(session::SessionError::NotFound(sid)) => (
             StatusCode::NOT_FOUND,
             Json(crate::types::not_found("SessionNotFoundError", "sessionID", &sid)),
         )
             .into_response(),
-        Err(session::SessionError::MessageNotFound(mid)) => (
-            StatusCode::NOT_FOUND,
-            Json(
-                json!({"_tag": "MessageNotFoundError", "sessionID": id, "messageID": mid, "message": format!("message not found: {mid}")}),
-            ),
-        )
-            .into_response(),
+        Err(session::SessionError::MessageNotFound(mid)) => message_not_found_response(&id, &mid),
+        Err(session::SessionError::Busy(sid)) => session_busy_response(&sid),
         Err(session::SessionError::Storage(m)) => {
             (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response()
         }
@@ -863,6 +896,7 @@ async fn session_revert_clear(State(s): State<AppState>, Path(id): Path<String>)
             Json(crate::types::not_found("SessionNotFoundError", "sessionID", &sid)),
         )
             .into_response(),
+        Err(session::SessionError::Busy(sid)) => session_busy_response(&sid),
         Err(session::SessionError::Storage(m)) => {
             (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response()
         }
@@ -878,13 +912,14 @@ async fn session_revert_commit(State(s): State<AppState>, Path(id): Path<String>
             Json(crate::types::not_found("SessionNotFoundError", "sessionID", &sid)),
         )
             .into_response(),
-        Err(session::SessionError::MessageNotFound(mid)) => (
-            StatusCode::NOT_FOUND,
-            Json(
-                json!({"_tag": "MessageNotFoundError", "sessionID": id, "messageID": mid, "message": format!("message not found: {mid}")}),
-            ),
-        )
-            .into_response(),
+        Err(session::SessionError::RevertBoundaryMissing(mid)) => {
+            // Upstream projector dies on a vanished boundary — generic 500
+            // defect response (logged with a fresh ref), never a typed 404.
+            let ref_id = crate::types::error_ref();
+            tracing::error!("revert commit boundary missing for session {id} message {mid} ref={ref_id}");
+            defect_unknown_error_response(&ref_id)
+        }
+        Err(session::SessionError::Busy(sid)) => session_busy_response(&sid),
         Err(session::SessionError::Storage(m)) => {
             (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response()
         }
@@ -2197,6 +2232,19 @@ fn is_allowed_request_origin(origin: &str, host: Option<&str>, extra: &[String])
     is_allowed_cors_origin(origin, extra)
 }
 
+/// [`is_allowed_cors_origin`] that reads configured CORS origins only when the
+/// built-in allowlist does not already accept `origin` (avoids the config
+/// walk/parse for loopback, tauri, opencode.ai and same-host traffic).
+pub(crate) fn is_allowed_cors_origin_in(origin: &str, directory: &str) -> bool {
+    is_allowed_cors_origin(origin, &[]) || is_allowed_cors_origin(origin, &config::cors_origins(directory))
+}
+
+/// [`is_allowed_request_origin`] with the same lazy config fallback: host
+/// match and built-in origins need no config scan.
+pub(crate) fn is_allowed_request_origin_in(origin: &str, host: Option<&str>, directory: &str) -> bool {
+    is_allowed_request_origin(origin, host, &[]) || is_allowed_request_origin(origin, host, &config::cors_origins(directory))
+}
+
 fn b64_decode(s: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -2635,13 +2683,9 @@ async fn cors_and_site_middleware(
 ) -> impl IntoResponse {
     let host_header = effective_host(&req);
     let origin_header = req.headers().get("origin").and_then(|v| v.to_str().ok()).map(str::to_owned);
-    // Origin-less API traffic never consults CORS origins; avoid walking and
-    // parsing config documents on every request just to build an unused list.
-    let extra: Vec<String> = if origin_header.is_some() {
-        config::cors_origins(&s.directory)
-    } else {
-        Vec::new()
-    };
+    // Origin-less API traffic never consults CORS origins; configured origins
+    // are loaded lazily only when the built-in/host allowlists can't decide.
+    let mut cors_extra: Option<Vec<String>> = None;
     let cookie_header = req.headers().get("cookie").and_then(|v| v.to_str().ok()).map(str::to_owned);
 
     // Upstream `RemoteAccess.layer`: while the managed policy denies
@@ -2742,12 +2786,15 @@ async fn cors_and_site_middleware(
         }
     }
     let origin = req.headers().get("origin").and_then(|v| v.to_str().ok()).map(|x| x.to_string());
-    if is_cross_site_api_request(req.headers(), req.method(), req.uri().path(), &extra) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"_tag": "ForbiddenError", "message": "Cross-site requests to the API are not allowed"})),
-        )
-            .into_response();
+    if is_cross_site_api_request(req.headers(), req.method(), req.uri().path(), &[]) {
+        let extra = cors_extra.get_or_insert_with(|| config::cors_origins(&s.directory));
+        if is_cross_site_api_request(req.headers(), req.method(), req.uri().path(), extra) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"_tag": "ForbiddenError", "message": "Cross-site requests to the API are not allowed"})),
+            )
+                .into_response();
+        }
     }
     let is_preflight =
         req.method() == axum::http::Method::OPTIONS && origin.is_some() && req.headers().contains_key("access-control-request-method");
@@ -2759,7 +2806,11 @@ async fn cors_and_site_middleware(
             .status(StatusCode::NO_CONTENT)
             .header("access-control-allow-methods", "GET, HEAD, PUT, PATCH, POST, DELETE")
             .header("access-control-max-age", "86400");
-        if is_allowed_cors_origin(&o, &extra) {
+        let allowed = is_allowed_cors_origin(&o, &[]) || {
+            let extra = cors_extra.get_or_insert_with(|| config::cors_origins(&s.directory));
+            is_allowed_cors_origin(&o, extra)
+        };
+        if allowed {
             let acao = axum::http::HeaderValue::from_str(&o).unwrap_or_else(|_| axum::http::HeaderValue::from_static("*"));
             builder = builder.header("access-control-allow-origin", acao);
         }
@@ -2826,7 +2877,11 @@ async fn cors_and_site_middleware(
     }
     let mut resp = next.run(req).await;
     if let Some(o) = &origin {
-        if is_allowed_cors_origin(o, &extra) {
+        let allowed = is_allowed_cors_origin(o, &[]) || {
+            let extra = cors_extra.get_or_insert_with(|| config::cors_origins(&s.directory));
+            is_allowed_cors_origin(o, extra)
+        };
+        if allowed {
             if let Ok(v) = axum::http::HeaderValue::from_str(o) {
                 resp.headers_mut().insert("access-control-allow-origin", v);
                 resp.headers_mut().insert("vary", axum::http::HeaderValue::from_static("Origin"));

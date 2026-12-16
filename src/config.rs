@@ -3848,7 +3848,10 @@ mod tests {
             _ => None,
         };
         let substituted = substitute_config_text_with(&text, &dir, &lookup);
-        assert!(substituted.contains("// Ignored reference: {file:.}"), "file token in line comment preserved");
+        assert!(
+            substituted.contains("// Ignored reference: {file:.}"),
+            "file token in line comment preserved"
+        );
         let parsed: Value = serde_json::from_str(&strip_jsonc(&substituted)).expect("substituted JSON parses");
         assert_eq!(parsed["username"], serde_json::json!("user-"));
         assert_eq!(parsed["snapshots"], serde_json::json!(false));
