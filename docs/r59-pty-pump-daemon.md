@@ -43,7 +43,9 @@ the bridge drain was blocked.
 Classic handler (`ws_handler`, no route caller in `src/`) remains
 single-task by deferral: unwired dead code path, same helper would
 apply if it gains a caller. All three wired PTY handlers now run
-the upstream `raceFirst` pump shape.
+the upstream `raceFirst` pump shape. (r60 update: classic ported
+too, with first direct socket-level test. See
+`docs/r60-classic-pump.md`.)
 
 ## Verification
 
