@@ -50,7 +50,10 @@ done — `docs/r70-workerd-claims.md`. r71 update: ML1 pair file-plane
 dispatch done — `docs/r71-workerd-fileplane.md`. r72 update:
 W8 attached-workspace FS routing done —
 `docs/r72-workerd-attached-fs.md`. All r66-deferred mirrors
-are now closed.)
+are now closed. r74 update: ML3 scope-close mid-handshake
+1008+release done — `docs/r74-workerd-scope-close.md`. r75
+update: ML16 fallible-accept permit release done —
+`docs/r75-workerd-accept-permit.md`.)
 
 Ledger rows in `scripts/official-full.sh` updated from "no
 substrate" to the substrate-exists/unwired reason. Official attrs

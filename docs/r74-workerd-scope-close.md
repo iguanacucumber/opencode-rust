@@ -26,8 +26,9 @@ binary-served) per r66.
 Remaining workerd-machine-link legs without mirrors: ML6/ML15
 (throwing-JS-object fault injection — structural), ML8
 scope-closed 503 (scope/Pair-class form), ML9 cold-boot resume
-(crypto-structural), ML16 accept-throw permit (structural
-form). All other ML legs are mirrored CR or BB.
+(crypto-structural). ML16 accept-throw permit closed in r75
+(`docs/r75-workerd-accept-permit.md`). All other ML legs are
+mirrored CR or BB.
 
 ## Verification
 
