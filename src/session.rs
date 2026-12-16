@@ -3696,6 +3696,7 @@ impl Engine {
         let system = system_prompt(&self.directory);
         let mut last_assistant = Value::Null;
         let mut length_streak: usize = 0;
+        let mut agent_permission_rules: Option<Vec<crate::permission_policy::Rule>> = None;
 
         for step in 0..max_steps {
             if lock_unpoisoned(&self.cancelled).contains(session_id) {
@@ -3965,25 +3966,29 @@ impl Engine {
                 } else {
                     serde_json::json!({})
                 };
-                // Managed-policy enforcement (upstream
-                // `ManagedPolicy.toolPolicy`/`saveDenied` as consumed by
-                // `Permission.evaluateInput`): a `tool.use` deny blocks the
-                // call with a tool part error and the tool never executes;
-                // an `experimental.tool.auto` deny makes the call an `ask`
-                // — like upstream `Permission.assert`, the ask registers
-                // in the permission request store, publishes
-                // `permission.asked`, and blocks until a client replies
-                // via the permission reply route (allow -> execute, with
-                // "always" persisting the request's save candidates in
-                // the reply handler; reject -> `permission.rejected`),
-                // the optional `OPENCODE_RUST_PERMISSION_TIMEOUT_MS`
-                // elapses (unattended denial, as before), or the session
-                // is interrupted (aborted part below). When
-                // `experimental.permission.save` denies saving, the asked
-                // request carries no save candidates, so no approval can be
-                // persisted for it. Only calls that would otherwise execute
-                // are checked; length/filter/parse/abort settlements keep
-                // their existing precedence.
+                // Permission evaluation mirroring upstream
+                // `Permission.evaluateInput`/`assert`: layer the selected
+                // agent's rules then the session's rules (last match wins,
+                // default ask), check base `deny` before managed policy,
+                // then apply `ManagedPolicy.toolPolicy` (`tool.use` deny
+                // message, `experimental.tool.auto` deny forcing a required
+                // ask) and `saveDenied`. Unless `experimental.permission.save`
+                // denies it, compose saved project approvals through
+                // `Policy.fallback` so they settle base `ask` without
+                // overriding explicit allow/deny. Trigger the
+                // `permission.evaluate` plugin hook on the resulting effect.
+                // A deny settles the tool part as `permission.rejected` and
+                // never executes; an ask registers in the permission request
+                // store, publishes `permission.asked`, and blocks until a
+                // client replies via the permission reply route (allow ->
+                // execute, with "always" persisting the request's save
+                // candidates in the reply handler; reject ->
+                // `permission.rejected`), the optional
+                // `OPENCODE_RUST_PERMISSION_TIMEOUT_MS` elapses (unattended
+                // denial, as before), or the session is interrupted (aborted
+                // part below). Only calls that would otherwise execute are
+                // checked; length/filter/parse/abort settlements keep their
+                // existing precedence.
                 let mut permission_block: Option<(String, String)> = None;
                 if execute_tools
                     && call.parse_error.is_none()
@@ -4024,25 +4029,42 @@ impl Engine {
                             break;
                         }
                         let decision = tools::decide_tool_policy(&self.directory, request);
-                        let base_effect = match &decision {
-                            tools::ToolPolicyDecision::Deny { .. } => "deny",
-                            tools::ToolPolicyDecision::Ask { .. } => "ask",
-                            tools::ToolPolicyDecision::Allow { .. } => "allow",
+                        if let tools::ToolPolicyDecision::Deny { message, .. } = &decision {
+                            permission_block = Some(("permission.rejected".to_string(), message.clone()));
+                            break;
+                        }
+                        let session_info = self.find_info(session_id).unwrap_or_else(|| info.clone());
+                        let agent_rules = agent_permission_rules
+                            .get_or_insert_with(|| prompt_agent_permission_rules(&self.directory, &agent))
+                            .clone();
+                        let mut base_rules = agent_rules;
+                        base_rules.extend(crate::permission_policy::parse_ruleset(session_info.get("permissions")));
+                        let base_policy = crate::permission_policy::from_rules(base_rules);
+                        if crate::permission_policy::evaluate_all(&base_policy, &request.action, &request.resources) == "deny" {
+                            permission_block = Some(("permission.rejected".to_string(), format!("Permission denied: {}", request.action)));
+                            break;
+                        }
+                        let save_denied = decision.save_denied();
+                        let effective_policy = if save_denied {
+                            base_policy
+                        } else {
+                            let project_id = session_info.get("projectID").and_then(Value::as_str).unwrap_or("global");
+                            let saved_rules = crate::routes_misc::saved_permission_rules(project_id);
+                            crate::permission_policy::fallback(base_policy, crate::permission_policy::from_rules(saved_rules))
                         };
-                        let mut effective_effect = base_effect.to_string();
-                        let mut hook_message: Option<String> = None;
+                        let initial_effect = crate::permission_policy::evaluate_all(&effective_policy, &request.action, &request.resources);
+                        let policy_ask = matches!(&decision, tools::ToolPolicyDecision::Ask { .. });
                         let hook_event = serde_json::json!({
                             "sessionID": session_id,
                             "agent": agent,
                             "action": request.action,
                             "resources": request.resources,
                             "metadata": {},
-                            "effect": base_effect,
-                            "message": match &decision {
-                                tools::ToolPolicyDecision::Deny { message, .. } => Some(message.clone()),
-                                _ => None,
-                            },
+                            "source": {"type": "tool", "messageID": assistant_id, "id": call.id},
+                            "effect": initial_effect,
                         });
+                        let mut effective_effect = initial_effect;
+                        let mut hook_message: Option<String> = None;
                         match crate::plugin_host::trigger_hook_async(&sess_dir, "permission", "evaluate", &hook_event).await {
                             Ok(updated) => {
                                 if let Some(effect) = updated.get("effect").and_then(Value::as_str) {
@@ -4056,20 +4078,24 @@ impl Engine {
                                 tracing::warn!(target: "plugin_host", error = %error, "permission.evaluate plugin hook failed");
                             }
                         }
-                        match effective_effect.as_str() {
+                        // Upstream `evaluateInput`: an `experimental.tool.auto`
+                        // deny forces a required ask unless an evaluate hook
+                        // explicitly denies; hook allow cannot bypass it.
+                        let required = policy_ask && effective_effect != "deny";
+                        let final_effect = if required { "ask" } else { effective_effect.as_str() };
+                        match final_effect {
                             "deny" => {
-                                let message = hook_message
-                                    .or_else(|| match &decision {
-                                        tools::ToolPolicyDecision::Deny { message, .. } => Some(message.clone()),
-                                        _ => None,
-                                    })
-                                    .unwrap_or_else(|| format!("Permission {} was denied", request.action));
+                                let message = hook_message.unwrap_or_else(|| format!("Permission denied: {}", request.action));
                                 permission_block = Some(("permission.rejected".to_string(), message));
                                 break;
                             }
                             "ask" => {
-                                let save_denied = decision.save_denied();
                                 let save = if save_denied { Vec::new() } else { request.save.clone() };
+                                let metadata = if required {
+                                    serde_json::json!({"required": true})
+                                } else {
+                                    serde_json::json!({})
+                                };
                                 let request_id = gen_id("per");
                                 let wire = permission_request_wire(
                                     &request_id,
@@ -4077,9 +4103,9 @@ impl Engine {
                                     &request.action,
                                     serde_json::json!(request.resources),
                                     serde_json::json!(save),
-                                    serde_json::json!({}),
+                                    metadata,
                                     Some(serde_json::json!({"type": "tool", "messageID": assistant_id, "id": call.id})),
-                                    None,
+                                    hook_message.as_deref(),
                                 );
                                 // Register before publishing so a reply racing
                                 // the `permission.asked` event finds the
@@ -6561,6 +6587,18 @@ async fn wait_permission_reply(
             _ = tokio::time::sleep(sleep_for) => {}
         }
     }
+}
+
+/// Agent ruleset for a prompt-loop permission evaluation. Mirrors upstream
+/// `Permission.configured` (`agents.resolve(agentID ?? session.agent)`):
+/// a missing agent resolves to the blanket-deny ruleset.
+fn prompt_agent_permission_rules(directory: &str, agent: &str) -> Vec<crate::permission_policy::Rule> {
+    let agents = crate::config::discover_agents(directory);
+    agents
+        .iter()
+        .find(|info| info.get("id").and_then(Value::as_str) == Some(agent))
+        .map(|info| crate::permission_policy::parse_ruleset(info.get("permissions")))
+        .unwrap_or_else(|| vec![crate::permission_policy::Rule::new("*", "*", "deny")])
 }
 
 fn max_steps_from_env() -> usize {

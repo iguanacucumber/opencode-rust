@@ -70,11 +70,16 @@ fn start_server(mock_base_url: &str, policies: Value) -> Server {
 /// Rust-only ask wait cap; unset upstream means an ask blocks until a
 /// reply/interrupt). Used by no-reply timeout tests.
 fn start_server_with_permission_timeout(mock_base_url: &str, policies: Value, permission_timeout_ms: Option<u64>) -> Server {
+    start_server_full(mock_base_url, policies, json!({}), permission_timeout_ms)
+}
+
+/// Server variant with extra top-level config keys (e.g. custom `agents`).
+fn start_server_full(mock_base_url: &str, policies: Value, extra_config: Value, permission_timeout_ms: Option<u64>) -> Server {
     let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
     let suffix = unique_suffix();
     let directory = std::env::temp_dir().join(format!("opencode-rust-permissions-{suffix}"));
     std::fs::create_dir_all(&directory).expect("create test directory");
-    let config = json!({
+    let mut config = json!({
         "providers": {
             "mock": {
                 "name": "Mock SSE Provider",
@@ -89,6 +94,11 @@ fn start_server_with_permission_timeout(mock_base_url: &str, policies: Value, pe
         },
         "policies": policies,
     });
+    if let Value::Object(extra) = extra_config {
+        for (key, value) in extra {
+            config[key] = value;
+        }
+    }
     std::fs::write(directory.join("opencode.json"), config.to_string()).expect("write opencode.json");
     let db_path = std::env::temp_dir().join(format!("opencode-rust-permissions-{suffix}.db"));
     // Isolate managed policy from any developer global/system config: point
@@ -278,7 +288,14 @@ fn concat_chunked(mut body: &[u8]) -> Vec<u8> {
 }
 
 fn create_session(server: &Server) -> String {
-    let body = json!({"model": {"id": "mock-1", "providerID": "mock"}}).to_string();
+    create_session_with(server, json!({}))
+}
+
+fn create_session_with(server: &Server, mut fields: Value) -> String {
+    if fields.get("model").is_none() {
+        fields["model"] = json!({"id": "mock-1", "providerID": "mock"});
+    }
+    let body = fields.to_string();
     let (status, response) = http_request("POST", server.port, "/api/session", Some(&body));
     assert_eq!(status, 200, "POST /api/session body: {response}");
     let value: Value = serde_json::from_str(&response).expect("session response JSON");
@@ -847,5 +864,180 @@ fn session_interrupt_cancels_blocked_permission_waiter() {
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(!marker.exists(), "interrupted tool must never execute");
+    wait_for_no_permission_requests(&server, &session_id);
+}
+
+/// Agent permission rules from config: a custom agent starts from
+/// `Agent.Info.default` (allow all), so its own `edit:denied.txt` deny
+/// blocks only that resource while the sibling call still executes.
+#[test]
+fn agent_permissions_default_allow_and_rule_deny_block_tool() {
+    let first = tool_call_response(&[
+        ("call_denied", "write", json!({"filePath": "denied.txt", "content": "no\n"})),
+        ("call_allowed", "write", json!({"filePath": "allowed.txt", "content": "yes\n"})),
+    ]);
+    let mock = start_mock_provider(vec![first, stop_response("Done")]);
+    let extra = json!({
+        "agents": {
+            "reviewer": {
+                "mode": "primary",
+                "description": "Reviewer",
+                "permissions": [
+                    {"action": "edit", "resource": "denied.txt", "effect": "deny"}
+                ]
+            }
+        }
+    });
+    let server = start_server_full(&mock, json!([]), extra, None);
+    let session_id = create_session_with(&server, json!({"agent": "reviewer"}));
+
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        &format!("/api/session/{session_id}/prompt"),
+        Some(&json!({"text": "go"}).to_string()),
+    );
+    assert_eq!(status, 200, "prompt body: {body}");
+
+    let messages = wait_for_finish(&server, &session_id, "agent permission deny");
+    let first_assistant = messages
+        .iter()
+        .find(|m| m["type"] == "assistant" && m["finish"] == "tool-calls")
+        .expect("tool-call step");
+    let parts = tool_parts(first_assistant);
+    assert_eq!(parts.len(), 2, "{first_assistant:#?}");
+
+    let denied = parts.iter().find(|p| p["id"] == "call_denied").expect("denied part");
+    assert_eq!(denied["state"]["status"], "error", "{denied:#?}");
+    assert_eq!(denied["state"]["error"]["type"], "permission.rejected");
+    assert_eq!(denied["state"]["error"]["message"], "Permission denied: edit");
+    assert!(
+        !server.directory.join("denied.txt").exists(),
+        "agent-denied call must never execute"
+    );
+
+    let allowed = parts.iter().find(|p| p["id"] == "call_allowed").expect("allowed part");
+    assert_eq!(allowed["state"]["status"], "completed", "{allowed:#?}");
+    assert_eq!(
+        std::fs::read_to_string(server.directory.join("allowed.txt")).expect("allowed.txt written"),
+        "yes\n"
+    );
+}
+
+/// Session permission rules sit after agent rules, and "always" saved
+/// approvals replay through `Policy.fallback`: the first write asks and
+/// persists its save candidate, the second matching write executes with no
+/// second prompt.
+#[test]
+fn permission_ask_reply_always_saved_approval_replays_without_asking() {
+    let mock = start_mock_provider(vec![
+        tool_call_response(&[("call_one", "write", json!({"filePath": "ask.txt", "content": "one\n"}))]),
+        tool_call_response(&[("call_two", "write", json!({"filePath": "ask.txt", "content": "two\n"}))]),
+        stop_response("Done"),
+    ]);
+    let server = start_server_with_permission_timeout(&mock, json!([]), Some(1_500));
+    let session_id = create_session_with(
+        &server,
+        json!({"permissions": [{"action": "edit", "resource": "*", "effect": "ask"}]}),
+    );
+
+    prompt_go(&server, &session_id);
+    let request_id = wait_for_permission_request(&server, &session_id);
+    let pending = permission_requests(&server, &session_id);
+    assert_eq!(pending.len(), 1, "{pending:#?}");
+    assert_eq!(pending[0]["action"], "edit");
+    assert_eq!(pending[0]["resources"], json!(["ask.txt"]));
+    assert_eq!(pending[0]["save"], json!(["ask.txt"]));
+    assert!(!server.directory.join("ask.txt").exists(), "tool must not execute before the reply");
+
+    let (status, body) = reply_permission(&server, &session_id, &request_id, &json!({"decision": "always"}));
+    assert_eq!(status, 204, "reply body: {body}");
+
+    let messages = wait_for_finish(&server, &session_id, "saved approval replay");
+    let steps: Vec<&Value> = messages
+        .iter()
+        .filter(|m| m["type"] == "assistant" && m["finish"] == "tool-calls")
+        .collect();
+    assert_eq!(steps.len(), 2, "two tool-call steps expected: {messages:#?}");
+    for step in steps {
+        let parts = tool_parts(step);
+        assert_eq!(parts.len(), 1, "{step:#?}");
+        assert_eq!(
+            parts[0]["state"]["status"], "completed",
+            "both writes complete (second via saved approval): {step:#?}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(server.directory.join("ask.txt")).expect("ask.txt written"),
+        "two\n"
+    );
+
+    let (status, body) = http_request("GET", server.port, "/api/permission/saved", None);
+    assert_eq!(status, 200, "saved list body: {body}");
+    assert!(body.contains("\"action\":\"edit\""), "saved action: {body}");
+    assert!(body.contains("\"resource\":\"ask.txt\""), "saved resource: {body}");
+    assert!(body.contains("\"projectID\":\"global\""), "saved projectID: {body}");
+    wait_for_no_permission_requests(&server, &session_id);
+}
+
+/// `experimental.permission.save` deny disables saved-approval replay and
+/// strips the asked request's `save` candidates, so an existing saved entry
+/// for the same project/action/resource cannot settle the base ask.
+#[test]
+fn save_denied_disables_saved_approval_fallback_and_strips_save() {
+    let mock = start_mock_provider(vec![
+        tool_call_response(&[("call_blocked", "write", json!({"filePath": "blocked.txt", "content": "no\n"}))]),
+        stop_response("Done"),
+    ]);
+    let server = start_server_full(
+        &mock,
+        json!([{"action": "experimental.permission.save", "resource": "edit:blocked.txt", "effect": "deny"}]),
+        json!({}),
+        None,
+    );
+    let session_id = create_session_with(
+        &server,
+        json!({"permissions": [{"action": "edit", "resource": "*", "effect": "ask"}]}),
+    );
+
+    // Pre-seed a saved approval through the HTTP permission surface.
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        &format!("/api/session/{session_id}/permission"),
+        Some(&json!({"action": "edit", "resources": ["blocked.txt"], "save": ["blocked.txt"]}).to_string()),
+    );
+    assert_eq!(status, 200, "seed permission create body: {body}");
+    let seed: Value = serde_json::from_str(&body).expect("seed JSON");
+    let seed_id = seed["data"]["id"].as_str().expect("seed request id");
+    let (status, body) = reply_permission(&server, &session_id, seed_id, &json!({"decision": "always"}));
+    assert_eq!(status, 204, "seed reply body: {body}");
+    let (status, body) = http_request("GET", server.port, "/api/permission/saved", None);
+    assert_eq!(status, 200, "saved list body: {body}");
+    assert!(body.contains("\"resource\":\"blocked.txt\""), "seed saved entry: {body}");
+
+    prompt_go(&server, &session_id);
+    let request_id = wait_for_permission_request(&server, &session_id);
+    let pending = permission_requests(&server, &session_id);
+    assert_eq!(pending.len(), 1, "{pending:#?}");
+    assert_eq!(pending[0]["action"], "edit");
+    assert_eq!(pending[0]["save"], json!([]), "saveDenied strips save candidates: {pending:#?}");
+    assert!(
+        pending[0].pointer("/metadata/required").is_none(),
+        "base ask is not a required managed ask: {pending:#?}"
+    );
+
+    let (status, body) = reply_permission(
+        &server,
+        &session_id,
+        &request_id,
+        &json!({"decision": "reject", "message": "saved replay disabled"}),
+    );
+    assert_eq!(status, 204, "reject reply body: {body}");
+    let part = first_tool_part(&server, &session_id);
+    assert_eq!(part["state"]["status"], "error", "{part:#?}");
+    assert_eq!(part["state"]["error"]["type"], "permission.rejected");
+    assert_eq!(part["state"]["error"]["message"], "saved replay disabled");
+    assert!(!server.directory.join("blocked.txt").exists(), "rejected tool must never execute");
     wait_for_no_permission_requests(&server, &session_id);
 }
