@@ -2,13 +2,135 @@ use crate::types::ModelInfo;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 const GO_PACKAGE: &str = "@opencode/ai/providers/openai/responses";
 const GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
 const OPENROUTER_PACKAGE: &str = "@opencode/ai/providers/openrouter";
 const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+
+/// Providers whose models.dev `voices` feed the voice catalog, in the
+/// same lookup set upstream `voice.ts` uses (OpenCode's hosted provider is
+/// `opencode`; the Go chat provider is `opencode-go` and has no voices).
+const VOICE_PROVIDERS: [&str; 4] = ["openai", "xai", "google", "opencode"];
+
+/// A models.dev realtime voice model (upstream `VoiceModel`): id/name as
+/// listed in `/api/experimental/voice/models`, the first API name it
+/// speaks (`live`, `realtime`, `bidi-generate-content`) and release date
+/// used to sort newest first.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceInfo {
+    pub id: String,
+    pub name: String,
+    pub api: String,
+    pub release_date: String,
+}
+
+/// Voices grouped by models.dev provider id.
+pub type VoiceCatalog = BTreeMap<String, Vec<VoiceInfo>>;
+
+fn voice_info(id: &str, name: &str, api: &str, release_date: &str) -> VoiceInfo {
+    VoiceInfo {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        api: api.to_owned(),
+        release_date: release_date.to_owned(),
+    }
+}
+
+fn is_voice_provider(provider_id: &str) -> bool {
+    VOICE_PROVIDERS.contains(&provider_id)
+}
+
+/// Bundled models.dev snapshot voices (v2.5.1 snapshot, the raw model
+/// order preserved for release-date ties; callers sort newest first).
+/// Keeping only these 12 compact entries avoids bundling the 10 MB full
+/// catalog while matching the frozen default voice list.
+#[must_use]
+pub fn bundled_voices() -> VoiceCatalog {
+    let mut catalog = VoiceCatalog::new();
+    catalog.insert(
+        "openai".to_owned(),
+        vec![
+            voice_info("gpt-realtime-1.5", "GPT-Realtime-1.5", "realtime", "2026-02-23"),
+            voice_info("gpt-live-1.1", "GPT-Live 1.1", "live", "2026-11-19"),
+            voice_info("gpt-realtime-2.1", "GPT-Realtime-2.1", "realtime", "2026-07-06"),
+            voice_info("gpt-realtime-2.1-mini", "GPT-Realtime-2.1 Mini", "realtime", "2026-07-06"),
+        ],
+    );
+    catalog.insert(
+        "xai".to_owned(),
+        vec![voice_info("grok-voice-3.0", "Grok Voice 3.0", "realtime", "2026-10-14")],
+    );
+    catalog.insert(
+        "google".to_owned(),
+        vec![
+            voice_info("gemini-3.8-live", "Gemini 3.8 Live", "bidi-generate-content", "2026-09-15"),
+            voice_info(
+                "gemini-3.8-live-extended-thinking",
+                "Gemini 3.8 Live Extended Thinking",
+                "bidi-generate-content",
+                "2026-09-15",
+            ),
+            voice_info("gemini-4-live", "Gemini 4 Live", "bidi-generate-content", "2026-12-02"),
+            voice_info(
+                "gemini-3.1-flash-live-preview",
+                "Gemini 3.1 Flash Live Preview",
+                "bidi-generate-content",
+                "2026-03-26",
+            ),
+        ],
+    );
+    catalog.insert(
+        "opencode".to_owned(),
+        vec![
+            voice_info("gpt-live-1", "GPT-Live 1", "live", "2026-09-10"),
+            voice_info("gpt-live-1.1", "GPT-Live 1.1", "live", "2026-11-19"),
+        ],
+    );
+    catalog
+}
+
+static VOICES: OnceLock<RwLock<VoiceCatalog>> = OnceLock::new();
+
+fn voice_store() -> &'static RwLock<VoiceCatalog> {
+    VOICES.get_or_init(|| RwLock::new(bundled_voices()))
+}
+
+/// Snapshot of the current voice catalog (disk cache/live refresh when
+/// loaded, bundled snapshot otherwise).
+#[must_use]
+pub fn voices_snapshot() -> VoiceCatalog {
+    voice_store()
+        .read()
+        .map(|guard| guard.clone())
+        .unwrap_or_else(|poison| poison.into_inner().clone())
+}
+
+/// Replace the process-wide voice catalog (live refresh). Empty catalogs
+/// are ignored so a malformed/empty fetch cannot wipe the bundled list.
+pub fn replace_voices(catalog: VoiceCatalog) {
+    if catalog.is_empty() {
+        return;
+    }
+    match voice_store().write() {
+        Ok(mut guard) => *guard = catalog,
+        Err(poison) => *poison.into_inner() = catalog,
+    }
+}
+
+/// Load a persisted voice cache over the bundled default at startup.
+/// Returns true when a non-empty cache was loaded.
+pub fn initialize_voices_from_cache() -> bool {
+    let cached = load_cached_voices();
+    if cached.is_empty() {
+        return false;
+    }
+    replace_voices(cached);
+    true
+}
 
 /// Effort set synthesized for reasoning models carrying no explicit
 /// effort data (see `variants_for`).
@@ -358,24 +480,42 @@ struct ProviderBucket {
     sort_by_key: bool,
 }
 
+/// Parsed models.dev payload: filtered chat models plus voices for the
+/// four voice-capable providers, extracted in the same streaming pass.
+struct ParsedModelsDev {
+    models: Vec<ModelInfo>,
+    voices: VoiceCatalog,
+}
+
 /// Parse a models.dev payload without materializing a [`Value`] tree for
 /// the ~328 unneeded providers.
 ///
-/// The top-level visitor matches the two supported provider ids and hands
-/// their `models` object/array to the same [`to_model_info`] synthesis as
-/// [`parse_models_dev`]; every other provider (and every unread model
-/// field) is skipped with [`serde::de::IgnoredAny`]. Output order matches
-/// the `Value` parser: `supported_providers` order, object-shaped model
-/// maps sorted by key, arrays in document order.
-fn parse_models_dev_bytes(bytes: &[u8]) -> Result<Vec<ModelInfo>, serde_json::Error> {
-    serde_json::from_slice::<ModelsDevCatalog>(bytes).map(|catalog| {
-        let mut models = catalog.0;
-        intern_models(&mut models);
-        models
+/// The top-level visitor matches the two supported chat provider ids and
+/// hands their `models` object/array to the same [`to_model_info`]
+/// synthesis as [`parse_models_dev`]; the four voice provider ids are
+/// scanned for realtime speech/tool models (see [`VoiceInfo`]); every
+/// other provider (and every unread model field) is skipped with
+/// [`serde::de::IgnoredAny`]. Output model order matches the `Value`
+/// parser: `supported_providers` order, object-shaped model maps sorted
+/// by key, arrays in document order.
+fn parse_models_dev_payload(bytes: &[u8]) -> Result<ParsedModelsDev, serde_json::Error> {
+    let mut catalog = serde_json::from_slice::<ModelsDevCatalog>(bytes)?;
+    intern_models(&mut catalog.models);
+    Ok(ParsedModelsDev {
+        models: catalog.models,
+        voices: catalog.voices,
     })
 }
 
-struct ModelsDevCatalog(Vec<ModelInfo>);
+fn parse_models_dev_bytes(bytes: &[u8]) -> Result<Vec<ModelInfo>, serde_json::Error> {
+    parse_models_dev_payload(bytes).map(|parsed| parsed.models)
+}
+
+#[derive(Default)]
+struct ModelsDevCatalog {
+    models: Vec<ModelInfo>,
+    voices: VoiceCatalog,
+}
 
 impl<'de> serde::Deserialize<'de> for ModelsDevCatalog {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -401,14 +541,21 @@ impl<'de> serde::de::Visitor<'de> for ModelsDevVisitor {
     {
         let providers = supported_providers();
         let mut buckets: Vec<ProviderBucket> = providers.iter().map(|_| ProviderBucket::default()).collect();
+        let mut voices = VoiceCatalog::new();
         while let Some(provider_id) = map.next_key::<String>()? {
             if let Some(index) = providers.iter().position(|provider| provider.provider_id == provider_id) {
                 map.next_value_seed(ProviderSeed {
                     provider: &providers[index],
                     bucket: &mut buckets[index],
                 })?;
+            } else if is_voice_provider(&provider_id) {
+                let mut provider_voices = Vec::new();
+                map.next_value_seed(VoiceProviderSeed { out: &mut provider_voices })?;
+                if !provider_voices.is_empty() {
+                    voices.insert(provider_id, provider_voices);
+                }
             } else {
-                // The other 328 providers: scan past without allocating.
+                // The other unneeded providers: scan past without allocating.
                 map.next_value::<serde::de::IgnoredAny>()?;
             }
         }
@@ -419,36 +566,36 @@ impl<'de> serde::de::Visitor<'de> for ModelsDevVisitor {
             }
             models.extend(bucket.entries.into_iter().map(|(_, model)| model));
         }
-        Ok(ModelsDevCatalog(models))
+        Ok(ModelsDevCatalog { models, voices })
     }
 
     // Non-object payloads parse to nothing, as `parse_models_dev` does.
     fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(ModelsDevCatalog(Vec::new()))
+        Ok(ModelsDevCatalog::default())
     }
 
     fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
-        Ok(ModelsDevCatalog(Vec::new()))
+        Ok(ModelsDevCatalog::default())
     }
 
     fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
-        Ok(ModelsDevCatalog(Vec::new()))
+        Ok(ModelsDevCatalog::default())
     }
 
     fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
-        Ok(ModelsDevCatalog(Vec::new()))
+        Ok(ModelsDevCatalog::default())
     }
 
     fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
-        Ok(ModelsDevCatalog(Vec::new()))
+        Ok(ModelsDevCatalog::default())
     }
 
     fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
-        Ok(ModelsDevCatalog(Vec::new()))
+        Ok(ModelsDevCatalog::default())
     }
 
     fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
-        Ok(ModelsDevCatalog(Vec::new()))
+        Ok(ModelsDevCatalog::default())
     }
 
     fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
@@ -456,7 +603,387 @@ impl<'de> serde::de::Visitor<'de> for ModelsDevVisitor {
         A: serde::de::SeqAccess<'de>,
     {
         while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-        Ok(ModelsDevCatalog(Vec::new()))
+        Ok(ModelsDevCatalog::default())
+    }
+}
+
+/// Walk one voice provider object (`openai`, `xai`, `google`, `opencode`)
+/// and extract only its `models` map.
+struct VoiceProviderSeed<'a> {
+    out: &'a mut Vec<VoiceInfo>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for VoiceProviderSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(VoiceProviderVisitor { out: self.out })
+    }
+}
+
+struct VoiceProviderVisitor<'a> {
+    out: &'a mut Vec<VoiceInfo>,
+}
+
+impl<'de> serde::de::Visitor<'de> for VoiceProviderVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a models.dev provider object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "models" {
+                map.next_value_seed(VoiceModelsSeed { out: self.out })?;
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+}
+
+struct VoiceModelsSeed<'a> {
+    out: &'a mut Vec<VoiceInfo>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for VoiceModelsSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(VoiceModelsVisitor { out: self.out })
+    }
+}
+
+struct VoiceModelsVisitor<'a> {
+    out: &'a mut Vec<VoiceInfo>,
+}
+
+impl<'de> serde::de::Visitor<'de> for VoiceModelsVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a models.dev models map or array")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while let Some(_key) = map.next_key::<String>()? {
+            let model = map.next_value_seed(VoiceModelSeed)?;
+            if let Some(voice) = model {
+                self.out.push(voice);
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while let Some(voice) = seq.next_element_seed(VoiceModelSeed)? {
+            if let Some(voice) = voice {
+                self.out.push(voice);
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+        Ok(())
+    }
+}
+
+/// The first key of a model's `api` object in document order (upstream
+/// `Object.keys(model.api)[0]`). A `serde_json::Value` object sorts keys,
+/// so a small visitor is required to keep the provider's declared default
+/// API.
+struct FirstApiKey(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for FirstApiKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(FirstApiKeyVisitor)
+    }
+}
+
+struct FirstApiKeyVisitor;
+
+impl<'de> serde::de::Visitor<'de> for FirstApiKeyVisitor {
+    type Value = FirstApiKey;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a models.dev model api map")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut first = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if first.is_none() {
+                first = Some(key);
+            }
+            map.next_value::<serde::de::IgnoredAny>()?;
+        }
+        Ok(FirstApiKey(first))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(FirstApiKey(None))
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(FirstApiKey(None))
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(FirstApiKey(None))
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(FirstApiKey(None))
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(FirstApiKey(None))
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(FirstApiKey(None))
+    }
+
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+        Ok(FirstApiKey(None))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(FirstApiKey(None))
+    }
+}
+
+#[derive(Default)]
+struct RawVoiceModel {
+    id: Option<Value>,
+    name: Option<Value>,
+    model_type: Option<Value>,
+    release_date: Option<Value>,
+    status: Option<Value>,
+    api: Option<FirstApiKey>,
+    modalities: Option<Value>,
+    capabilities: Option<Value>,
+}
+
+struct VoiceModelSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for VoiceModelSeed {
+    type Value = Option<VoiceInfo>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(VoiceModelVisitor)
+    }
+}
+
+struct VoiceModelVisitor;
+
+impl<'de> serde::de::Visitor<'de> for VoiceModelVisitor {
+    type Value = Option<VoiceInfo>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a models.dev voice model object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut raw = RawVoiceModel::default();
+        while let Some(field) = map.next_key::<String>()? {
+            match field.as_str() {
+                "id" => raw.id = Some(map.next_value()?),
+                "name" => raw.name = Some(map.next_value()?),
+                "type" => raw.model_type = Some(map.next_value()?),
+                "release_date" => raw.release_date = Some(map.next_value()?),
+                "status" => raw.status = Some(map.next_value()?),
+                "api" => raw.api = Some(map.next_value()?),
+                "modalities" => raw.modalities = Some(map.next_value()?),
+                "capabilities" => raw.capabilities = Some(map.next_value()?),
+                _ => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        if raw.model_type.as_ref().and_then(Value::as_str) != Some("realtime") {
+            return Ok(None);
+        }
+        if raw.status.as_ref().and_then(Value::as_str) == Some("deprecated") {
+            return Ok(None);
+        }
+        let id = raw
+            .id
+            .as_ref()
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let name = raw
+            .name
+            .as_ref()
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let release_date = raw
+            .release_date
+            .as_ref()
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let api = raw
+            .api
+            .and_then(|value| value.0)
+            .filter(|value| !value.is_empty());
+        let speaks = raw
+            .modalities
+            .as_ref()
+            .and_then(|value| value.get("output"))
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.as_str().is_some_and(|value| value.starts_with("audio")))
+            });
+        let supports_tools = raw
+            .capabilities
+            .as_ref()
+            .and_then(|value| value.pointer("/tools/supported"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match (id, name, release_date, api) {
+            (Some(id), Some(name), Some(release_date), Some(api)) if speaks && supports_tools => Ok(Some(VoiceInfo {
+                id,
+                name,
+                api,
+                release_date,
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
     }
 }
 
@@ -1003,7 +1530,7 @@ pub fn intern_models(models: &mut [ModelInfo]) {
     }
 }
 
-async fn fetch_live_models() -> anyhow::Result<Vec<ModelInfo>> {
+async fn fetch_live_catalog() -> anyhow::Result<(Vec<ModelInfo>, VoiceCatalog)> {
     let body = crate::http_client()
         .get(MODELS_DEV_URL)
         .send()
@@ -1011,21 +1538,29 @@ async fn fetch_live_models() -> anyhow::Result<Vec<ModelInfo>> {
         .error_for_status()?
         .bytes()
         .await?;
-    Ok(parse_models_dev_bytes(&body)?)
+    let parsed = parse_models_dev_payload(&body)?;
+    Ok((parsed.models, parsed.voices))
+}
+
+async fn refresh_with_voices() -> (Vec<ModelInfo>, Option<VoiceCatalog>) {
+    match fetch_live_catalog().await {
+        Ok((models, voices)) if !models.is_empty() => {
+            (models, (!voices.is_empty()).then_some(voices))
+        }
+        Ok(_) => (fallback_models(), None),
+        Err(err) => {
+            tracing::warn!("models.dev refresh failed ({err}); using fallback catalog");
+            (fallback_models(), None)
+        }
+    }
 }
 
 /// Fetch the live catalog from models.dev, filtered to `opencode-go` and
 /// `openrouter`. On any failure (request error, error status, malformed
 /// JSON, or no supported models) returns the curated fallback catalog.
+#[allow(dead_code)]
 pub async fn refresh(_existing: &[ModelInfo]) -> Vec<ModelInfo> {
-    match fetch_live_models().await {
-        Ok(models) if !models.is_empty() => models,
-        Ok(_) => fallback_models(),
-        Err(err) => {
-            tracing::warn!("models.dev refresh failed ({err}); using fallback catalog");
-            fallback_models()
-        }
-    }
+    refresh_with_voices().await.0
 }
 
 /// Catalog activation mode for `provider_id`, as reported by
@@ -1801,10 +2336,10 @@ pub async fn refresh_loop(
             continue;
         }
         let existing_len = registry.models.read().map(|g| g.len()).unwrap_or(0);
-        match tokio::time::timeout(REFRESH_TIMEOUT, refresh(&[])).await {
-            // refresh() falls back to the 3-model curated set on fetch error;
+        match tokio::time::timeout(REFRESH_TIMEOUT, refresh_with_voices()).await {
+            // refresh falls back to the 3-model curated set on fetch error;
             // never let that clobber a larger live/disk catalog.
-            Ok(models) if models.len() > 3 || existing_len <= 3 => {
+            Ok((models, voices)) if models.len() > 3 || existing_len <= 3 => {
                 consecutive_failures = 0;
                 let cfg = crate::config::load(&directory).raw;
                 let extra = config_models(&cfg);
@@ -1831,6 +2366,10 @@ pub async fn refresh_loop(
                     if let Ok(mut g) = cache.write() {
                         *g = bytes::Bytes::from(body);
                     }
+                }
+                if let Some(voices) = voices {
+                    replace_voices(voices.clone());
+                    save_cached_voices(&voices);
                 }
             }
             Ok(_) => {
@@ -1910,6 +2449,13 @@ pub fn cache_path() -> std::path::PathBuf {
     cache_home().join("opencode-rust").join("models.json")
 }
 
+/// Disk cache path for the dynamic voice catalog:
+/// `$XDG_CACHE_HOME/opencode-rust/voices.json` (like [`cache_path`]).
+#[must_use]
+pub fn voices_cache_path() -> std::path::PathBuf {
+    cache_home().join("opencode-rust").join("voices.json")
+}
+
 /// Whether `provider_id` is one of the two supported catalog providers.
 fn is_supported_provider(provider_id: &str) -> bool {
     matches!(provider_id, "opencode-go" | "openrouter")
@@ -1967,6 +2513,64 @@ pub fn save_cached_to(path: &std::path::Path, models: &[ModelInfo]) {
         return;
     };
     write_cached_contents(path, &contents);
+}
+
+/// Load the persisted voice catalog from `voices_cache_path`.
+/// Missing, malformed, or empty files yield an empty map (the bundled
+/// snapshot remains in effect); entries for non-voice providers are dropped.
+#[must_use]
+pub fn load_cached_voices() -> VoiceCatalog {
+    load_cached_voices_from(&voices_cache_path())
+}
+
+/// Load a persisted voice catalog from `path` (see [`load_cached_voices`]).
+#[must_use]
+pub fn load_cached_voices_from(path: &std::path::Path) -> VoiceCatalog {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return VoiceCatalog::new();
+    };
+    let Ok(mut voices) = serde_json::from_str::<VoiceCatalog>(&contents) else {
+        return VoiceCatalog::new();
+    };
+    for list in voices.values_mut() {
+        list.retain(|voice| !voice.id.is_empty() && !voice.name.is_empty() && !voice.api.is_empty());
+    }
+    voices.retain(|provider_id, list| is_voice_provider(provider_id) && !list.is_empty());
+    voices
+}
+
+/// Persist `voices` to `voices_cache_path`, best-effort and atomic.
+pub fn save_cached_voices(voices: &VoiceCatalog) {
+    save_cached_voices_to(&voices_cache_path(), voices);
+}
+
+/// Persist `voices` to `path`, best-effort and atomic like
+/// [`save_cached_to`].
+#[allow(dead_code)]
+pub fn save_cached_voices_to(path: &std::path::Path, voices: &VoiceCatalog) {
+    let Ok(contents) = serde_json::to_string(voices) else {
+        return;
+    };
+    write_cached_voices_contents(path, &contents);
+}
+
+fn write_cached_voices_contents(path: &std::path::Path, contents: &str) {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let dir = parent.unwrap_or_else(|| std::path::Path::new("."));
+    let n = CACHE_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".voices.json.tmp-{}-{n}", std::process::id()));
+    if std::fs::write(&tmp, contents).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 /// Write already-serialized cache `contents` to `path`, best-effort and
@@ -2679,5 +3283,290 @@ mod default_model_tests {
         }
         assert_eq!(default_model(&models, &json!({})), None);
         assert!(default_model(&[], &json!({"model": "opencode-go/deepseek-v4.1-flash"})).is_none());
+    }
+}
+
+#[cfg(test)]
+mod voice_catalog_tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root(name: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "opencode-rust-voice-catalog-test-{}-{name}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn cleanup(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bundled_voices_match_snapshot_filter_and_provider_order() {
+        let catalog = bundled_voices();
+        assert_eq!(
+            catalog.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["google", "openai", "opencode", "xai"]
+        );
+        let openai = catalog.get("openai").expect("openai voices");
+        assert_eq!(
+            openai
+                .iter()
+                .map(|voice| (voice.id.as_str(), voice.api.as_str(), voice.release_date.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("gpt-realtime-1.5", "realtime", "2026-02-23"),
+                ("gpt-live-1.1", "live", "2026-11-19"),
+                ("gpt-realtime-2.1", "realtime", "2026-07-06"),
+                ("gpt-realtime-2.1-mini", "realtime", "2026-07-06"),
+            ]
+        );
+        assert!(!openai.iter().any(|voice| voice.id == "gpt-live-1"));
+        let opencode = catalog.get("opencode").expect("opencode voices");
+        assert_eq!(
+            opencode.iter().map(|voice| voice.id.as_str()).collect::<Vec<_>>(),
+            ["gpt-live-1", "gpt-live-1.1"]
+        );
+        assert_eq!(
+            catalog.get("xai").expect("xai voices"),
+            &[voice_info("grok-voice-3.0", "Grok Voice 3.0", "realtime", "2026-10-14")]
+        );
+        assert_eq!(
+            catalog
+                .get("google")
+                .expect("google voices")
+                .iter()
+                .map(|voice| (voice.id.as_str(), voice.api.as_str(), voice.release_date.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("gemini-3.8-live", "bidi-generate-content", "2026-09-15"),
+                (
+                    "gemini-3.8-live-extended-thinking",
+                    "bidi-generate-content",
+                    "2026-09-15"
+                ),
+                ("gemini-4-live", "bidi-generate-content", "2026-12-02"),
+                ("gemini-3.1-flash-live-preview", "bidi-generate-content", "2026-03-26"),
+            ]
+        );
+        assert_eq!(catalog.values().map(Vec::len).sum::<usize>(), 11);
+    }
+
+    #[test]
+    fn streaming_payload_parses_models_and_filters_voice_candidates() {
+        let payload = json!({
+            "opencode-go": {"models": {
+                "go-chat": {"id": "go-chat", "name": "Go Chat"}
+            }},
+            "openrouter": {"models": {
+                "vendor/or-chat": {"id": "vendor/or-chat", "name": "OR Chat"}
+            }},
+            "openai": {"name": "OpenAI", "models": {
+                "live": {
+                    "id": "live", "name": "Live", "type": "realtime",
+                    "release_date": "2026-11-19",
+                    "modalities": {"input": ["text"], "output": ["text", "audio/pcm"]},
+                    "capabilities": {"tools": {"supported": true}},
+                    "api": {"live": {"base_url": "x"}, "realtime": {}}
+                },
+                "first-key-order": {
+                    "id": "first-key-order", "name": "Order", "type": "realtime",
+                    "release_date": "2026-01-01",
+                    "modalities": {"output": ["audio/pcm"]},
+                    "capabilities": {"tools": {"supported": true}},
+                    "api": {"zeta": {}, "alpha": {}}
+                },
+                "deprecated": {
+                    "id": "deprecated", "name": "Old", "type": "realtime",
+                    "release_date": "2025-01-01", "status": "deprecated",
+                    "modalities": {"output": ["audio/pcm"]},
+                    "capabilities": {"tools": {"supported": true}},
+                    "api": {"realtime": {}}
+                },
+                "no-tools": {
+                    "id": "no-tools", "name": "No Tools", "type": "realtime",
+                    "release_date": "2026-01-01",
+                    "modalities": {"output": ["audio/pcm"]},
+                    "capabilities": {"tools": {"supported": false}},
+                    "api": {"realtime": {}}
+                },
+                "no-audio": {
+                    "id": "no-audio", "name": "No Audio", "type": "realtime",
+                    "release_date": "2026-01-01",
+                    "modalities": {"output": ["text"]},
+                    "capabilities": {"tools": {"supported": true}},
+                    "api": {"realtime": {}}
+                },
+                "chat": {
+                    "id": "chat", "name": "Chat", "type": "chat",
+                    "release_date": "2026-01-01",
+                    "modalities": {"output": ["text", "audio/pcm"]},
+                    "capabilities": {"tools": {"supported": true}},
+                    "api": {"live": {}}
+                },
+                "empty-api": {
+                    "id": "empty-api", "name": "Empty API", "type": "realtime",
+                    "release_date": "2026-01-01",
+                    "modalities": {"output": ["audio/pcm"]},
+                    "capabilities": {"tools": {"supported": true}},
+                    "api": {}
+                },
+                "missing-date": {
+                    "id": "missing-date", "name": "No Date", "type": "realtime",
+                    "modalities": {"output": ["audio/pcm"]},
+                    "capabilities": {"tools": {"supported": true}},
+                    "api": {"live": {}}
+                },
+                "not-an-object": 42
+            }},
+            "xai": {"models": {
+                "grok": {
+                    "id": "grok", "name": "Grok", "type": "realtime",
+                    "release_date": "2026-10-14",
+                    "modalities": {"output": ["audio/pcm"]},
+                    "capabilities": {"tools": {"supported": true}},
+                    "api": {"realtime": {}}
+                }
+            }},
+            "google": {"models": {
+                "gem": {
+                    "id": "gem", "name": "Gem", "type": "realtime",
+                    "release_date": "2026-09-15",
+                    "modalities": {"output": ["audio/pcm"]},
+                    "capabilities": {"tools": {"supported": true}},
+                    "api": {"bidi-generate-content": {}}
+                }
+            }},
+            "opencode": {"models": {
+                "hosted": {
+                    "id": "hosted", "name": "Hosted", "type": "realtime",
+                    "release_date": "2026-09-10",
+                    "modalities": {"output": ["audio/pcm"]},
+                    "capabilities": {"tools": {"supported": true}},
+                    "api": {"live": {}}
+                }
+            }},
+            "anthropic": {"models": {
+                "ignored-voice": {
+                    "id": "ignored-voice", "name": "Ignored", "type": "realtime",
+                    "release_date": "2026-01-01",
+                    "modalities": {"output": ["audio/pcm"]},
+                    "capabilities": {"tools": {"supported": true}},
+                    "api": {"realtime": {}}
+                }
+            }}
+        });
+        let bytes = serde_json::to_vec(&payload).expect("serialize payload");
+        let parsed = parse_models_dev_payload(&bytes).expect("parse payload");
+        assert_eq!(
+            parsed.models.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(),
+            ["go-chat", "vendor/or-chat"]
+        );
+        assert_eq!(
+            parsed
+                .voices
+                .get("openai")
+                .expect("openai voices")
+                .iter()
+                .map(|voice| (voice.id.as_str(), voice.api.as_str()))
+                .collect::<Vec<_>>(),
+            [("first-key-order", "alpha"), ("live", "live")]
+        );
+        assert_eq!(
+            parsed.voices.get("xai").expect("xai voices")[0].id,
+            "grok"
+        );
+        assert_eq!(
+            parsed.voices.get("google").expect("google voices")[0].api,
+            "bidi-generate-content"
+        );
+        assert_eq!(
+            parsed.voices.get("opencode").expect("opencode voices")[0].id,
+            "hosted"
+        );
+        assert!(!parsed.voices.contains_key("anthropic"));
+    }
+
+    #[test]
+    fn first_api_key_preserves_document_order() {
+        // Raw JSON text, not `json!` (whose BTreeMap serializes keys
+        // alphabetically): the first `api` key in the document wins, as
+        // upstream `Object.keys(model.api)[0]` does.
+        let payload = br#"{
+            "openai": {"models": {"voice": {
+                "id": "voice", "name": "Voice", "type": "realtime",
+                "release_date": "2026-01-01",
+                "modalities": {"output": ["audio/pcm"]},
+                "capabilities": {"tools": {"supported": true}},
+                "api": {"zeta": {"base_url": "x"}, "alpha": {}}
+            }}},
+            "google": {"models": {"gem": {
+                "id": "gem", "name": "Gem", "type": "realtime",
+                "release_date": "2026-01-01",
+                "modalities": {"output": ["audio/pcm"]},
+                "capabilities": {"tools": {"supported": true}},
+                "api": {"bidi-generate-content": {}, "alpha": {}}
+            }}}
+        }"#;
+        let parsed = parse_models_dev_payload(payload).expect("parse raw payload");
+        assert_eq!(parsed.voices["openai"][0].api, "zeta");
+        assert_eq!(parsed.voices["google"][0].api, "bidi-generate-content");
+    }
+
+    #[test]
+    fn payload_non_object_has_no_models_or_voices() {
+        for payload in [&b"null"[..], &b"[]"[..], &b"42"[..], &b"\"text\""[..]] {
+            let parsed = parse_models_dev_payload(payload).expect("parse non-object");
+            assert!(parsed.models.is_empty());
+            assert!(parsed.voices.is_empty());
+        }
+        assert!(parse_models_dev_payload(b"not json").is_err());
+    }
+
+    #[test]
+    fn voice_cache_roundtrip_path_and_filtering() {
+        let dir = temp_root("cache");
+        let path = dir.join("voices.json");
+        assert!(voices_cache_path().ends_with("opencode-rust/voices.json"));
+
+        let voices = bundled_voices();
+        save_cached_voices_to(&path, &voices);
+        assert_eq!(load_cached_voices_from(&path), voices);
+
+        let malformed = dir.join("malformed.json");
+        for contents in ["not json", "[]", "\"voices\""] {
+            std::fs::write(&malformed, contents).expect("write malformed");
+            assert!(load_cached_voices_from(&malformed).is_empty());
+        }
+        assert!(load_cached_voices_from(&dir.join("missing.json")).is_empty());
+
+        let filtered = dir.join("filtered.json");
+        std::fs::write(
+            &filtered,
+            serde_json::to_string(&json!({
+                "openai": [
+                    {"id": "keep", "name": "Keep", "api": "live", "releaseDate": "2026-01-01"},
+                    {"id": "", "name": "Drop", "api": "live", "releaseDate": "2026-01-01"},
+                    {"id": "no-api", "name": "No API", "api": "", "releaseDate": "2026-01-01"}
+                ],
+                "anthropic": [{"id": "ignored", "name": "Ignored", "api": "live", "releaseDate": "2026-01-01"}],
+                "xai": []
+            }))
+            .expect("serialize filtered"),
+        )
+        .expect("write filtered");
+        let loaded = load_cached_voices_from(&filtered);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded["openai"].len(), 1);
+        assert_eq!(loaded["openai"][0].id, "keep");
+        cleanup(&dir);
     }
 }

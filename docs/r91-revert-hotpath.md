@@ -82,7 +82,8 @@ the committed draft of this slice).
 - Rev1 file snapshots/restore diff (`snapshot` capture + `files` diffs) is still
   unimplemented; canonical `files: []` and history/inbox commit semantics are
   covered.
-- Dynamic models.dev voice catalog (GET still pins the four entries with
-  credential-derived availability), live event durable envelope, native
-  skill/question/subagent tools, Console credential usage path, and other
-  residuals from `docs/r80-waiver-audit.md` remain.
+- Dynamic models.dev voice catalog is covered by `docs/r93-dynamic-voice-catalog.md`
+  (session dispatch for additional offered models remains). Live event
+  durable envelope (`docs/r92-durable-sse.md`), native skill/question/subagent
+  tools, Console credential usage path, and other residuals from
+  `docs/r80-waiver-audit.md` remain.

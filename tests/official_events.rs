@@ -2102,7 +2102,7 @@ fn voice_override_seam_fake_service_bare_data() {
     assert_eq!(seam.status, 204, "voice clear seam body: {}", seam.body);
     let native = http_request(server.port, "GET", "/api/experimental/voice/models", None);
     assert_eq!(native.status, 200, "native voice models body: {}", native.body);
-    assert_contains(&native.body, "\"model\":\"gpt-live-1\"", "native catalog restored");
+    assert_contains(&native.body, "\"model\":\"gpt-live-1.1\"", "native catalog restored");
     assert_contains(&native.body, "\"location\":{", "native located envelope restored");
 }
 
@@ -3519,34 +3519,68 @@ fn voice_entry_provider(body: &str, model: &str) -> String {
     field_str(voice_entry_segment(body, model), "\"provider\":\"")
 }
 
-/// ACTIVE Round 16 shapes + R90 credential-derived availability
-/// (upstream core `voice.ts` `models()`): the four entries are always
-/// listed; `available`/`default` derive from provider connections.
-/// Spawned key-stripped via `start_server`, so no provider connection
-/// exists: every entry is unavailable and `default` is omitted (the
-/// upstream fake-service catalog in `voice.test.ts` pins
-/// `true,true,false,false` only because the service is stubbed there).
+/// ACTIVE Round 16 shapes + R90/R93 credential-derived dynamic catalog
+/// (upstream core `voice.ts` `models()`): entries are the models.dev
+/// snapshot voices for each engine API (sorted newest first when
+/// unconnected), always listed; `available`/`default` derive from
+/// provider connections. Spawned key-stripped via `start_server`: no
+/// provider connection exists, so every keyless voice is unavailable and
+/// `default` is omitted. The bundled v2.5.1 snapshot has 9 keyless entries
+/// (openai-live `gpt-live-1.1`; openai-realtime 2.1/2.1-mini/1.5; xai;
+/// four Gemini live models).
 #[test]
 fn voice_models_exact_catalog_shape() {
     let server = start_server();
     let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
     assert_eq!(resp.status, 200, "voice models body: {}", resp.body);
-    for needle in [
-        "\"model\":\"gpt-live-1\"",
-        "\"name\":\"GPT-Live 1\"",
-        "\"model\":\"gpt-realtime-2.1\"",
-        "\"model\":\"grok-voice-3.0\"",
-        "\"model\":\"gemini-3.8-live\"",
-    ] {
-        assert_contains(&resp.body, needle, "voice catalog entry");
-    }
-    for model in ["gpt-live-1", "gpt-realtime-2.1", "grok-voice-3.0", "gemini-3.8-live"] {
+    let expected = [
+        ("gpt-live-1.1", "GPT-Live 1.1", "openai-live", "openai", "webrtc"),
+        ("gpt-realtime-2.1", "GPT-Realtime-2.1", "openai-realtime", "openai", "webrtc"),
+        ("gpt-realtime-2.1-mini", "GPT-Realtime-2.1 Mini", "openai-realtime", "openai", "webrtc"),
+        ("gpt-realtime-1.5", "GPT-Realtime-1.5", "openai-realtime", "openai", "webrtc"),
+        ("grok-voice-3.0", "Grok Voice 3.0", "xai-realtime", "xai", "websocket"),
+        ("gemini-4-live", "Gemini 4 Live", "gemini-live", "google", "websocket"),
+        ("gemini-3.8-live", "Gemini 3.8 Live", "gemini-live", "google", "websocket"),
+        (
+            "gemini-3.8-live-extended-thinking",
+            "Gemini 3.8 Live Extended Thinking",
+            "gemini-live",
+            "google",
+            "websocket",
+        ),
+        (
+            "gemini-3.1-flash-live-preview",
+            "Gemini 3.1 Flash Live Preview",
+            "gemini-live",
+            "google",
+            "websocket",
+        ),
+    ];
+    for (model, name, engine, provider, transport) in expected {
+        assert_contains(&resp.body, &format!("\"model\":\"{model}\""), "voice catalog model");
+        assert_contains(&resp.body, &format!("\"name\":\"{name}\""), "voice catalog name");
+        assert_contains(&resp.body, &format!("\"engine\":\"{engine}\""), "voice catalog engine");
+        assert_contains(&resp.body, &format!("\"provider\":\"{provider}\""), "voice catalog provider");
+        assert_contains(&resp.body, &format!("\"transports\":[\"{transport}\""), "voice catalog transports");
         assert!(
             !voice_entry_available(&resp.body, model),
             "keyless {model} must be unavailable: {}",
             resp.body
         );
     }
+    assert_eq!(
+        resp.body.matches("\"model\":\"").count(),
+        expected.len(),
+        "keyless voice catalog entry count: {}",
+        resp.body
+    );
+    // OpenAI's gpt-live-1 is deprecated in the snapshot; only the hosted
+    // opencode provider lists it. Keyless openai-live points at openai.
+    assert!(
+        !resp.body.contains("\"model\":\"gpt-live-1\""),
+        "keyless catalog must not include the deprecated openai gpt-live-1: {}",
+        resp.body
+    );
     assert!(
         !resp.body.contains("\"default\":"),
         "keyless catalog must omit default: {}",
@@ -3554,62 +3588,99 @@ fn voice_models_exact_catalog_shape() {
     );
 }
 
-/// R90 (upstream `voice.ts` `source()`/`offered()`): availability and
+/// R90/R93 (upstream `voice.ts` `source()`/`offered()`): availability and
 /// default follow provider connections — env keys per provider, the
 /// hosted OpenCode fallback for `openai-live` (entry provider becomes
-/// `opencode`), and a stored `xai` key credential.
+/// `opencode`, listing opencode's two GPT-Live voices newest first), and a
+/// stored `xai` key credential. Connected engines list only enabled
+/// realtime models matching catalog voices, newest first.
 #[test]
 fn voice_models_availability_from_credentials() {
-    // OpenAI env key: both OpenAI engines available, provider openai.
+    // OpenAI env key: gpt-live-1.1 + all three OpenAI realtime voices
+    // available, provider openai; default is the newest live voice.
     let server = start_server_with_env(&[("OPENAI_API_KEY", "test-openai-key")]);
     let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
     assert_eq!(resp.status, 200, "openai-env models body: {}", resp.body);
-    assert!(voice_entry_available(&resp.body, "gpt-live-1"), "openai env: gpt-live-1 available: {}", resp.body);
     assert!(
-        voice_entry_available(&resp.body, "gpt-realtime-2.1"),
-        "openai env: gpt-realtime-2.1 available: {}",
+        voice_entry_available(&resp.body, "gpt-live-1.1"),
+        "openai env: gpt-live-1.1 available: {}",
         resp.body
     );
+    assert!(
+        !resp.body.contains("\"model\":\"gpt-live-1\""),
+        "openai env: deprecated openai gpt-live-1 absent: {}",
+        resp.body
+    );
+    for model in ["gpt-realtime-2.1", "gpt-realtime-2.1-mini", "gpt-realtime-1.5"] {
+        assert!(
+            voice_entry_available(&resp.body, model),
+            "openai env: {model} available: {}",
+            resp.body
+        );
+        assert_eq!(voice_entry_provider(&resp.body, model), "openai", "openai env provider {model}");
+    }
     assert!(!voice_entry_available(&resp.body, "grok-voice-3.0"), "openai env: grok unavailable: {}", resp.body);
     assert!(
-        !voice_entry_available(&resp.body, "gemini-3.8-live"),
+        !voice_entry_available(&resp.body, "gemini-4-live"),
         "openai env: gemini unavailable: {}",
         resp.body
     );
-    assert_eq!(voice_entry_provider(&resp.body, "gpt-live-1"), "openai");
-    assert_contains(&resp.body, "\"default\":\"gpt-live-1\"", "openai env default");
+    assert_eq!(voice_entry_provider(&resp.body, "gpt-live-1.1"), "openai");
+    assert_contains(&resp.body, "\"default\":\"gpt-live-1.1\"", "openai env default");
 
     // xAI env key: only grok available, and it becomes the default.
     let server = start_server_with_env(&[("XAI_API_KEY", "test-xai-key")]);
     let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
     assert_eq!(resp.status, 200, "xai-env models body: {}", resp.body);
-    assert!(!voice_entry_available(&resp.body, "gpt-live-1"), "xai env: gpt-live-1 unavailable: {}", resp.body);
+    assert!(!voice_entry_available(&resp.body, "gpt-live-1.1"), "xai env: gpt-live-1.1 unavailable: {}", resp.body);
     assert!(voice_entry_available(&resp.body, "grok-voice-3.0"), "xai env: grok available: {}", resp.body);
     assert_contains(&resp.body, "\"default\":\"grok-voice-3.0\"", "xai env default");
 
-    // Google env key (GEMINI_API_KEY spelling): only gemini available.
+    // Google env key (GEMINI_API_KEY spelling): all four Gemini live
+    // voices available, newest (gemini-4-live) first and default.
     let server = start_server_with_env(&[("GEMINI_API_KEY", "test-google-key")]);
     let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
     assert_eq!(resp.status, 200, "google-env models body: {}", resp.body);
-    assert!(voice_entry_available(&resp.body, "gemini-3.8-live"), "google env: gemini available: {}", resp.body);
-    assert!(!voice_entry_available(&resp.body, "gpt-live-1"), "google env: gpt-live-1 unavailable: {}", resp.body);
-    assert_contains(&resp.body, "\"default\":\"gemini-3.8-live\"", "google env default");
+    for model in [
+        "gemini-4-live",
+        "gemini-3.8-live",
+        "gemini-3.8-live-extended-thinking",
+        "gemini-3.1-flash-live-preview",
+    ] {
+        assert!(
+            voice_entry_available(&resp.body, model),
+            "google env: {model} available: {}",
+            resp.body
+        );
+    }
+    assert!(!voice_entry_available(&resp.body, "gpt-live-1.1"), "google env: gpt-live-1.1 unavailable: {}", resp.body);
+    assert_contains(&resp.body, "\"default\":\"gemini-4-live\"", "google env default");
 
-    // Hosted OpenCode connection only: gpt-live available as provider
-    // `opencode` (upstream hosted fallback), gpt-realtime unavailable.
+    // Hosted OpenCode connection only: openai-live falls back to
+    // provider opencode and lists both hosted GPT-Live voices newest
+    // first, highlighted default gpt-live-1.1; OpenAI realtime stays
+    // unavailable because its provider is still openai.
     let server = start_server_with_env(&[("OPENCODE_API_KEY", "test-opencode-key")]);
     let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
     assert_eq!(resp.status, 200, "hosted-env models body: {}", resp.body);
+    assert!(voice_entry_available(&resp.body, "gpt-live-1.1"), "hosted env: gpt-live-1.1 available: {}", resp.body);
     assert!(voice_entry_available(&resp.body, "gpt-live-1"), "hosted env: gpt-live-1 available: {}", resp.body);
     assert_eq!(voice_entry_provider(&resp.body, "gpt-live-1"), "opencode");
+    assert_eq!(voice_entry_provider(&resp.body, "gpt-live-1.1"), "opencode");
+    assert!(
+        resp.body.find("\"model\":\"gpt-live-1.1\"").unwrap_or(usize::MAX)
+            < resp.body.find("\"model\":\"gpt-live-1\"").unwrap_or(0),
+        "hosted env: newest GPT-Live listed first: {}",
+        resp.body
+    );
     assert!(
         !voice_entry_available(&resp.body, "gpt-realtime-2.1"),
         "hosted env: gpt-realtime-2.1 unavailable: {}",
         resp.body
     );
-    assert_contains(&resp.body, "\"default\":\"gpt-live-1\"", "hosted env default");
+    assert_contains(&resp.body, "\"default\":\"gpt-live-1.1\"", "hosted env default");
 
-    // Stored xai key credential (no env key): grok available.
+    // Stored xai key credential (no env key): grok available, default grok.
     let server = start_server();
     let seeded = post_json(
         server.port,
@@ -3620,7 +3691,38 @@ fn voice_models_availability_from_credentials() {
     let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
     assert_eq!(resp.status, 200, "stored-xai models body: {}", resp.body);
     assert!(voice_entry_available(&resp.body, "grok-voice-3.0"), "stored xai: grok available: {}", resp.body);
+    assert_contains(&resp.body, "\"default\":\"grok-voice-3.0\"", "stored xai default");
     assert!(!resp.body.contains("stored-xai-key"), "stored key leaked in catalog: {}", resp.body);
+}
+
+/// R93 config override: when a provider is connected, config realtime
+/// models overlay the snapshot voices (enabled:false removes a voice; a
+/// configured name replaces the snapshot name). Hosted OpenCode fallback
+/// uses the opencode provider list.
+#[test]
+fn voice_models_connected_config_overrides_snapshot_voices() {
+    let server = start_server_with_config_env(
+        Some(
+            r#"{"providers":{"opencode":{"models":{"gpt-live-1":{"type":"realtime","enabled":false},"gpt-live-1.1":{"type":"realtime","name":"Hosted GPT-Live 1.1"}}}}}"#,
+        ),
+        &[("OPENCODE_API_KEY", "test-opencode-key")],
+    );
+    let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
+    assert_eq!(resp.status, 200, "config voice models body: {}", resp.body);
+    assert!(
+        !resp.body.contains("\"model\":\"gpt-live-1\""),
+        "disabled hosted gpt-live-1 omitted while connected: {}",
+        resp.body
+    );
+    // gpt-live-1 is a prefix of gpt-live-1.1; the exact quoted needle
+    // above only matches the disabled id.
+    assert!(
+        voice_entry_available(&resp.body, "gpt-live-1.1"),
+        "hosted gpt-live-1.1 still available: {}",
+        resp.body
+    );
+    assert_contains(&resp.body, "\"name\":\"Hosted GPT-Live 1.1\"", "configured name override");
+    assert_contains(&resp.body, "\"default\":\"gpt-live-1.1\"", "config default gpt-live-1.1");
 }
 
 /// ACTIVE Round 21 (extracted leg (c) from the former ignored
