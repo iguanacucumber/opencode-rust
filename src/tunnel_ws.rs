@@ -3299,6 +3299,12 @@ pub const LINK_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 /// so this applies to the WebSocket carrier served here only.
 pub const LINK_PING_INTERVAL_SECS: u64 = 30;
 
+/// Upstream carrier send-stall window (`handlers/machine.ts`
+/// `STALL = "60 seconds"`): a carrier frame the peer has not taken
+/// within one window with no buffer progress terminates the
+/// socket (`transport.terminate()`).
+pub const LINK_STALL_SECS: u64 = 60;
+
 /// One keepalive tick verdict: send a protocol ping, or drop the
 /// socket without a close frame (upstream `transport.terminate()`,
 /// which the peer observes as an abnormal closure, code 1006).
@@ -4268,13 +4274,44 @@ impl MachineLinkResponder {
     }
 }
 
+/// Outcome of one stall-guarded link send.
+enum LinkSendOutcome {
+    Sent,
+    /// No completion within one stall window: upstream
+    /// `transport.terminate()` — the caller drops the socket with
+    /// no close frame.
+    Stalled,
+    /// Transport error: callers keep their former handling.
+    Failed,
+}
+
+/// Send one link frame under the stall watchdog
+/// (`handlers/machine.ts` carrier `send`): the frame must complete
+/// within `stall` or the send is stalled. Deviation from upstream,
+/// documented: upstream re-checks `bufferedAmount` progress across
+/// successive windows (a slow-progressing huge frame survives); a
+/// single send exceeding one whole window here is terminal —
+/// equivalent for the link layer's ≤64KiB–256KiB frames at a 60s
+/// window, stricter for giant frames.
+async fn link_ws_send(ws: &mut WebSocket, message: Message, stall: Duration) -> LinkSendOutcome {
+    match tokio::time::timeout(stall, ws.send(message)).await {
+        Ok(Ok(())) => LinkSendOutcome::Sent,
+        Ok(Err(_)) => LinkSendOutcome::Failed,
+        Err(_) => LinkSendOutcome::Stalled,
+    }
+}
+
 async fn close_machine_link(ws: &mut WebSocket) {
-    let _ = ws
-        .send(Message::Close(Some(CloseFrame {
+    // Bounded (upstream `terminate()` is immediate): a peer that
+    // is not reading must not wedge refusal paths forever.
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        ws.send(Message::Close(Some(CloseFrame {
             code: LINK_CLOSE_CODE,
             reason: String::new().into(),
-        })))
-        .await;
+        }))),
+    )
+    .await;
 }
 
 /// Machine link socket over the Noise XX `Link` handshake
@@ -4312,10 +4349,23 @@ pub async fn machine_link_ws_with_ping_interval(
     permit: Option<LinkHandshakePermit>,
     ping_interval: Duration,
 ) {
+    machine_link_ws_with_ping_and_stall(ws, config, permit, ping_interval, Duration::from_secs(LINK_STALL_SECS)).await;
+}
+
+/// [`machine_link_ws_with_ping_interval`] with an explicit
+/// send-stall window (production: [`LINK_STALL_SECS`]; wire tests
+/// shorten it as upstream's TestClock legs shorten 60 seconds).
+pub async fn machine_link_ws_with_ping_and_stall(
+    ws: WebSocket,
+    config: MachineLinkConfig,
+    permit: Option<LinkHandshakePermit>,
+    ping_interval: Duration,
+    stall_timeout: Duration,
+) {
     let (close_tx, close_rx) = mpsc::unbounded_channel::<u16>();
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let socket_id = register_link_socket(close_tx, out_tx);
-    machine_link_ws_run(ws, config, permit, close_rx, out_rx, socket_id, ping_interval).await;
+    machine_link_ws_run(ws, config, permit, close_rx, out_rx, socket_id, ping_interval, stall_timeout).await;
     let claimed = link_socket_machine(socket_id);
     unregister_link_socket(socket_id);
     if let Some(machine) = claimed {
@@ -4333,6 +4383,7 @@ async fn machine_link_ws_run(
     mut out_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     socket_id: u64,
     ping_interval: Duration,
+    stall_timeout: Duration,
 ) {
     let mut ws = ws;
     let shutdown_code = Arc::new(AtomicU64::new(u64::MAX));
@@ -4361,6 +4412,11 @@ async fn machine_link_ws_run(
         Duration::from_secs(LINK_PING_INTERVAL_SECS)
     } else {
         ping_interval
+    };
+    let stall_timeout = if stall_timeout.is_zero() {
+        Duration::from_secs(LINK_STALL_SECS)
+    } else {
+        stall_timeout
     };
     let mut keepalive: Option<LinkKeepalive> = None;
     let mut next_ping_at: Option<tokio::time::Instant> = None;
@@ -4433,7 +4489,10 @@ async fn machine_link_ws_run(
                 if let Some(keepalive) = keepalive.as_mut() {
                     match keepalive.tick(false) {
                         LinkKeepaliveAction::Ping => {
-                            if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            if !matches!(
+                                link_ws_send(&mut ws, Message::Ping(Vec::new().into()), stall_timeout).await,
+                                LinkSendOutcome::Sent
+                            ) {
                                 return;
                             }
                         }
@@ -4465,9 +4524,15 @@ async fn machine_link_ws_run(
                             } else {
                                 out
                             };
-                            if ws.send(Message::Binary(wire.into())).await.is_err() {
-                                failed = true;
-                                break;
+                            match link_ws_send(&mut ws, Message::Binary(wire.into()), stall_timeout).await {
+                                LinkSendOutcome::Sent => {}
+                                // Stalled: terminate the socket
+                                // (drop, no close frame), upstream.
+                                LinkSendOutcome::Stalled => return,
+                                LinkSendOutcome::Failed => {
+                                    failed = true;
+                                    break;
+                                }
                             }
                         }
                         if failed {
@@ -4555,7 +4620,10 @@ async fn machine_link_ws_run(
                     // carrying the same payload (the `ws` library does
                     // this under upstream's transport, whose keepalive
                     // also counts the ping itself as the peer heard).
-                    if ws.send(Message::Pong(payload)).await.is_err() {
+                    if !matches!(
+                        link_ws_send(&mut ws, Message::Pong(payload), stall_timeout).await,
+                        LinkSendOutcome::Sent
+                    ) {
                         return;
                     }
                 }
@@ -4585,7 +4653,10 @@ async fn machine_link_ws_run(
                     } else {
                         out
                     };
-                    if ws.send(Message::Binary(wire.into())).await.is_err() {
+                    if !matches!(
+                        link_ws_send(&mut ws, Message::Binary(wire.into()), stall_timeout).await,
+                        LinkSendOutcome::Sent
+                    ) {
                         return;
                     }
                 }
@@ -4636,7 +4707,12 @@ async fn machine_link_ws_run(
                     }
                     let mut fresh = LinkKeepalive::new();
                     // `heard` starts true, so this first tick pings.
-                    if fresh.tick(false) == LinkKeepaliveAction::Ping && ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    if fresh.tick(false) == LinkKeepaliveAction::Ping
+                        && !matches!(
+                            link_ws_send(&mut ws, Message::Ping(Vec::new().into()), stall_timeout).await,
+                            LinkSendOutcome::Sent
+                        )
+                    {
                         return;
                     }
                     keepalive = Some(fresh);
@@ -7802,22 +7878,28 @@ mod tests {
         home.close().await;
     }
 
-    /// Axum harness serving the raw machine link at `ping_interval`.
+    /// Axum harness serving the raw machine link at `ping_interval`
+    /// (30s stall default via zero normalization in the run loop is
+    /// NOT used here: stall is passed through explicitly).
     async fn spawn_link_harness(config: MachineLinkConfig, ping_interval: Duration) -> u16 {
+        spawn_link_harness_with_stall(config, ping_interval, Duration::ZERO).await
+    }
+
+    async fn spawn_link_harness_with_stall(config: MachineLinkConfig, ping_interval: Duration, stall_timeout: Duration) -> u16 {
         use axum::response::IntoResponse;
         async fn handler(
-            axum::extract::State(state): axum::extract::State<(MachineLinkConfig, Duration)>,
+            axum::extract::State(state): axum::extract::State<(MachineLinkConfig, Duration, Duration)>,
             ws: axum::extract::ws::WebSocketUpgrade,
         ) -> impl axum::response::IntoResponse {
-            let (config, ping_interval) = state;
-            ws.on_upgrade(move |socket| machine_link_ws_with_ping_interval(socket, config, None, ping_interval))
+            let (config, ping_interval, stall_timeout) = state;
+            ws.on_upgrade(move |socket| machine_link_ws_with_ping_and_stall(socket, config, None, ping_interval, stall_timeout))
                 .into_response()
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("link harness bind");
         let port = listener.local_addr().expect("link harness addr").port();
         let app = axum::Router::new()
             .route("/api/experimental/machine/link", axum::routing::get(handler))
-            .with_state((config, ping_interval));
+            .with_state((config, ping_interval, stall_timeout));
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
@@ -7966,6 +8048,94 @@ mod tests {
                 Some((opcode, payload)) => panic!("unexpected ws opcode {opcode} while silent: {payload:?}"),
             }
         }
+        wait_link_sockets_drained(sockets_before).await;
+    }
+
+    /// R63 mirror (machine-link.test.ts:1063/:1239 stall legs,
+    /// wire half): a carrier frame the peer never takes terminates
+    /// the socket within one stall window (upstream `STALL` 60s;
+    /// shortened to 200ms here). The echo stand-in replies to one
+    /// huge inbound Frames piece with the same payload; never
+    /// reading lets the server send block once kernel buffers
+    /// fill, and the socket must drop (no close frame) long before
+    /// the full echo is relayed.
+    #[tokio::test]
+    async fn link_stalled_send_terminates_socket_on_wire() {
+        let _guard = LINK_REGISTRY_TEST_LOCK.lock().await;
+        let sockets_before = machine_link_socket_count();
+        let worker_pub = Identity::from_seed_array([7u8; 32]).public_key();
+        let mut config = link_test_config();
+        config.paired = vec![(worker_pub, "ws1".to_owned())];
+        config.invites.clear();
+        let port = spawn_link_harness_with_stall(config.clone(), Duration::from_secs(30), Duration::from_millis(200)).await;
+        let identity = Identity::from_seed_array([7u8; 32]);
+        let mut client = link_raw_open(port, &config, &identity, 0, [0u8; 32]).await;
+
+        // Flood: a writer task pumps complete single-piece Frames
+        // messages (each echoed by the stand-in) without anyone
+        // reading the echoes. Loopback buffers absorb tens of MiB,
+        // so the flood is unbounded (memory-light) rather than one
+        // huge message: the server send must eventually block, the
+        // stall window fires, and the socket drops — which also
+        // errors the writer out.
+        let LinkRawClient { ws: mut raw_ws, transport } = client;
+        let mut write_stream = {
+            use std::os::fd::AsFd;
+            let fd = raw_ws.stream.as_fd().try_clone_to_owned().expect("dup client fd");
+            tokio::net::TcpStream::from_std(std::net::TcpStream::from(fd)).expect("writer stream from dup fd")
+        };
+        let sent_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let sent_writer = Arc::clone(&sent_bytes);
+        let writer = tokio::spawn(async move {
+            let mut transport = transport;
+            let chunk = vec![b'x'; 60_000];
+            let mask = [0x37, 0xfa, 0x21, 0x3d];
+            loop {
+                let mut piece = vec![0u8];
+                piece.extend_from_slice(&chunk);
+                let sealed = match transport.encrypt(&piece) {
+                    Ok(sealed) => sealed,
+                    Err(_) => break,
+                };
+                let mut frame = Vec::with_capacity(sealed.len() + 14);
+                frame.push(0x82);
+                frame.push(0x80 | 127);
+                frame.extend_from_slice(&(sealed.len() as u64).to_be_bytes());
+                frame.extend_from_slice(&mask);
+                frame.extend(sealed.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+                if write_stream.write_all(&frame).await.is_err() {
+                    break;
+                }
+                sent_writer.fetch_add(sealed.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut drained = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "stalled link socket terminated within deadline (drained {drained} bytes)"
+            );
+            match tokio::time::timeout(Duration::from_millis(500), raw_ws.recv_frame()).await {
+                Ok(Some((2, payload))) => drained += payload.len(),
+                Ok(Some((8, payload))) => panic!("close frame {payload:?} sent on stall instead of a drop"),
+                // No pong duty while draining: the socket is being
+                // terminated, and a pong write would race the drop.
+                Ok(Some((9, _))) => {}
+                Ok(Some((other, payload))) => panic!("unexpected ws opcode {other} while draining stall ({} bytes)", payload.len()),
+                Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+        // The writer errors out once the dropped socket resets it;
+        // every echoed byte it ever caused exceeds what drained.
+        let _ = tokio::time::timeout(Duration::from_secs(5), writer).await;
+        let flooded = sent_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            (drained as u64) < flooded,
+            "stall terminated before echoes caught up: drained {drained} of {flooded} flooded bytes"
+        );
         wait_link_sockets_drained(sockets_before).await;
     }
 
