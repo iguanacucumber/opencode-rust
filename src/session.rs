@@ -3105,7 +3105,10 @@ impl Engine {
                                     .cloned()
                                     .unwrap_or_else(|| serde_json::json!("application/octet-stream")),
                             );
-                            for key in ["bytes", "name", "source"] {
+                            // Upstream stored FileRef shape is
+                            // {uri,mime,name,source?} — `bytes` is a wire
+                            // projection (re-added on read), not stored.
+                            for key in ["name", "source"] {
                                 if let Some(v) = r.get(key) {
                                     entry.insert(key.to_string(), v.clone());
                                 }

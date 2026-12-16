@@ -25,7 +25,7 @@
  import { type CorsOptions, isAllowedCorsOrigin } from "./cors"
  import { RequestSite } from "./request-site"
  import { withoutParentSpan } from "./request-tracing"
-@@ -18,14 +31,1204 @@
+@@ -18,14 +31,1207 @@
    readonly overrides?: LayerNode.Replacements
  }
  
@@ -142,6 +142,7 @@
 +  ptyRoot?: string
 +  ptyHandoff?: { directory: string; instanceID: string; ticket: string; expiresAt: number }
 +  testSeams?: boolean
++  globalConfigDir?: string
 +}
 +
 +export async function spawnDedicatedRust(
@@ -199,6 +200,7 @@
 +      "OPENCODE_RUST_PTY_HANDOFF_TICKET",
 +      "OPENCODE_RUST_PTY_HANDOFF_EXPIRES_AT",
 +      "OPENCODE_RUST_TEST_SEAMS",
++      "OPENCODE_RUST_GLOBAL_CONFIG_DIR",
 +    ]) delete env[key]
 +    env.OPENCODE_RUST_DIRECTORY = directory
 +    env.OPENCODE_RUST_DB = dbPath
@@ -223,6 +225,7 @@
 +      env.OPENCODE_RUST_PTY_HANDOFF_EXPIRES_AT = String(options.ptyHandoff.expiresAt)
 +    }
 +    if (options.testSeams) env.OPENCODE_RUST_TEST_SEAMS = "1"
++    if (options.globalConfigDir) env.OPENCODE_RUST_GLOBAL_CONFIG_DIR = options.globalConfigDir
 +    const child = spawn(bin, [], {
 +      env,
 +      stdio: ["ignore", "ignore", "ignore"],
@@ -1402,7 +1405,7 @@
  import { Base64 } from "effect/encoding"
  import { Api } from "./api"
  import { ServerAuth } from "./auth"
-@@ -69,6 +73,10 @@
+@@ -69,6 +73,11 @@
  import { ServerPairing } from "./pairing"
  import { RemoteAccess } from "./remote-access"
  import { layer } from "./location"
@@ -1410,10 +1413,11 @@
 +import { Tool } from "@opencode/core/tool"
 +import { McpTool } from "@opencode/core/tool/mcp"
 +import { runPtySocket } from "./handlers/pty-socket"
++import { BlobTable, SessionMessageTable } from "@opencode/core/session/sql"
  import { formLocationLayer } from "./middleware/form-location"
  import { sessionLocationLayer } from "./middleware/session-location"
  import { ServerInfo } from "./server-info"
-@@ -135,11 +143,629 @@
+@@ -135,11 +144,758 @@
  ] as const
  const applicationServices = LayerNode.group(applicationServiceNodes)
  
@@ -1457,6 +1461,20 @@
 +  const key = Object.getOwnPropertySymbols(node).find((symbol) => symbol.description === "LayerNode.Graph")
 +  const graph = key ? (node as Record<symbol, any>)[key] : undefined
 +  return typeof graph?.name === "string" ? graph.name : undefined
++}
++
++// `flag-channel.test.ts` exact replacement shape (r49): Global + AI +
++// SessionRunnerModel + Image. Narrow on purpose — adding Instance would
++// also capture session-instances, which stays on the TS graph for now.
++const flagChannelReplacements = (overrides: readonly unknown[]): boolean => {
++  const wanted = new Set(["@opencode/Global", "@opencode/AI", "@opencode/SessionRunnerModel", "@opencode/Image"])
++  const seen = new Set<string>()
++  for (const override of overrides) {
++    const name = rustShimNodeName(rustShimReplacementView(override)?.source)
++    if (!name || !wanted.has(name)) return false
++    seen.add(name)
++  }
++  return seen.size === wanted.size
 +}
 +
 +const embeddedRoutesRustTranslatable = (overrides: readonly unknown[]): boolean => {
@@ -1519,7 +1537,7 @@
 +      }),
 +  }) as never
 +
-+const rustShimRoutes = (options: ServerOptions) =>
++const rustShimRoutes = (options: ServerOptions, shimOpts?: { flagChannel?: boolean }) =>
 +  Layer.effectContext(
 +    Effect.gen(function* () {
 +      const server = yield* Effect.promise(() => import("./fetch"))
@@ -1544,6 +1562,14 @@
 +      const flagOverride = yield* Effect.serviceOption(Flag.Overrides)
 +      const flagsProvided = Option.isSome(flagOverride)
 +      const flags = flagsProvided ? ((flagOverride as any).value ?? "") : undefined
++      const flagChannelGlobalDir = shimOpts?.flagChannel
++        ? yield* Effect.promise(async () => {
++            const fs = await import("node:fs")
++            const os = await import("node:os")
++            const path = await import("node:path")
++            return fs.mkdtempSync(path.join(os.tmpdir(), "opencode-rust-shim-global-"))
++          })
++        : undefined
 +      const spawn = () =>
 +        Effect.promise(() =>
 +          server.spawnDedicatedRust(
@@ -1560,6 +1586,7 @@
 +              appChannel: options.app?.channel,
 +              mediaBlob: rustShimMediaBlob(options.config?.content),
 +              trustPeer: process.env.RUST_SHIM_TRUST_PEER === "1",
++              globalConfigDir: flagChannelGlobalDir,
 +            },
 +          ),
 +        )
@@ -1577,6 +1604,8 @@
 +          Effect.andThen(Effect.promise(() => dedicated?.stop() ?? Promise.resolve())),
 +        ),
 +      )
++      if (shimOpts?.flagChannel && !dedicated)
++        return yield* Effect.die(new Error("flag-channel shim requires a dedicated Rust spawn"))
 +      const base = dedicated?.base ?? server.rustTestURL()
 +      const authorization = options.password ? `Basic ${Base64.encode(`opencode:${options.password}`)}` : undefined
 +      const forwardToRust = (request: Request) => server.rustForwardTo(base, request)
@@ -1903,13 +1932,37 @@
 +            return HttpServerResponse.empty()
 +          }),
 +        ).pipe(Effect.orDie)
++      const appService = {
++        name: "opencode",
++        version: options.app?.version ?? "unknown",
++        channel: options.app?.channel,
++      }
 +      const contextFor = (directory: string) =>
 +        Context.make(Location.Service, locationFor(directory)).pipe(
++          Context.add(App.Service, appService as never),
 +          Context.add(Permission.Service, permission),
 +          Context.add(Mcp.Service, mcpServiceFor(directory)),
 +          Context.add(Tool.Service, toolServiceFor(directory)),
 +          Context.add(McpTool.Service, mcpToolServiceFor(directory)),
 +          Context.add(LocationLifecycle.Service, lifecycleServiceFor(directory)),
++        Context.add(App.Service, appService as never),
++        Context.add(Database.Service, {
++          db: {
++            select: (_fields?: any) => ({
++              from: (table: any) => ({
++                all: () =>
++                  Effect.promise(async () => {
++                    const { payload } = await seamPostJson("/__rust_shim/stored_state", {
++                      sessionIDs: [...createdSessionIDs],
++                    })
++                    if (table === BlobTable) return Array.isArray(payload?.blobs) ? payload.blobs : []
++                    if (table === SessionMessageTable) return Array.isArray(payload?.messages) ? payload.messages : []
++                    return []
++                  }),
++              }),
++            }),
++          },
++        } as never),
 +        )
 +      const rustLoadedLocations = () =>
 +        Effect.tryPromise({
@@ -1958,6 +2011,7 @@
 +            }),
 +        },
 +      }
++      const createdSessionIDs: string[] = []
 +      const sessionService = Session.Service.of({
 +        create: (input: any) =>
 +          Effect.gen(function* () {
@@ -1975,8 +2029,69 @@
 +            )
 +            if (!response.ok) return yield* Effect.fail(new Error(`session create failed: ${response.status}`))
 +            const payload: any = yield* Effect.promise(() => response.json())
-+            return payload?.data ?? payload
++            const data = payload?.data ?? payload
++            if (typeof data?.id === "string") createdSessionIDs.push(data.id)
++            if (data && typeof data === "object" && !data.location && typeof directory === "string")
++              data.location = { directory }
++            return data
 +          }),
++        ...(shimOpts?.flagChannel
++          ? {
++              prompt: (input: any) =>
++                Effect.gen(function* () {
++                  const files: any[] = []
++                  for (const file of input.files ?? []) {
++                    const uri = typeof file?.uri === "string" ? file.uri : undefined
++                    const match = uri ? /^data:([^;,]+);base64,(.*)$/s.exec(uri) : undefined
++                    if (!match) return yield* Effect.die(new Error(`unsupported prompt file in shim: ${uri ?? file}`))
++                    files.push({
++                      data: match[2],
++                      mime: match[1],
++                      source: { type: "inline" },
++                      ...(file.name ? { name: file.name } : {}),
++                    })
++                  }
++                  const body: any = { text: input.text ?? input.prompt ?? "", files }
++                  if (input.agent) body.agent = input.agent
++                  if (input.model) body.model = input.model
++                  const response = yield* Effect.promise(() =>
++                    forward(
++                      new Request(
++                        `http://opencode.local/api/session/${encodeURIComponent(String(input.sessionID))}/prompt`,
++                        {
++                          method: "POST",
++                          headers: { "content-type": "application/json" },
++                          body: JSON.stringify(body),
++                        },
++                      ),
++                    ),
++                  )
++                  if (!response.ok)
++                    return yield* Effect.fail(new Error(`session prompt failed: ${response.status}`))
++                  const payload: any = yield* Effect.promise(() => response.json())
++                  return payload?.data ?? payload
++                }),
++              wait: (sessionID: any) =>
++                Effect.promise(async () => {
++                  const deadline = Date.now() + 10000
++                  while (Date.now() < deadline) {
++                    try {
++                      const response = await forwardAuthorized(
++                        new Request(
++                          `http://opencode.local/api/session/${encodeURIComponent(String(sessionID))}/message`,
++                        ),
++                      )
++                      if (response.ok) {
++                        const payload: any = await response.json().catch(() => undefined)
++                        const messages = Array.isArray(payload?.data) ? payload.data : []
++                        if (messages.some((m: any) => m.role === "assistant" || m.type === "assistant")) return
++                      }
++                    } catch {}
++                    await new Promise((resolve) => setTimeout(resolve, 100))
++                  }
++                }),
++            }
++          : {}),
 +        inbox: (sessionID: any) =>
 +          Effect.gen(function* () {
 +            const response = yield* Effect.promise(() =>
@@ -2021,6 +2136,24 @@
 +        Context.add(Tool.Service, toolServiceFor(directory)),
 +        Context.add(McpTool.Service, mcpToolServiceFor(directory)),
 +        Context.add(LocationLifecycle.Service, lifecycleServiceFor(directory)),
++        Context.add(App.Service, appService as never),
++        Context.add(Database.Service, {
++          db: {
++            select: (_fields?: any) => ({
++              from: (table: any) => ({
++                all: () =>
++                  Effect.promise(async () => {
++                    const { payload } = await seamPostJson("/__rust_shim/stored_state", {
++                      sessionIDs: [...createdSessionIDs],
++                    })
++                    if (table === BlobTable) return Array.isArray(payload?.blobs) ? payload.blobs : []
++                    if (table === SessionMessageTable) return Array.isArray(payload?.messages) ? payload.messages : []
++                    return []
++                  }),
++              }),
++            }),
++          },
++        } as never),
 +        Context.add(Session.Service, sessionService as never),
 +      )
 +    }),
@@ -2043,7 +2176,7 @@
    return makeRoutes(options.password ? Option.some(options.password) : Option.none(), options, serviceURLs, overrides)
  }
  
-@@ -155,12 +781,17 @@
+@@ -155,12 +911,18 @@
    /** @deprecated Pass `Instance.node.replace(instances)` first in `overrides`. Removed in the next minor. */
    instances?: InstanceNode,
  ) {
@@ -2054,14 +2187,15 @@
 -    instances ? [Instance.node.replace(instances), ...overrides] : overrides,
 -  )
 +  const replacements = instances ? [Instance.node.replace(instances), ...overrides] : overrides
++  const flagChannel = flagChannelReplacements(replacements)
 +  if (
 +    rustShimRoutesEnabled() &&
 +    !(options as any).fetch &&
 +    !instances &&
-+    embeddedRoutesRustTranslatable(replacements)
++    (embeddedRoutesRustTranslatable(replacements) || flagChannel)
 +  ) {
 +    if (process.env.RUST_SHIM_DEBUG) console.error("[rust-shim] createEmbeddedRoutes forwarded to Rust")
-+    return rustShimRoutes(options as ServerOptions)
++    return rustShimRoutes(options as ServerOptions, flagChannel ? { flagChannel: true } : undefined)
 +  }
 +  return makeRoutes(Option.none(), options, () => [], replacements)
  }
