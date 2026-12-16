@@ -1104,6 +1104,17 @@ struct EndpointState {
     /// fails without taking a claim/permit.
     #[cfg(test)]
     accept_failures_left: usize,
+    /// Test-only throwing-socket fault injection (ML6/ML15):
+    /// while positive, the matching operation throws
+    /// (decrementing) instead of taking effect.
+    #[cfg(test)]
+    send_failures_left: usize,
+    #[cfg(test)]
+    serialize_failures_left: usize,
+    #[cfg(test)]
+    deserialize_failures_left: usize,
+    #[cfg(test)]
+    close_failures_left: usize,
     queued_bytes: usize,
     ended: bool,
 }
@@ -1164,6 +1175,14 @@ impl WebSocketPair {
             attachment_writes: Vec::new(),
             #[cfg(test)]
             accept_failures_left: 0,
+            #[cfg(test)]
+            send_failures_left: 0,
+            #[cfg(test)]
+            serialize_failures_left: 0,
+            #[cfg(test)]
+            deserialize_failures_left: 0,
+            #[cfg(test)]
+            close_failures_left: 0,
             queued_bytes: 0,
             ended: false,
         };
@@ -1250,6 +1269,18 @@ impl WebSocketEndpoint {
         lock(&self.me.state).accept_failures_left = failures;
     }
 
+    /// Test-only fault injection (ML6/ML15): make the next
+    /// `send`/`serialize`/`deserialize`/`close` operations throw
+    /// (decrementing), mirroring a JS socket whose methods throw.
+    #[cfg(test)]
+    pub fn set_fault_injection(&self, send: usize, serialize: usize, deserialize: usize, close: usize) {
+        let mut state = lock(&self.me.state);
+        state.send_failures_left = send;
+        state.serialize_failures_left = serialize;
+        state.deserialize_failures_left = deserialize;
+        state.close_failures_left = close;
+    }
+
     #[must_use]
     pub fn is_accepted(&self) -> bool {
         lock(&self.me.state).accepted
@@ -1270,6 +1301,14 @@ impl WebSocketEndpoint {
     }
 
     pub fn send_bytes(&self, bytes: &[u8]) -> Result<(), WebSocketError> {
+        #[cfg(test)]
+        {
+            let mut state = lock(&self.me.state);
+            if state.send_failures_left > 0 {
+                state.send_failures_left -= 1;
+                return Err(WebSocketError::Closed);
+            }
+        }
         {
             let state = lock(&self.me.state);
             if state.ready_state != WS_OPEN || state.ended {
@@ -1399,6 +1438,14 @@ impl WebSocketEndpoint {
 
     /// Close this endpoint and propagate the close to the peer.
     pub fn close(&self, code: u16) {
+        #[cfg(test)]
+        {
+            let mut state = lock(&self.me.state);
+            if state.close_failures_left > 0 {
+                state.close_failures_left -= 1;
+                return;
+            }
+        }
         let should_close = {
             let mut state = lock(&self.me.state);
             if state.ready_state == WS_CLOSED {
@@ -1479,6 +1526,16 @@ impl WebSocketEndpoint {
 
     pub fn serialize_attachment(&self, value: Value) -> Result<(), WebSocketError> {
         #[cfg(test)]
+        {
+            let mut state = lock(&self.me.state);
+            if state.serialize_failures_left > 0 {
+                state.serialize_failures_left -= 1;
+                return Err(WebSocketError::SerializeAttachment(
+                    "injected fault: socket already closed".to_owned(),
+                ));
+            }
+        }
+        #[cfg(test)]
         lock(&self.me.state).attachment_writes.push(true);
         let encoded = serde_json::to_string(&value).map_err(|err| WebSocketError::SerializeAttachment(err.to_string()))?;
         if encoded.len() > MAX_ATTACHMENT_BYTES {
@@ -1493,6 +1550,14 @@ impl WebSocketEndpoint {
 
     #[must_use]
     pub fn deserialize_attachment(&self) -> Value {
+        #[cfg(test)]
+        {
+            let mut state = lock(&self.me.state);
+            if state.deserialize_failures_left > 0 {
+                state.deserialize_failures_left -= 1;
+                return Value::Null;
+            }
+        }
         lock(&self.me.state).attachment.clone().unwrap_or(Value::Null)
     }
 
@@ -3805,6 +3870,135 @@ mod tests {
             LINK_CLOSE_CODE,
             "peer observes the 1008 close"
         );
+    }
+
+    /// R78 mirror (workerd-machine-link.test.ts:282-296, ML6):
+    /// when `socket.send` throws, the carrier closes cleanly
+    /// (1008 to the peer, the receive side ends `Closed`) instead
+    /// of defecting. CR-labelled: cfg(test) send-fault injection
+    /// on the endpoint; the loop's send-error branch owns the
+    /// close taxonomy.
+    #[tokio::test]
+    async fn serve_machine_link_pair_send_fault_closes_cleanly() {
+        let config = link_test_config();
+        let claims = Arc::new(PairClaims::new());
+        let pair = WebSocketPair::new();
+        let server = prepare_machine_link_pair_claimed(config.clone(), pair.server.clone(), Arc::clone(&claims)).unwrap();
+        let task = tokio::spawn(server.run());
+        let (mut transport, _) = dial_pair(&pair, &config).await;
+        pair.client.send_bytes(&encrypt_frame(&mut transport, HELLO)).unwrap();
+
+        // The next server send throws (socket already reset).
+        pair.server.set_fault_injection(1, 0, 0, 0);
+        pair.client
+            .send_bytes(&encrypt_frame(&mut transport, br#"{"type":"ping"}"#))
+            .unwrap();
+
+        let end = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("server task timed out")
+            .unwrap();
+        assert_eq!(end.close_code, Some(LINK_CLOSE_CODE), "send fault closes 1008, no defect");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), pair.client.wait_closed())
+                .await
+                .unwrap(),
+            LINK_CLOSE_CODE,
+            "peer observes the clean 1008 close"
+        );
+        assert_eq!(lock(&claims.entries).len(), 0, "claim released after send-fault close");
+    }
+
+    /// R78 mirror (workerd-machine-link.test.ts:698-753, ML15):
+    /// throwing `serializeAttachment`/`close` during teardown and
+    /// throwing everything on dead sockets at wake must not crash
+    /// or defect — teardown still finishes 1008 and releases the
+    /// claim, wake reconcile treats a throwing deserialize as no
+    /// attachment, and close-calls on faulting sockets are no-ops.
+    /// CR-labelled: cfg(test) fault injection on the endpoints.
+    #[tokio::test]
+    async fn serve_machine_link_pair_faults_survive_teardown_and_wake() {
+        let config = link_test_config();
+
+        // Part 1 (teardown): live socket's serialize+close throw,
+        // then a non-binary message forces the disconnect.
+        let claims = Arc::new(PairClaims::new());
+        let pair = WebSocketPair::new();
+        let server = prepare_machine_link_pair_claimed(config.clone(), pair.server.clone(), Arc::clone(&claims)).unwrap();
+        let task = tokio::spawn(server.run());
+        let (mut transport, _) = dial_pair(&pair, &config).await;
+        pair.client.send_bytes(&encrypt_frame(&mut transport, HELLO)).unwrap();
+        pair.server.set_fault_injection(0, 8, 0, 8);
+        pair.client.send_text("not-binary").unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("server task timed out")
+            .unwrap();
+        assert_eq!(end.close_code, Some(LINK_CLOSE_CODE), "teardown finishes 1008 despite faults");
+        assert_eq!(lock(&claims.entries).len(), 0, "claim released despite throwing teardown");
+
+        // Part 2 (wake): park a link, fault its endpoint, reconcile.
+        let pair = WebSocketPair::new();
+        let server = prepare_machine_link_pair(config.clone(), pair.server.clone()).unwrap();
+        let (suspend_tx, suspend_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(server.run_until_suspended(async move {
+            let _ = suspend_rx.await;
+        }));
+        let (mut transport, _) = dial_pair(&pair, &config).await;
+        pair.client.send_bytes(&encrypt_frame(&mut transport, HELLO)).unwrap();
+        // Wait until hello is processed and the attachment saved
+        // (link open) before suspending, else suspend finishes it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if pair
+                .server
+                .deserialize_attachment()
+                .get("machine")
+                .and_then(Value::as_str)
+                .is_some()
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "attachment never saved");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = suspend_tx.send(());
+        let parked = match tokio::time::timeout(Duration::from_secs(2), task).await {
+            Ok(Ok(PairRunEnd::Suspended(parked))) => parked,
+            Ok(Ok(PairRunEnd::Finished(_))) => panic!("expected suspended park, got Finished"),
+            Ok(Err(err)) => panic!("park task failed: {err:?}"),
+            Err(_) => panic!("park task timed out"),
+        };
+        parked.endpoint().set_fault_injection(4, 4, 4, 4);
+        // Throwing deserialize reads as no attachment (upstream
+        // `readAttachment` catches to null): reconcile refuses
+        // 1008 without panicking, attachment cleared.
+        assert_eq!(parked.reconcile(true, |_| true), Err(LINK_CLOSE_CODE));
+        assert_eq!(
+            parked.endpoint().deserialize_attachment(),
+            Value::Null,
+            "attachment cleared at wake"
+        );
+
+        // Part 3 (dead sockets): CLOSING and OPEN endpoints whose
+        // every operation throws — none of the calls panic, and a
+        // throwing close leaves the state untouched.
+        let closing = WebSocketPair::new();
+        closing.server.mark_closing();
+        closing.server.set_fault_injection(4, 4, 4, 4);
+        closing.server.close(LINK_CLOSE_CODE);
+        assert_eq!(closing.server.ready_state(), WS_CLOSING, "throwing close is a no-op");
+        assert_eq!(closing.server.deserialize_attachment(), Value::Null);
+        assert!(closing.server.serialize_attachment(json!({"v": 1})).is_err());
+        assert!(closing.server.send_bytes(b"dead").is_err());
+
+        let open = WebSocketPair::new();
+        open.server.set_fault_injection(4, 4, 4, 4);
+        open.server.close(LINK_CLOSE_CODE);
+        assert_eq!(open.server.ready_state(), WS_OPEN, "throwing close leaves the socket open");
+        assert_eq!(open.server.deserialize_attachment(), Value::Null);
+        assert!(open.server.serialize_attachment(json!({"v": 1})).is_err());
+        assert!(open.server.send_bytes(b"dead").is_err());
     }
 
     /// R77 mirror (workerd-machine-link.test.ts:298-319, ML7):

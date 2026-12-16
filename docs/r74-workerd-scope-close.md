@@ -23,14 +23,14 @@ fire suspend, assert Finished (not parked) with close_code
 observing the 1008 close. CR-labelled (pair emulation, not
 binary-served) per r66.
 
-Remaining workerd-machine-link legs without mirrors: ML6/ML15
-(throwing-JS-object fault injection — structural), ML9
-cold-boot resume (crypto-structural). ML16 accept-throw permit
-closed in r75 (`docs/r75-workerd-accept-permit.md`); ML8 maker
-gate (404/503) closed in r76
-(`docs/r76-workerd-maker-gate.md`); ML7 `isUpgrade` closed in
-r77 (`docs/r77-workerd-is-upgrade.md`). All other ML legs are
-mirrored CR or BB.
+Remaining workerd-machine-link legs without mirrors: ML9
+cold-boot resume (crypto-structural; ML6/ML15 throwing-socket
+faults closed in r78, `docs/r78-workerd-socket-faults.md`).
+ML16 accept-throw permit closed in r75
+(`docs/r75-workerd-accept-permit.md`); ML8 maker gate (404/503)
+closed in r76 (`docs/r76-workerd-maker-gate.md`); ML7
+`isUpgrade` closed in r77 (`docs/r77-workerd-is-upgrade.md`).
+All other ML legs are mirrored CR or BB.
 
 ## Verification
 

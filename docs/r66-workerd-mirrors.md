@@ -56,7 +56,10 @@ update: ML16 fallible-accept permit release done —
 `docs/r75-workerd-accept-permit.md`. r76 update: ML8 maker
 gate (404 off / 503 scope-closed) done —
 `docs/r76-workerd-maker-gate.md`. r77 update: ML7 `isUpgrade`
-pair predicate done — `docs/r77-workerd-is-upgrade.md`.)
+pair predicate done — `docs/r77-workerd-is-upgrade.md`. r78
+update: ML6/ML15 throwing-socket fault mirrors landed —
+`docs/r78-workerd-socket-faults.md`; only ML9 cold-boot resume
+remains structural.)
 
 Ledger rows in `scripts/official-full.sh` updated from "no
 substrate" to the substrate-exists/unwired reason. Official attrs

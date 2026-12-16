@@ -33,11 +33,11 @@ refused, same-host origin passes, navigate mode refused) and
 (`None` leaves the endpoint untouched and claim-free; a real
 upgrade prepares). CR-labelled (pair-level predicate).
 
-Remaining workerd-machine-link legs without mirrors: ML6/ML15
-(throwing send/serialize JS-object faults — structural), ML9
-cold-boot resume (crypto-structural). ML3 (r74), ML16 (r75),
-ML8 (r76), ML7 (this slice) are closed; all other ML legs are
-mirrored CR or BB.
+Remaining workerd-machine-link legs without mirrors: ML9
+cold-boot resume (crypto-structural; ML6/ML15 throwing-socket
+faults closed in r78, `docs/r78-workerd-socket-faults.md`).
+ML3 (r74), ML16 (r75), ML8 (r76), ML7 (this slice) are closed;
+all other ML legs are mirrored CR or BB.
 
 ## Verification
 
