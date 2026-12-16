@@ -732,8 +732,8 @@ impl Engine {
                 return (p.into(), id.into());
             }
         }
-        match self.registry.models_snapshot().first() {
-            Some(m) => (m.provider_id.clone(), m.model_id.clone()),
+        match self.registry.first_model() {
+            Some(m) => (m.provider_id, m.model_id),
             None => ("openrouter".into(), String::new()),
         }
     }
