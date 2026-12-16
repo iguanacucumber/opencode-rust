@@ -41,7 +41,8 @@ Deferred engineering mirrors (recorded, not done): ML10 busy
 keeper, ML11 claims/routing, ML17 attachment dedup, ML1 pair
 file-plane dispatch, W8 attached-workspace FS routing, W9
 degrade-shape alignment. Cold-boot resume: no-go without a
-key-export design.
+key-export design. (r67 update: ML17 attachment dedup done via
+`AttachmentKeeper` — `docs/r67-workerd-keeper.md`.)
 
 Ledger rows in `scripts/official-full.sh` updated from "no
 substrate" to the substrate-exists/unwired reason. Official attrs
