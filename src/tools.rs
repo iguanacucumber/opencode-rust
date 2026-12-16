@@ -73,6 +73,95 @@ pub fn tool_defs() -> Vec<ToolDef> {
             description: "Search the web for a query and return matching titles, URLs, and snippets.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"query":{"type":"string"},"count":{"type":"integer","default":5}},"required":["query"]}),
         },
+        // Native plugin tools (upstream `tool/plugin/{question,skill,todo}.ts`).
+        ToolDef {
+            name: "question".into(),
+            description: "Use this tool when you need to ask the user questions during execution. This allows you to:\n1. Gather user preferences or requirements\n2. Clarify ambiguous instructions\n3. Get decisions on implementation choices as you work\n4. Offer choices to the user about what direction to take.\n\nUsage notes:\n- A \"Type your own answer\" option is added automatically; don't include a separate option for free form answers\n- Set `multiple: true` to allow selecting more than one option\n- If you recommend a specific option, make that the first option in the list and add \"(Recommended)\" at the end of the label".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "questions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Questions to ask",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": {"type": "string", "description": "Complete question"},
+                                "header": {"type": "string", "description": "Very short label (max 30 chars)"},
+                                "options": {
+                                    "type": "array",
+                                    "description": "Available choices",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "label": {"type": "string", "description": "Display text (1-5 words, concise)"},
+                                            "description": {"type": "string", "description": "Explanation of choice"}
+                                        },
+                                        "required": ["label", "description"]
+                                    }
+                                },
+                                "multiple": {"type": "boolean", "description": "Allow selecting multiple choices"}
+                            },
+                            "required": ["question", "header", "options"]
+                        }
+                    }
+                },
+                "required": ["questions"]
+            }),
+        },
+        ToolDef {
+            name: "skill".into(),
+            description: "Load a specialized skill's instructions and resources into the current conversation when the task at hand matches its description.\n\nThe skill ID must match an available skill or a skill explicitly referenced by the user.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "The ID of an available skill or a skill explicitly referenced by the user"}
+                },
+                "required": ["id"]
+            }),
+        },
+        ToolDef {
+            name: "subagent".into(),
+            description: "Spawns an agent in a child session to work on the specified task.\nSubagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind=\"subagent\">` message each time the child goes idle, including after later work.\nKeep working on non-overlapping tasks, or briefly tell the user what you launched and end your response. Do not sleep, poll, or proactively check on the child's progress.\nNew child sessions start with fresh context, so include all relevant context and instructions when you don't pass a sessionID.\nPass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "agent": {"type": "string", "description": "The type of specialized agent to use for this task. If the user asks for a subagent by a name that is not one of the available subagents, they most likely mean a model: pick a suitable agent and pass the name through the model parameter instead."},
+                    "description": {"type": "string", "description": "A short 3-5 word label for the task, displayed to the user"},
+                    "prompt": {"type": "string", "description": "The task for the subagent to perform"},
+                    "model": {"type": "string", "description": "NEVER set this unless the user explicitly asks for a particular model or variant. It must be a chat model; image and decision models can't run subagents. The value is written as \"providerID/modelID\", or \"providerID/modelID#variant\" to include a variant. Do not guess the ID: look the model up with the models tool, filtering to your own provider first."},
+                    "sessionID": {"type": "string", "description": "Send a follow-up to an existing subagent, running or finished. Omit to start a new one."}
+                },
+                "required": ["agent", "description", "prompt"]
+            }),
+        },
+        ToolDef {
+            name: "todowrite".into(),
+            description: "Create and update a todo list for the current session. The user sees it as your working plan.\n\nUse it proactively when a task has 3 or more distinct steps, or when the user gives several tasks or asks for a todo list. Skip it for a single simple task or a purely conversational request. When in doubt, use it.\n\n- Send the full list on every call; it replaces the previous one.\n- Mark items `in_progress` when you start them and `completed` as soon as they're actually done.\n- Only call it when the list changes.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "description": "The updated todo list",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": {"type": "string", "description": "Brief description of the task"},
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["pending", "in_progress", "completed", "cancelled"],
+                                    "description": "Current status of the task: pending, in_progress, completed, cancelled"
+                                }
+                            },
+                            "required": ["content", "status"]
+                        }
+                    }
+                },
+                "required": ["todos"]
+            }),
+        },
         // Machine tools (round46 P3, upstream `tool/plugin/machine.ts`):
         // registered under the `machine` editor namespace upstream; the
         // provider-facing name is the flattened effective name
@@ -1939,6 +2028,18 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
             Some(query) => (vec![query.trim().to_string()], vec!["*".to_string()]),
             None => (Vec::new(), Vec::new()),
         },
+        "question" | "todowrite" => {
+            let save = if name == "todowrite" { vec!["*".to_string()] } else { Vec::new() };
+            (vec!["*".to_string()], save)
+        }
+        "skill" => match non_empty_str_arg(args, "id") {
+            Some(id) => (vec![id.to_string()], vec![id.to_string()]),
+            None => (Vec::new(), Vec::new()),
+        },
+        "subagent" => match non_empty_str_arg(args, "agent") {
+            Some(agent) => (vec![agent.to_string()], vec![agent.to_string()]),
+            None => (Vec::new(), Vec::new()),
+        },
         _ => (Vec::new(), Vec::new()),
     };
     ToolPermissionRequest { action, resources, save }
@@ -2059,10 +2160,12 @@ pub fn visible_tool_defs(directory: &str) -> Vec<ToolDef> {
     // (`environment.id === Environment.localID`) always holds here.
     let machines_on = crate::routes_misc::machines_enabled(directory);
     let automations_on = crate::routes_misc::automations_enabled(directory);
+    let todo_on = crate::config::feature_flag_enabled(directory, "todo");
     let defs = tool_defs()
         .into_iter()
         .filter(|def| machines_on || !is_machine_tool(&def.name))
         .filter(|def| automations_on || !is_automation_tool(&def.name))
+        .filter(|def| todo_on || def.name != "todowrite")
         .collect();
     filter_denied_tool_defs_with(defs, |action, resource| {
         crate::routes_misc::policy_match_effect(directory, action, resource)
@@ -3670,6 +3773,100 @@ pub fn list_snapshots(cwd: &Path) -> Vec<(String, PathBuf)> {
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
+}
+
+/// Result of loading a skill for the model-facing `skill` tool
+/// (upstream `SkillTool`: `Skill.prepare` + `Skill.toModelOutput`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillToolOutput {
+    pub id: String,
+    pub name: String,
+    pub directory: String,
+    pub output: String,
+}
+
+const SKILL_SCAN_IGNORED_DIRS: &[&str] = &["node_modules", ".git", "target", ".venv", "venv", "__pycache__"];
+
+/// Sample up to 10 absolute file paths under a local skill directory,
+/// excluding the manifest (`SKILL.md`) itself, sorted and dot-files included
+/// (upstream `Skill.prepare` `fs.scan("**/*", {dot: true, include: "file"})`).
+fn skill_resource_files(directory: &Path) -> Vec<String> {
+    fn scan(dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut children: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        children.sort();
+        for path in children {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if path.is_dir() {
+                if !SKILL_SCAN_IGNORED_DIRS.contains(&name) {
+                    scan(&path, out);
+                }
+            } else if name != "SKILL.md" && path.is_file() {
+                out.push(path.display().to_string());
+            }
+        }
+    }
+    let mut files = Vec::new();
+    scan(directory, &mut files);
+    files.sort();
+    files.dedup();
+    files.truncate(10);
+    files
+}
+
+/// Load a local filesystem skill or MCP prompt skill for the `skill` tool.
+/// Blocking: resolves via [`crate::mcp_runtime::resolve_skill_blocking`] and
+/// scans local skill files for the sampled `<skill_files>` block.
+pub fn load_skill_tool_output_blocking(directory: &str, id: &str) -> Result<Option<SkillToolOutput>, String> {
+    let Some(skill) = crate::mcp_runtime::resolve_skill_blocking(directory, id, None)? else {
+        return Ok(None);
+    };
+    let is_mcp = skill.server.is_some();
+    let body = if let Some(server) = &skill.server {
+        format!(
+            "This skill comes from MCP server \"{server}\", not from this machine.\n\n{}",
+            skill.text
+        )
+    } else {
+        skill.text.clone()
+    };
+    let (skill_directory, files) = if is_mcp {
+        (format!("skill://{}", skill.id), Vec::new())
+    } else {
+        let skill_path = Path::new(&skill.path);
+        let dir = skill_path.parent().unwrap_or_else(|| Path::new(""));
+        let files = if skill_path.file_name().and_then(|name| name.to_str()) == Some("SKILL.md") {
+            skill_resource_files(dir)
+        } else {
+            Vec::new()
+        };
+        (dir.display().to_string(), files)
+    };
+    let mut lines = vec![
+        format!("<skill_content name=\"{}\">", skill.name),
+        format!("# Skill: {}", skill.name),
+        String::new(),
+        body.trim().to_string(),
+        String::new(),
+        format!("Base directory for this skill: {skill_directory}"),
+        "Relative paths in this skill (e.g., scripts/, reference/) are relative to this base directory.".to_string(),
+        "Note: file list is sampled.".to_string(),
+        String::new(),
+        "<skill_files>".to_string(),
+    ];
+    lines.extend(files.into_iter().map(|file| format!("<file>{file}</file>")));
+    lines.push("</skill_files>".to_string());
+    lines.push("</skill_content>".to_string());
+    Ok(Some(SkillToolOutput {
+        id: skill.id,
+        name: skill.name,
+        directory: skill_directory,
+        output: lines.join("\n"),
+    }))
 }
 
 /// Simple line diff for `session.rs` `diff_turns` reuse: the removed

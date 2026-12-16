@@ -470,6 +470,12 @@ pub struct Engine {
     /// Pending inbox items per session id, oldest first (insertion
     /// order). In-memory only; see [`InboxItem`].
     pub inbox: Mutex<HashMap<String, Vec<InboxItem>>>,
+    /// Background job registry attached by the server bootstrap
+    /// (`attach_runtime`). `None` in standalone engine fixtures.
+    pub jobs: std::sync::OnceLock<Arc<crate::job::JobStore>>,
+    /// Weak self handle for spawning background child execution from a
+    /// prompt-loop tool call (the subagent tool needs an `Arc<Engine>`).
+    pub self_weak: std::sync::OnceLock<std::sync::Weak<Engine>>,
 }
 
 /// Per-file diff reconstructed from recorded `write`/`edit` tool
@@ -738,7 +744,24 @@ impl Engine {
             cancelled: Mutex::new(HashSet::new()),
             running: Mutex::new(HashSet::new()),
             inbox: Mutex::new(HashMap::new()),
+            jobs: std::sync::OnceLock::new(),
+            self_weak: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Attach the process-wide job registry and a weak self handle after the
+    /// engine has been wrapped in `Arc` (server bootstrap).
+    pub fn attach_runtime(&self, self_arc: &Arc<Engine>, jobs: Arc<crate::job::JobStore>) {
+        let _ = self.jobs.set(jobs);
+        let _ = self.self_weak.set(Arc::downgrade(self_arc));
+    }
+
+    pub fn jobs_store(&self) -> Option<Arc<crate::job::JobStore>> {
+        self.jobs.get().cloned()
+    }
+
+    pub fn self_arc(&self) -> Option<Arc<Engine>> {
+        self.self_weak.get().and_then(std::sync::Weak::upgrade)
     }
 
     pub fn default_model(&self) -> (String, String) {
@@ -1275,9 +1298,7 @@ impl Engine {
     /// (created by `update_info`) before a prompt/tool loop needs repeated
     /// in-memory context reads.
     fn ensure_messages_loaded(&self, id: &str) {
-        let needs = lock_unpoisoned(&self.sessions)
-            .get(id)
-            .is_some_and(|s| !s.messages_loaded);
+        let needs = lock_unpoisoned(&self.sessions).get(id).is_some_and(|s| !s.messages_loaded);
         if !needs {
             return;
         }
@@ -2174,14 +2195,33 @@ impl Engine {
 
     /// Append a synthetic (model-injected) message to the session.
     pub fn add_synthetic(&self, id: &str, text: String) -> anyhow::Result<Value> {
+        self.add_synthetic_full(None, id, text, None, None)
+    }
+
+    /// Append a synthetic message with optional explicit id, description and
+    /// metadata (upstream `SessionMessage.Synthetic`).
+    pub fn add_synthetic_full(
+        &self,
+        message_id: Option<&str>,
+        id: &str,
+        text: String,
+        description: Option<&str>,
+        metadata: Option<Value>,
+    ) -> anyhow::Result<Value> {
         self.load_or_get(id)?;
-        let msg = serde_json::json!({
-            "id": gen_id("msg"), "sessionID": id, "role": "synthetic",
+        let mut msg = serde_json::json!({
+            "id": message_id.map(str::to_string).unwrap_or_else(|| gen_id("msg")), "sessionID": id, "role": "synthetic",
             "type": "synthetic", "text": text,
             "content": [{"type": "text", "text": text}],
             "synthetic": true,
             "time": {"created": now_ms()}
         });
+        if let Some(description) = description {
+            msg["description"] = serde_json::json!(description);
+        }
+        if let Some(metadata) = metadata {
+            msg["metadata"] = metadata;
+        }
         // Synchronous path (HTTP synthetic/shell): a permanent
         // storage failure (r43) propagates as an anyhow carrying
         // the raw rusqlite text, so
@@ -2190,6 +2230,100 @@ impl Engine {
         self.push_message_checked(id, msg.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
         self.emit_session_event(id, "session.synthetic", msg.clone());
         Ok(msg)
+    }
+
+    /// Deliver a subagent completion notice to the child's parent as a
+    /// durable synthetic message plus pending synthetic inbox item.
+    /// Returns the parent id + whether the parent has a staged revert
+    /// (callers skip waking it); `None` when the child has no parent or
+    /// the parent vanished.
+    pub fn deliver_subagent_result(&self, child_id: &str, status: &str, error_detail: Option<&str>) -> Option<(String, bool)> {
+        let child = self.find_info(child_id)?;
+        let parent_id = child.get("parentID").and_then(Value::as_str)?.to_string();
+        let parent = self.find_info(&parent_id)?;
+        let description = child
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("Subagent")
+            .to_string();
+        let agent = child
+            .get("agent")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("subagent")
+            .to_string();
+        let body = match status {
+            "completed" => self.last_assistant_text(child_id),
+            "error" => error_detail.unwrap_or("Subagent failed").to_string(),
+            _ => error_detail.unwrap_or("Subagent cancelled").to_string(),
+        };
+        let state = if status == "completed" {
+            "completed"
+        } else if status == "error" {
+            "error"
+        } else {
+            "cancelled"
+        };
+        let text = format!(
+            "<background-result kind=\"subagent\" sessionID=\"{child_id}\" state=\"{state}\" description=\"{description}\">\n{body}\n</background-result>"
+        );
+        let notification_id = gen_id("msg");
+        let metadata = serde_json::json!({
+            "source": "subagent",
+            "childID": child_id,
+            "agent": agent,
+            "state": status,
+        });
+        if let Err(error) = self.add_synthetic_full(
+            Some(&notification_id),
+            &parent_id,
+            text.clone(),
+            Some(&description),
+            Some(metadata.clone()),
+        ) {
+            tracing::warn!("failed to deliver subagent synthetic notice to parent {parent_id}: {error}");
+            return None;
+        }
+        let payload = serde_json::json!({
+            "text": text,
+            "description": description,
+            "metadata": metadata,
+        });
+        self.enqueue_with_id(&parent_id, &notification_id, "synthetic", payload, "steer");
+        let parent_revert = parent.get("revert").is_some_and(|value| !value.is_null());
+        Some((parent_id, parent_revert))
+    }
+
+    /// Last assistant message's joined non-empty text parts, or upstream
+    /// `SubagentCompletion.NO_TEXT`.
+    fn last_assistant_text(&self, session_id: &str) -> String {
+        let messages = self.messages(session_id);
+        let Some(last) = messages
+            .iter()
+            .rev()
+            .find(|m| m.get("type").and_then(Value::as_str) == Some("assistant"))
+        else {
+            return "Subagent completed without a text response.".to_string();
+        };
+        let joined = last
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|part| part.get("text").and_then(Value::as_str))
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            })
+            .unwrap_or_default();
+        if joined.is_empty() {
+            "Subagent completed without a text response.".to_string()
+        } else {
+            joined
+        }
     }
 
     /// Record one turn delivered by an injected fake `SessionExecution`
@@ -2554,6 +2688,152 @@ impl Engine {
             }
         }
         popped
+    }
+
+    /// Pop the oldest pending `synthetic` inbox item for session `id`
+    /// (used by the background-result wake path).
+    fn take_next_synthetic_inbox(&self, id: &str) -> Option<InboxItem> {
+        self.ensure_inbox_loaded(id);
+        let popped = {
+            let mut guard = lock_unpoisoned(&self.inbox);
+            let items = guard.get_mut(id)?;
+            let pos = items.iter().position(|i| i.kind == "synthetic")?;
+            Some(items.remove(pos))
+        };
+        if let Some(item) = &popped {
+            if let Err(e) = self.db.mark_inbox_consumed(&item.id) {
+                tracing::error!("failed to mark inbox item {} consumed for session {id}: {e}", item.id);
+            }
+        }
+        popped
+    }
+
+    /// Whether a pending `user` inbox item exists (used by the subagent
+    /// runner to drain steered follow-ups after a turn).
+    pub fn has_pending_user_inbox(&self, id: &str) -> bool {
+        self.ensure_inbox_loaded(id);
+        lock_unpoisoned(&self.inbox)
+            .get(id)
+            .is_some_and(|items| items.iter().any(|item| item.kind == "user"))
+    }
+
+    /// Store the user message for a `run_prompt` call (inbox payload or
+    /// direct text) before model/provider resolution.
+    async fn deliver_user_prompt(
+        &self,
+        session_id: &str,
+        sess_dir: &str,
+        agent: &str,
+        pid: &str,
+        mid: &str,
+        text: String,
+        direct_files: Vec<Value>,
+    ) -> anyhow::Result<()> {
+        let (user_id, mut text, inbox_files, inbox_skills, from_inbox) = self.next_user_message_with_skills_and_source(session_id, text);
+        // Direct `run_prompt` calls did not pass through the HTTP prompt
+        // admission path, so run the `session.prompt` plugin hook here.
+        if !from_inbox {
+            let prompt_event = serde_json::json!({
+                "sessionID": session_id,
+                "messageID": user_id,
+                "prompt": {"text": text},
+                "delivery": "steer",
+            });
+            match crate::plugin_host::trigger_hook_async(sess_dir, "session", "prompt", &prompt_event).await {
+                Ok(updated) => {
+                    if let Some(rewritten) = updated.pointer("/prompt/text").and_then(Value::as_str) {
+                        text = rewritten.to_string();
+                    }
+                }
+                Err(error) => tracing::warn!(target: "plugin_host", error = %error, "session.prompt plugin hook failed"),
+            }
+        }
+        // Attachments: inbox payload files first, then any direct
+        // files. Externalizing stores each blob content-addressed
+        // and yields media-ref parts appended after the text part;
+        // the same refs are mirrored into top-level `files` in the
+        // upstream user-message shape (`{uri: "media:<hash>", mime,
+        // bytes?, name?, source?}` — the wire projection keeps
+        // `files` for user messages and drops `content`).
+        let mut all_files = inbox_files;
+        all_files.extend(direct_files);
+        let media_blob_on = crate::config::experimental_media_blob(sess_dir);
+        let file_refs = if media_blob_on {
+            // Blob-store failure propagates (upstream `save` orDie):
+            // no user message is stored without its files; the
+            // spawned caller surfaces `session.execution.failed`.
+            self.externalize_attachments(session_id, &user_id, &all_files)?
+        } else {
+            // Flag off (upstream `blob.ts:329` `externalizePayload`
+            // returns input unchanged): keep attachments inline
+            // verbatim — no blob row and no new ref; `media:` refs
+            // already stored stay refs.
+            all_files
+        };
+        let mut content: Vec<Value> = vec![serde_json::json!({"type":"text","text": text})];
+        content.extend(file_refs.clone());
+        let mut user_msg = serde_json::json!({
+            "id": user_id, "sessionID": session_id, "role": "user",
+            "type": "user", "text": text,
+            "agent": agent, "model": {"id": mid, "providerID": pid},
+            "content": content,
+            "time": {"created": now_ms()}
+        });
+        if !file_refs.is_empty() {
+            user_msg["files"] = if media_blob_on {
+                Value::Array(
+                    file_refs
+                        .iter()
+                        .map(|r| {
+                            let mut entry = serde_json::Map::new();
+                            entry.insert("uri".to_string(), r.get("uri").cloned().unwrap_or(Value::Null));
+                            entry.insert(
+                                "mime".to_string(),
+                                r.get("mime")
+                                    .cloned()
+                                    .unwrap_or_else(|| serde_json::json!("application/octet-stream")),
+                            );
+                            // Upstream stored FileRef shape is
+                            // {uri,mime,name,source?} — `bytes` is a wire
+                            // projection (re-added on read), not stored.
+                            for key in ["name", "source"] {
+                                if let Some(v) = r.get(key) {
+                                    entry.insert(key.to_string(), v.clone());
+                                }
+                            }
+                            Value::Object(entry)
+                        })
+                        .collect(),
+                )
+            } else {
+                // Inline-retained entries verbatim (upstream stored
+                // file as given): the ref mapping above would drop
+                // inline `data`/`url` payloads.
+                Value::Array(file_refs.clone())
+            };
+        }
+        if !inbox_skills.is_empty() {
+            let skills = Value::Array(
+                inbox_skills
+                    .into_iter()
+                    .filter(|skill| skill.is_object())
+                    .map(|skill| {
+                        let mut out = serde_json::Map::new();
+                        for key in ["id", "name", "text", "mention"] {
+                            if let Some(value) = skill.get(key).filter(|value| !value.is_null()) {
+                                out.insert(key.to_string(), value.clone());
+                            }
+                        }
+                        Value::Object(out)
+                    })
+                    .collect(),
+            );
+            user_msg["skills"] = skills;
+        }
+        self.push_message(session_id, user_msg);
+        let delivered = serde_json::json!({"inboxID": user_id});
+        self.emit_session_event(session_id, "session.inbox.delivered", delivered);
+        Ok(())
     }
 
     /// Resolve the `(message id, text, files)` for the user message
@@ -3225,7 +3505,7 @@ impl Engine {
         trace_headers: Vec<(String, String)>,
     ) -> anyhow::Result<Value> {
         lock_unpoisoned(&self.running).insert(session_id.to_string());
-        let result = self.run_prompt_inner(session_id, text, files, &trace_headers).await;
+        let result = self.run_prompt_inner_mode(session_id, text, files, &trace_headers, false).await;
         lock_unpoisoned(&self.running).remove(session_id);
         result
     }
@@ -3248,8 +3528,33 @@ impl Engine {
         files: Vec<Value>,
         trace_headers: Vec<(String, String)>,
     ) -> anyhow::Result<Value> {
+        self.run_prompt_supervised_mode(session_id, text, files, trace_headers, false).await
+    }
+
+    /// Supervised synthetic wake: runs the prompt loop over the session's
+    /// existing transcript (the durable synthetic notice is already stored)
+    /// without minting a new user message; consumes the pending synthetic
+    /// inbox item and emits `session.inbox.delivered`.
+    pub async fn run_prompt_wake_supervised(&self, session_id: &str) -> anyhow::Result<Value> {
+        self.run_prompt_supervised_mode(session_id, String::new(), Vec::new(), Vec::new(), true)
+            .await
+    }
+
+    async fn run_prompt_supervised_mode(
+        &self,
+        session_id: &str,
+        text: String,
+        files: Vec<Value>,
+        trace_headers: Vec<(String, String)>,
+        wake_only: bool,
+    ) -> anyhow::Result<Value> {
         use futures_util::FutureExt as _;
-        let fut = self.run_prompt_with_trace(session_id, text, files, trace_headers);
+        let fut = async {
+            lock_unpoisoned(&self.running).insert(session_id.to_string());
+            let result = self.run_prompt_inner_mode(session_id, text, files, &trace_headers, wake_only).await;
+            lock_unpoisoned(&self.running).remove(session_id);
+            result
+        };
         match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
             Ok(result) => result,
             Err(_) => {
@@ -3260,12 +3565,13 @@ impl Engine {
         }
     }
 
-    async fn run_prompt_inner(
+    async fn run_prompt_inner_mode(
         &self,
         session_id: &str,
         text: String,
         direct_files: Vec<Value>,
         trace_headers: &[(String, String)],
+        wake_only: bool,
     ) -> anyhow::Result<Value> {
         lock_unpoisoned(&self.cancelled).remove(session_id);
         let info = self.get(session_id).context("session not found")?;
@@ -3304,119 +3610,15 @@ impl Engine {
         let cwd = PathBuf::from(&self.directory);
         let sess_dir = session_location_directory(&info).unwrap_or_else(|| self.directory.clone());
 
-        // Delivery: pop the next pending `user` inbox item when one
-        // is queued — its id becomes this user message's id, its
-        // payload text (when present) its text and its payload
-        // `files` its attachments; otherwise mint a fresh id and
-        // use the direct `text` argument. Popped (and the user
-        // message stored) before model/provider resolution below:
-        // an unknown explicit model settles as a provider-error
-        // assistant after this, never as an invisible abort that
-        // leaves the queued item unconsumed forever.
-        let (user_id, mut text, inbox_files, inbox_skills, from_inbox) = self.next_user_message_with_skills_and_source(session_id, text);
-        // Direct `run_prompt` calls did not pass through the HTTP prompt
-        // admission path, so run the `session.prompt` plugin hook here.
-        if !from_inbox {
-            let prompt_event = serde_json::json!({
-                "sessionID": session_id,
-                "messageID": user_id,
-                "prompt": {"text": text},
-                "delivery": "steer",
-            });
-            match crate::plugin_host::trigger_hook_async(&sess_dir, "session", "prompt", &prompt_event).await {
-                Ok(updated) => {
-                    if let Some(rewritten) = updated.pointer("/prompt/text").and_then(Value::as_str) {
-                        text = rewritten.to_string();
-                    }
-                }
-                Err(error) => tracing::warn!(target: "plugin_host", error = %error, "session.prompt plugin hook failed"),
+        if wake_only {
+            if let Some(item) = self.take_next_synthetic_inbox(session_id) {
+                let delivered = serde_json::json!({"inboxID": item.id});
+                self.emit_session_event(session_id, "session.inbox.delivered", delivered);
             }
-        }
-        // Attachments: inbox payload files first, then any direct
-        // files. Externalizing stores each blob content-addressed
-        // and yields media-ref parts appended after the text part;
-        // the same refs are mirrored into top-level `files` in the
-        // upstream user-message shape (`{uri: "media:<hash>", mime,
-        // bytes?, name?, source?}` — the wire projection keeps
-        // `files` for user messages and drops `content`).
-        let mut all_files = inbox_files;
-        all_files.extend(direct_files);
-        let media_blob_on = crate::config::experimental_media_blob(&sess_dir);
-        let file_refs = if media_blob_on {
-            // Blob-store failure propagates (upstream `save` orDie):
-            // no user message is stored without its files; the
-            // spawned caller surfaces `session.execution.failed`.
-            self.externalize_attachments(session_id, &user_id, &all_files)?
         } else {
-            // Flag off (upstream `blob.ts:329` `externalizePayload`
-            // returns input unchanged): keep attachments inline
-            // verbatim — no blob row and no new ref; `media:` refs
-            // already stored stay refs.
-            all_files
-        };
-        let mut content: Vec<Value> = vec![serde_json::json!({"type":"text","text": text})];
-        content.extend(file_refs.clone());
-        let mut user_msg = serde_json::json!({
-            "id": user_id, "sessionID": session_id, "role": "user",
-            "type": "user", "text": text,
-            "agent": agent, "model": {"id": mid, "providerID": pid},
-            "content": content,
-            "time": {"created": now_ms()}
-        });
-        if !file_refs.is_empty() {
-            user_msg["files"] = if media_blob_on {
-                Value::Array(
-                    file_refs
-                        .iter()
-                        .map(|r| {
-                            let mut entry = serde_json::Map::new();
-                            entry.insert("uri".to_string(), r.get("uri").cloned().unwrap_or(Value::Null));
-                            entry.insert(
-                                "mime".to_string(),
-                                r.get("mime")
-                                    .cloned()
-                                    .unwrap_or_else(|| serde_json::json!("application/octet-stream")),
-                            );
-                            // Upstream stored FileRef shape is
-                            // {uri,mime,name,source?} — `bytes` is a wire
-                            // projection (re-added on read), not stored.
-                            for key in ["name", "source"] {
-                                if let Some(v) = r.get(key) {
-                                    entry.insert(key.to_string(), v.clone());
-                                }
-                            }
-                            Value::Object(entry)
-                        })
-                        .collect(),
-                )
-            } else {
-                // Inline-retained entries verbatim (upstream stored
-                // file as given): the ref mapping above would drop
-                // inline `data`/`url` payloads.
-                Value::Array(file_refs.clone())
-            };
+            self.deliver_user_prompt(session_id, &sess_dir, &agent, &pid, &mid, text, direct_files)
+                .await?;
         }
-        if !inbox_skills.is_empty() {
-            let skills = Value::Array(
-                inbox_skills
-                    .into_iter()
-                    .filter(|skill| skill.is_object())
-                    .map(|skill| {
-                        let mut out = serde_json::Map::new();
-                        for key in ["id", "name", "text", "mention"] {
-                            if let Some(value) = skill.get(key).filter(|value| !value.is_null()) {
-                                out.insert(key.to_string(), value.clone());
-                            }
-                        }
-                        Value::Object(out)
-                    })
-                    .collect(),
-            );
-            user_msg["skills"] = skills;
-        }
-        self.push_message(session_id, user_msg);
-        let delivered = serde_json::json!({"inboxID": user_id});
-        self.emit_session_event(session_id, "session.inbox.delivered", delivered.clone());
 
         // Resolve the model/provider for this step. An explicitly
         // requested but unknown model/provider settles immediately as
@@ -4220,6 +4422,102 @@ impl Engine {
                                 false,
                             )
                         }
+                    }
+                } else if call.name == "subagent" {
+                    match execute_subagent_tool(self, session_id, &call.input) {
+                        Ok((text, metadata)) => {
+                            successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), text.clone()));
+                            completed_tool_part_with_metadata(&call.id, &call.name, input, &text, Some(metadata), started, now_ms())
+                        }
+                        Err(message) => tool_error_part(&call.id, &call.name, input, "tool.execution", &message, started, now_ms(), true),
+                    }
+                } else if call.name == "question" {
+                    match run_question_tool(self, session_id, &assistant_id, &call.id, &call.input).await {
+                        QuestionToolOutcome::Answered { text, metadata } => {
+                            successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), text.clone()));
+                            completed_tool_part_with_metadata(&call.id, &call.name, input, &text, Some(metadata), started, now_ms())
+                        }
+                        QuestionToolOutcome::Failure(message) => {
+                            tool_error_part(&call.id, &call.name, input, "tool.execution", &message, started, now_ms(), true)
+                        }
+                        QuestionToolOutcome::Dismissed => {
+                            cancelled_during_tools = true;
+                            tool_error_part(
+                                &call.id,
+                                &call.name,
+                                input,
+                                "aborted",
+                                "The user dismissed this question",
+                                started,
+                                now_ms(),
+                                false,
+                            )
+                        }
+                        QuestionToolOutcome::Interrupted => {
+                            cancelled_during_tools = true;
+                            tool_error_part(
+                                &call.id,
+                                &call.name,
+                                input,
+                                "aborted",
+                                "Tool execution interrupted",
+                                started,
+                                now_ms(),
+                                false,
+                            )
+                        }
+                    }
+                } else if call.name == "skill" {
+                    let skill_id = call.input.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                    if skill_id.is_empty() {
+                        tool_error_part(
+                            &call.id,
+                            &call.name,
+                            input,
+                            "tool.execution",
+                            "Unable to load skill ",
+                            started,
+                            now_ms(),
+                            true,
+                        )
+                    } else {
+                        let directory = self.directory.clone();
+                        let lookup = skill_id.clone();
+                        let loaded = tokio::task::spawn_blocking(move || tools::load_skill_tool_output_blocking(&directory, &lookup)).await;
+                        match loaded {
+                            Ok(Ok(Some(skill))) => {
+                                successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), skill.output.clone()));
+                                completed_tool_part_with_metadata(
+                                    &call.id,
+                                    &call.name,
+                                    input,
+                                    &skill.output,
+                                    Some(serde_json::json!({"name": skill.name, "directory": skill.directory})),
+                                    started,
+                                    now_ms(),
+                                )
+                            }
+                            _ => tool_error_part(
+                                &call.id,
+                                &call.name,
+                                input,
+                                "tool.execution",
+                                &format!("Unable to load skill {skill_id}"),
+                                started,
+                                now_ms(),
+                                true,
+                            ),
+                        }
+                    }
+                } else if call.name == "todowrite" && crate::config::feature_flag_enabled(&self.directory, "todo") {
+                    match parse_todo_input(&call.input) {
+                        Ok(todos) => {
+                            let text = summarize_todos(&todos);
+                            let metadata = serde_json::json!({"todos": todos});
+                            successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), text.clone()));
+                            completed_tool_part_with_metadata(&call.id, &call.name, input, &text, Some(metadata), started, now_ms())
+                        }
+                        Err(message) => tool_error_part(&call.id, &call.name, input, "tool.execution", &message, started, now_ms(), true),
                     }
                 } else {
                     let result = tools::execute(&call.name, &call.input, &cwd);
@@ -5163,15 +5461,31 @@ fn assistant_message(
 }
 
 fn completed_tool_part(id: &str, name: &str, input: Value, result: &str, created: i64, completed: i64) -> Value {
+    completed_tool_part_with_metadata(id, name, input, result, None, created, completed)
+}
+
+fn completed_tool_part_with_metadata(
+    id: &str,
+    name: &str,
+    input: Value,
+    result: &str,
+    metadata: Option<Value>,
+    created: i64,
+    completed: i64,
+) -> Value {
+    let mut state = serde_json::json!({
+        "status": "completed",
+        "input": input,
+        "content": [{"type": "text", "text": result}],
+    });
+    if let Some(metadata) = metadata {
+        state["metadata"] = metadata;
+    }
     serde_json::json!({
         "type": "tool",
         "id": id,
         "name": name,
-        "state": {
-            "status": "completed",
-            "input": input,
-            "content": [{"type": "text", "text": result}],
-        },
+        "state": state,
         "time": {"created": created, "ran": completed, "completed": completed},
     })
 }
@@ -5560,6 +5874,526 @@ fn system_prompt(directory: &str) -> String {
         parts.push(guidance);
     }
     parts.join("\n\n")
+}
+
+struct ParsedQuestionInput {
+    questions: Vec<String>,
+    fields: Value,
+}
+
+fn invalid_native_tool_args(tool: &str, detail: &str) -> String {
+    format!("Invalid arguments for tool \"{tool}\":\n- {detail}\n\nUpdate the arguments and call the tool again.")
+}
+
+fn parse_question_input(input: &Value) -> Result<ParsedQuestionInput, String> {
+    let Some(questions) = input.get("questions").and_then(Value::as_array) else {
+        return Err(invalid_native_tool_args("question", "questions: Expected an array"));
+    };
+    if questions.is_empty() {
+        return Err(invalid_native_tool_args(
+            "question",
+            "questions: Expected a value with a length of at least 1",
+        ));
+    }
+    let mut labels = Vec::with_capacity(questions.len());
+    let mut fields = Vec::with_capacity(questions.len());
+    for (index, question) in questions.iter().enumerate() {
+        let Some(question_text) = question.get("question").and_then(Value::as_str) else {
+            return Err(invalid_native_tool_args(
+                "question",
+                &format!("questions[{index}]: question must be a string"),
+            ));
+        };
+        let Some(header) = question.get("header").and_then(Value::as_str) else {
+            return Err(invalid_native_tool_args(
+                "question",
+                &format!("questions[{index}]: header must be a string"),
+            ));
+        };
+        let Some(options) = question.get("options").and_then(Value::as_array) else {
+            return Err(invalid_native_tool_args(
+                "question",
+                &format!("questions[{index}]: options must be an array"),
+            ));
+        };
+        let multiple = match question.get("multiple") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => {
+                return Err(invalid_native_tool_args(
+                    "question",
+                    &format!("questions[{index}]: multiple must be a boolean"),
+                ));
+            }
+        };
+        let mut field_options = Vec::with_capacity(options.len());
+        for (option_index, option) in options.iter().enumerate() {
+            let Some(label) = option.get("label").and_then(Value::as_str) else {
+                return Err(invalid_native_tool_args(
+                    "question",
+                    &format!("questions[{index}].options[{option_index}]: label must be a string"),
+                ));
+            };
+            let Some(description) = option.get("description").and_then(Value::as_str) else {
+                return Err(invalid_native_tool_args(
+                    "question",
+                    &format!("questions[{index}].options[{option_index}]: description must be a string"),
+                ));
+            };
+            field_options.push(serde_json::json!({
+                "value": label,
+                "label": label,
+                "description": description,
+            }));
+        }
+        labels.push(question_text.to_string());
+        fields.push(serde_json::json!({
+            "key": format!("q{index}"),
+            "title": header,
+            "description": question_text,
+            "type": if multiple { "multiselect" } else { "string" },
+            "options": field_options,
+            "custom": true,
+        }));
+    }
+    Ok(ParsedQuestionInput {
+        questions: labels,
+        fields: Value::Array(fields),
+    })
+}
+
+enum QuestionToolOutcome {
+    Answered { text: String, metadata: Value },
+    Failure(String),
+    Dismissed,
+    Interrupted,
+}
+
+async fn run_question_tool(engine: &Engine, session_id: &str, assistant_id: &str, call_id: &str, input: &Value) -> QuestionToolOutcome {
+    let parsed = match parse_question_input(input) {
+        Ok(parsed) => parsed,
+        Err(message) => return QuestionToolOutcome::Failure(message),
+    };
+    let metadata = serde_json::json!({
+        "kind": "question",
+        "tool": {"messageID": assistant_id, "id": call_id},
+    });
+    let form = match crate::routes_misc::create_form_entry(session_id, "Questions", Some(metadata), parsed.fields) {
+        Ok(form) => form,
+        Err(message) => return QuestionToolOutcome::Failure(message),
+    };
+    crate::routes_misc::emit_form_created(&engine.bus, &form);
+    let form_id = form.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    loop {
+        if lock_unpoisoned(&engine.cancelled).contains(session_id) {
+            if crate::routes_misc::cancel_form_entry(session_id, &form_id, None) {
+                crate::routes_misc::emit_form_cancelled(&engine.bus, &form_id, session_id);
+            }
+            return QuestionToolOutcome::Interrupted;
+        }
+        let Some(state) = crate::routes_misc::form_state(session_id, &form_id) else {
+            return QuestionToolOutcome::Dismissed;
+        };
+        match state.get("status").and_then(Value::as_str).unwrap_or("") {
+            "pending" => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            "answered" => {
+                let answer = state.get("answer").cloned().unwrap_or_else(|| serde_json::json!({}));
+                let mut answers: Vec<Value> = Vec::with_capacity(parsed.questions.len());
+                let mut formatted_parts: Vec<String> = Vec::with_capacity(parsed.questions.len());
+                for (index, question) in parsed.questions.iter().enumerate() {
+                    let raw = answer.get(format!("q{index}"));
+                    let values: Vec<String> = match raw {
+                        None | Some(Value::Null) => Vec::new(),
+                        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+                        Some(Value::String(text)) => vec![text.clone()],
+                        Some(other) => vec![other.to_string()],
+                    };
+                    let display = if values.is_empty() {
+                        "Unanswered".to_string()
+                    } else {
+                        values.join(", ")
+                    };
+                    formatted_parts.push(format!("\"{question}\"=\"{display}\""));
+                    answers.push(Value::Array(values.into_iter().map(Value::String).collect()));
+                }
+                let text = format!(
+                    "User has answered your questions: {}. You can now continue with the user's answers in mind.",
+                    formatted_parts.join(", ")
+                );
+                return QuestionToolOutcome::Answered {
+                    text,
+                    metadata: serde_json::json!({"answers": answers}),
+                };
+            }
+            "cancelled" => {
+                if let Some(message) = state.get("message").and_then(Value::as_str) {
+                    return QuestionToolOutcome::Failure(message.to_string());
+                }
+                return QuestionToolOutcome::Dismissed;
+            }
+            _ => return QuestionToolOutcome::Dismissed,
+        }
+    }
+}
+
+fn configured_subagent_depth(directory: &str) -> i64 {
+    crate::config::load(directory)
+        .raw
+        .pointer("/experimental/subagent_depth")
+        .and_then(Value::as_i64)
+        .filter(|depth| *depth >= 0)
+        .unwrap_or(1)
+}
+
+/// Resolve an explicit `provider/model[#variant]` model ref for the subagent
+/// tool, validating catalog presence and chat-only model type.
+fn parse_subagent_model_ref(engine: &Engine, raw: &str) -> Result<Value, String> {
+    let (base, variant) = match raw.split_once('#') {
+        Some((base, variant)) => (base, Some(variant)),
+        None => (raw, None),
+    };
+    let Some((provider, model_id)) = base.split_once('/') else {
+        return Err(format!(
+            "Invalid model \"{raw}\". Use \"providerID/modelID\" or \"providerID/modelID#variant\"."
+        ));
+    };
+    if provider.is_empty() || model_id.is_empty() || provider.contains('#') {
+        return Err(format!(
+            "Invalid model \"{raw}\". Use \"providerID/modelID\" or \"providerID/modelID#variant\"."
+        ));
+    }
+    let Some(model) = engine.registry.model(provider, model_id) else {
+        return Err(format!(
+            "Model \"{base}\" is not available. Use the models tool to see what is available."
+        ));
+    };
+    let model_type = model.model_type.trim().to_ascii_lowercase();
+    if model_type == "image" {
+        return Err(format!(
+            "Model \"{base}\" is an image model; subagents need a chat model. Use the models tool to find one."
+        ));
+    }
+    if model_type == "decision" {
+        return Err(format!(
+            "Model \"{base}\" is a decision model; subagents need a chat model. Use the models tool to find one."
+        ));
+    }
+    if let Some(variant_id) = variant {
+        if variant_id.is_empty() {
+            return Err(format!(
+                "Invalid model \"{raw}\". Use \"providerID/modelID\" or \"providerID/modelID#variant\"."
+            ));
+        }
+        let available: Vec<String> = model
+            .variants
+            .iter()
+            .filter_map(|variant| {
+                variant
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| variant.as_str().map(str::to_string))
+            })
+            .collect();
+        if available.is_empty() {
+            return Err(format!("Model \"{base}\" has no variants. Omit the variant."));
+        }
+        if !available.iter().any(|id| id == variant_id) {
+            return Err(format!(
+                "Variant \"{variant_id}\" is not available for \"{base}\". Available: {}.",
+                available.join(", ")
+            ));
+        }
+    }
+    let mut out = serde_json::json!({"providerID": model.provider_id, "id": model.id});
+    if let Some(variant_id) = variant {
+        out["variant"] = serde_json::json!(variant_id);
+    }
+    Ok(out)
+}
+
+fn resolve_agent_model_ref(engine: &Engine, agent: &Value) -> Result<Option<Value>, String> {
+    match agent.get("model") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) if raw.is_empty() => Ok(None),
+        Some(Value::String(raw)) => parse_subagent_model_ref(engine, raw).map(Some),
+        Some(Value::Object(map)) => {
+            let provider = map.get("providerID").and_then(Value::as_str).unwrap_or("");
+            let model = map.get("id").and_then(Value::as_str).unwrap_or("");
+            if provider.is_empty() || model.is_empty() {
+                Ok(None)
+            } else {
+                let mut raw = format!("{provider}/{model}");
+                if let Some(variant) = map.get("variant").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                    raw.push('#');
+                    raw.push_str(variant);
+                }
+                parse_subagent_model_ref(engine, &raw).map(Some)
+            }
+        }
+        Some(_) => Ok(None),
+    }
+}
+
+fn parent_model_ref(engine: &Engine, parent: &Value) -> Value {
+    if let Some(model) = parent.get("model").filter(|model| {
+        model.get("providerID").and_then(Value::as_str).is_some_and(|v| !v.is_empty())
+            && model.get("id").and_then(Value::as_str).is_some_and(|v| !v.is_empty())
+    }) {
+        return model.clone();
+    }
+    let (provider, model) = engine.default_model();
+    serde_json::json!({"providerID": provider, "id": model})
+}
+
+struct ParsedSubagentInput {
+    agent: String,
+    description: String,
+    prompt: String,
+    model: Option<String>,
+    session_id: Option<String>,
+}
+
+fn parse_subagent_input(input: &Value) -> Result<ParsedSubagentInput, String> {
+    let agent = input
+        .get("agent")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| invalid_native_tool_args("subagent", "agent: Expected a non-empty string"))?
+        .to_string();
+    let description = input
+        .get("description")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_native_tool_args("subagent", "description: Expected a string"))?
+        .to_string();
+    let prompt = input
+        .get("prompt")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_native_tool_args("subagent", "prompt: Expected a string"))?
+        .to_string();
+    let model = match input.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if value.is_empty() => None,
+        Some(Value::String(model)) => Some(model.clone()),
+        Some(_) => return Err(invalid_native_tool_args("subagent", "model: Expected a string")),
+    };
+    let session_id = match input.get("sessionID") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if value.is_empty() => None,
+        Some(Value::String(value)) => {
+            if !value.starts_with("ses") {
+                return Err(invalid_native_tool_args(
+                    "subagent",
+                    "sessionID: Expected a string starting with \"ses\"",
+                ));
+            }
+            Some(value.clone())
+        }
+        Some(_) => return Err(invalid_native_tool_args("subagent", "sessionID: Expected a string")),
+    };
+    Ok(ParsedSubagentInput {
+        agent,
+        description,
+        prompt,
+        model,
+        session_id,
+    })
+}
+
+fn background_subagent_text(session_id: &str) -> String {
+    [
+        format!(
+            "The subagent is working in the background (sessionID: {session_id}). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work."
+        ),
+        "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.".to_string(),
+        "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.".to_string(),
+        "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.".to_string(),
+    ]
+    .join("\n")
+}
+
+fn execute_subagent_tool(engine: &Engine, session_id: &str, input: &Value) -> Result<(String, Value), String> {
+    let parsed = parse_subagent_input(input)?;
+    let parent = engine
+        .find_info(session_id)
+        .ok_or_else(|| format!("Parent session not found: {session_id}"))?;
+    let limit = configured_subagent_depth(&engine.directory);
+    let mut current = parent.clone();
+    for _ in 0..limit {
+        let Some(parent_id) = current.get("parentID").and_then(Value::as_str) else {
+            current = Value::Null;
+            break;
+        };
+        current = engine
+            .find_info(parent_id)
+            .ok_or_else(|| format!("Parent session not found: {parent_id}"))?;
+    }
+    if !current.is_null() {
+        return Err(format!(
+            "Subagent depth limit reached ({limit}). Increase \"experimental.subagent_depth\" to allow nested subagents."
+        ));
+    }
+    let agents = crate::config::discover_agents(&engine.directory);
+    let agent = agents
+        .iter()
+        .find(|agent| agent.get("id").and_then(Value::as_str) == Some(parsed.agent.as_str()))
+        .or_else(|| {
+            agents
+                .iter()
+                .find(|agent| agent.get("name").and_then(Value::as_str) == Some(parsed.agent.as_str()))
+        })
+        .cloned()
+        .ok_or_else(|| format!("Unknown agent: {}", parsed.agent))?;
+    let agent_id = agent.get("id").and_then(Value::as_str).unwrap_or(&parsed.agent).to_string();
+    if agent.get("mode").and_then(Value::as_str) == Some("primary") {
+        return Err(format!("Agent {} cannot run as a subagent", parsed.agent));
+    }
+
+    let existing = match parsed.session_id.as_deref() {
+        Some(child_id) => {
+            let child = engine
+                .find_info(child_id)
+                .ok_or_else(|| format!("Subagent session not found: {child_id}"))?;
+            if child.get("parentID").and_then(Value::as_str) != Some(session_id) {
+                return Err(format!("Session {child_id} is not a child of the current session"));
+            }
+            Some(child)
+        }
+        None => None,
+    };
+    let model_override = match parsed.model.as_deref() {
+        Some(raw) => Some(parse_subagent_model_ref(engine, raw)?),
+        None => None,
+    };
+
+    let jobs = engine
+        .jobs_store()
+        .ok_or_else(|| "Failed to start subagent: job registry unavailable".to_string())?;
+    let engine_arc = engine
+        .self_arc()
+        .ok_or_else(|| "Failed to start subagent: runtime unavailable".to_string())?;
+
+    let is_existing = existing.is_some();
+    let (child_id, running) = if let Some(child) = existing {
+        let child_id = child.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let switched = child.get("agent").and_then(Value::as_str) != Some(agent_id.as_str());
+        let switch_model = if let Some(model) = model_override.clone() {
+            Some(model)
+        } else if switched {
+            resolve_agent_model_ref(engine, &agent)?
+        } else {
+            None
+        };
+        if switched {
+            engine
+                .switch_agent(&child_id, serde_json::json!(agent_id))
+                .map_err(|_| format!("Failed to switch subagent session: {child_id}"))?;
+        }
+        if let Some(model) = switch_model {
+            engine
+                .switch_model(&child_id, model)
+                .map_err(|_| format!("Failed to switch subagent session: {child_id}"))?;
+        }
+        let running = engine.is_running(&child_id) || jobs.get(&child_id).is_some_and(|job| job.status == crate::job::JobStatus::Running);
+        (child_id, running)
+    } else {
+        let selected_model = match model_override {
+            Some(model) => model,
+            None => match resolve_agent_model_ref(engine, &agent)? {
+                Some(model) => model,
+                None => parent_model_ref(engine, &parent),
+            },
+        };
+        let info = engine
+            .create_session_with(CreateSessionInput {
+                parent_id: Some(session_id.to_string()),
+                location: None,
+                agent: Some(agent_id.clone()),
+                model: Some(selected_model),
+                title: Some(parsed.description.clone()),
+                metadata: None,
+                permissions: None,
+            })
+            .map_err(|_| format!("Parent session not found: {session_id}"))?;
+        let child_id = info.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        (child_id, false)
+    };
+
+    let prompt_text = if is_existing {
+        parsed.prompt.clone()
+    } else {
+        format!("You are a subagent spawned by another session.\n{}", parsed.prompt)
+    };
+    engine.enqueue(&child_id, "user", serde_json::json!({"text": prompt_text}), "steer");
+    if !running {
+        crate::job::start_subagent_job(
+            &engine_arc,
+            &jobs,
+            &engine.bus,
+            session_id,
+            &child_id,
+            &agent_id,
+            &parsed.description,
+        );
+        crate::job::spawn_subagent_runner(engine_arc.clone(), jobs, child_id.clone());
+    }
+    let text = background_subagent_text(&child_id);
+    let metadata = serde_json::json!({"sessionID": child_id, "status": "running"});
+    Ok((text, metadata))
+}
+
+fn parse_todo_input(input: &Value) -> Result<Vec<Value>, String> {
+    let Some(todos) = input.get("todos").and_then(Value::as_array) else {
+        return Err("Unable to update todos".to_string());
+    };
+    let mut out = Vec::with_capacity(todos.len());
+    for todo in todos {
+        let Some(content) = todo.get("content").and_then(Value::as_str) else {
+            return Err("Unable to update todos".to_string());
+        };
+        let Some(status) = todo.get("status").and_then(Value::as_str) else {
+            return Err("Unable to update todos".to_string());
+        };
+        if !matches!(status, "pending" | "in_progress" | "completed" | "cancelled") {
+            return Err("Unable to update todos".to_string());
+        }
+        out.push(serde_json::json!({"content": content, "status": status}));
+    }
+    Ok(out)
+}
+
+/// Upstream `TodoTool.summarize`.
+fn summarize_todos(todos: &[Value]) -> String {
+    if todos.is_empty() {
+        return "Todos cleared".to_string();
+    }
+    let count = |status: &str| {
+        todos
+            .iter()
+            .filter(|todo| todo.get("status").and_then(Value::as_str) == Some(status))
+            .count()
+    };
+    let mut counts = vec![format!("{}/{} completed", count("completed"), todos.len())];
+    let statuses = ["in_progress", "pending", "cancelled"];
+    for status in statuses {
+        let n = count(status);
+        if n > 0 {
+            counts.push(format!("{n} {}", status.replace('_', " ")));
+        }
+    }
+    let active: Vec<String> = todos
+        .iter()
+        .filter(|todo| todo.get("status").and_then(Value::as_str) == Some("in_progress"))
+        .filter_map(|todo| todo.get("content").and_then(Value::as_str))
+        .map(|content| serde_json::to_string(content).unwrap_or_else(|_| format!("\"{content}\"")))
+        .collect();
+    let mut summary = format!("Todos updated: {}", counts.join(", "));
+    if !active.is_empty() {
+        summary.push_str(&format!(". In progress: {}", active.join(", ")));
+    }
+    summary
 }
 
 /// Outcome of a prompt-loop permission ask (`Permission.assert` in

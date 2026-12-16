@@ -52,6 +52,85 @@ pub(crate) fn form_info(e: &Value) -> Value {
     c
 }
 
+/// Publish the ephemeral `form.*` bus events (upstream `Form.Event`
+/// ephemeral events; `data` exact per schema, no sessionID key injected).
+pub(crate) fn emit_form_created(bus: &crate::events::EventBus, form: &Value) {
+    bus.publish(bus.envelope("form.created", None, json!({"form": form})));
+}
+
+pub(crate) fn emit_form_replied(bus: &crate::events::EventBus, id: &str, session_id: &str, answer: &Value) {
+    bus.publish(bus.envelope("form.replied", None, json!({"id": id, "sessionID": session_id, "answer": answer})));
+}
+
+pub(crate) fn emit_form_cancelled(bus: &crate::events::EventBus, id: &str, session_id: &str) {
+    bus.publish(bus.envelope("form.cancelled", None, json!({"id": id, "sessionID": session_id})));
+}
+
+/// Create a pending form entry from internal callers (the `question` tool):
+/// generates a `frm_...` id, validates fields, inserts into the shared
+/// store, and returns `Form.Info` (without state). Caller publishes
+/// `form.created` via [`emit_form_created`].
+pub(crate) fn create_form_entry(session_id: &str, title: &str, metadata: Option<Value>, fields: Value) -> Result<Value, String> {
+    if let Some(msg) = form_validate_fields(&fields) {
+        return Err(msg);
+    }
+    let id = crate::types::gen_id("frm");
+    let mut entry = json!({
+        "id": id,
+        "sessionID": session_id,
+        "title": title,
+        "fields": fields,
+        "state": {"status": "pending"},
+    });
+    if let Some(md) = metadata {
+        if let Some(o) = entry.as_object_mut() {
+            o.insert("metadata".into(), md);
+        }
+    }
+    let out = form_info(&entry);
+    lock_forms().push(entry);
+    Ok(out)
+}
+
+/// Read a form entry's current state (`pending`/`answered`/`cancelled`)
+/// scoped to `session_id`; `None` when the form no longer exists.
+pub(crate) fn form_state(session_id: &str, form_id: &str) -> Option<Value> {
+    lock_forms()
+        .iter()
+        .find(|e| {
+            e.get("id").and_then(|v| v.as_str()) == Some(form_id)
+                && e.get("sessionID").and_then(|v| v.as_str()) == Some(session_id)
+                && instance_matches(e, session_id)
+        })
+        .and_then(|e| e.get("state").cloned())
+}
+
+/// Cancel a pending form from internal callers (prompt interruption).
+/// Returns true when a pending entry was settled.
+pub(crate) fn cancel_form_entry(session_id: &str, form_id: &str, message: Option<&str>) -> bool {
+    let mut guard = lock_forms();
+    let Some(entry) = guard.iter_mut().find(|e| {
+        e.get("id").and_then(|v| v.as_str()) == Some(form_id)
+            && e.get("sessionID").and_then(|v| v.as_str()) == Some(session_id)
+            && instance_matches(e, session_id)
+    }) else {
+        return false;
+    };
+    if !form_is_pending(entry) {
+        return false;
+    }
+    let mut st = json!({"status": "cancelled"});
+    if let Some(m) = message {
+        if let Some(o) = st.as_object_mut() {
+            o.insert("message".into(), json!(m));
+        }
+    }
+    if let Some(o) = entry.as_object_mut() {
+        o.insert("state".into(), st);
+    }
+    true
+}
+
 /// Per-instance partitioning (r49 seam): entries created inside an
 /// instance carry `__instance` (creator session); absent = owned by their
 /// sessionID (native HTTP creates).
@@ -371,6 +450,8 @@ pub(crate) async fn create_form(State(s): State<crate::AppState>, Path(sid): Pat
     }
     let out = form_info(&entry);
     guard.push(entry);
+    drop(guard);
+    emit_form_created(&s.engine.bus, &out);
     Json(json!({"data": out})).into_response()
 }
 
@@ -415,8 +496,10 @@ pub(crate) async fn form_reply(
         return form_invalid_answer(&fid, &msg).into_response();
     }
     if let Some(o) = entry.as_object_mut() {
-        o.insert("state".into(), json!({"status": "answered", "answer": answer}));
+        o.insert("state".into(), json!({"status": "answered", "answer": answer.clone()}));
     }
+    drop(guard);
+    emit_form_replied(&s.engine.bus, &fid, &sid, &answer);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -448,6 +531,8 @@ pub(crate) async fn form_cancel(
     if let Some(o) = entry.as_object_mut() {
         o.insert("state".into(), st);
     }
+    drop(guard);
+    emit_form_cancelled(&s.engine.bus, &fid, &sid);
     StatusCode::NO_CONTENT.into_response()
 }
 
