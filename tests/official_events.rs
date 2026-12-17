@@ -4292,3 +4292,193 @@ fn voice_models_discover_realtime_models_in_request_location() {
         "voice models location echoes request workspace",
     );
 }
+
+/// v2.6 `generate.test.ts`: unknown transcription/speech models map to 404
+/// ModelNotFoundError after request schema validation, and malformed
+/// requests fail 400 InvalidRequestError before model resolution.
+#[test]
+fn generate_speech_and_transcription_validation_and_unknown_models() {
+    let server = start_server();
+    let cases = [
+        (
+            "/api/experimental/generate/transcription",
+            r#"{"model":{"providerID":"nowhere","id":"nothing"},"audio":{"data":"UklGRg==","mime":"audio/wav"},"language":"en"}"#,
+        ),
+        (
+            "/api/experimental/generate/speech",
+            r#"{"model":{"providerID":"nowhere","id":"nothing"},"text":"Hello"}"#,
+        ),
+    ];
+    for (path, body) in cases {
+        let resp = post_json(server.port, path, body);
+        assert_eq!(resp.status, 404, "{path} unknown model body: {}", resp.body);
+        assert_contains(&resp.body, "\"_tag\":\"ModelNotFoundError\"", "unknown media model tag");
+        assert_contains(&resp.body, "\"providerID\":\"nowhere\"", "unknown media model providerID");
+        assert_contains(&resp.body, "\"modelID\":\"nothing\"", "unknown media model modelID");
+        assert_contains(
+            &resp.body,
+            "\"message\":\"Model not found: nowhere/nothing\"",
+            "unknown media model message",
+        );
+    }
+
+    let invalid_speech = post_json(
+        server.port,
+        "/api/experimental/generate/speech",
+        r#"{"model":{"providerID":"nowhere","id":"nothing"},"text":""}"#,
+    );
+    assert_eq!(invalid_speech.status, 400, "empty speech text body: {}", invalid_speech.body);
+    assert_contains(&invalid_speech.body, "\"_tag\":\"InvalidRequestError\"", "empty speech text tag");
+    assert_contains(&invalid_speech.body, "\"field\":\"text\"", "empty speech text field");
+
+    let bad_speed = post_json(
+        server.port,
+        "/api/experimental/generate/speech",
+        r#"{"model":{"providerID":"nowhere","id":"nothing"},"text":"Hi","speed":0}"#,
+    );
+    assert_eq!(bad_speed.status, 400, "bad speech speed body: {}", bad_speed.body);
+    assert_contains(&bad_speed.body, "\"field\":\"speed\"", "bad speech speed field");
+
+    let invalid_transcription = post_json(
+        server.port,
+        "/api/experimental/generate/transcription",
+        r#"{"model":{"providerID":"nowhere","id":"nothing"},"audio":{"data":"not base64!","mime":"audio/wav"}}"#,
+    );
+    assert_eq!(
+        invalid_transcription.status, 400,
+        "invalid audio base64 body: {}", invalid_transcription.body
+    );
+    assert_contains(
+        &invalid_transcription.body,
+        "\"_tag\":\"InvalidRequestError\"",
+        "invalid audio base64 tag",
+    );
+    assert_contains(&invalid_transcription.body, "\"field\":\"audio.data\"", "invalid audio base64 field");
+
+    for (path, body, capability) in [
+        (
+            "/api/experimental/generate/speech",
+            r#"{"model":{"providerID":"opencode-go","id":"muse-ember-1.1-free"},"text":"Hi"}"#,
+            "speech",
+        ),
+        (
+            "/api/experimental/generate/transcription",
+            r#"{"model":{"providerID":"opencode-go","id":"muse-ember-1.1-free"},"audio":{"data":"UklGRg==","mime":"audio/wav"}}"#,
+            "transcription",
+        ),
+    ] {
+        let wrong = post_json(server.port, path, body);
+        assert_eq!(wrong.status, 422, "{path} wrong model type body: {}", wrong.body);
+        assert_contains(&wrong.body, "\"_tag\":\"UnsupportedModelError\"", "wrong media model tag");
+        assert_contains(&wrong.body, &format!("\"capability\":\"{capability}\""), "wrong media capability");
+    }
+}
+
+/// v2.6 `generate.test.ts` / core `generate.test.ts`: transcription request
+/// schema, multipart provider payload (model, file, language, prompt,
+/// verbose timestamps), response normalization, and timestamp gating.
+#[test]
+fn generate_transcription_provider_payload_and_result() {
+    let body = serde_json::json!({
+        "text": "audio/wav whisper-test",
+        "language": "EN",
+        "duration": 1.5,
+        "segments": [{"text": " Hi ", "start": 0.25, "end": 0.75}],
+        "words": [{"word": "Hi", "start": 0.1, "end": 0.4}],
+        "usage": {"input_tokens": 3, "output_tokens": 4}
+    })
+    .to_string();
+    let mut mock = spawn_fake_http_server("POST /v1/audio/transcriptions", "application/json", body.into_bytes(), 2);
+    let config = format!(
+        r#"{{"providers":{{"mockmedia":{{"package":"@opencode/ai/providers/openai-compatible","settings":{{"baseURL":"{}/v1","apiKey":"mock-key","fetchModels":false}},"models":{{"whisper-test":{{"type":"transcription"}},"tts-test":{{"type":"speech"}}}}}}}}}}"#,
+        mock.base_url
+    );
+    let server = start_server_with_config_env(Some(&config), &[]);
+    mock.start();
+
+    let plain = post_json(
+        server.port,
+        "/api/experimental/generate/transcription",
+        r#"{"model":{"providerID":"mockmedia","id":"whisper-test"},"audio":{"data":"UklGRg==","mime":"audio/wav"}}"#,
+    );
+    assert_eq!(plain.status, 200, "plain transcription body: {}", plain.body);
+    assert_contains(&plain.body, "\"data\":{", "transcription data envelope");
+    assert_contains(&plain.body, "\"text\":\"audio/wav whisper-test\"", "transcription text");
+    assert_contains(&plain.body, "\"language\":\"en\"", "transcription language lowercased");
+    assert_contains(&plain.body, "\"duration\":1.5", "transcription duration");
+    assert!(!plain.body.contains("\"segments\""), "plain response omits segments: {}", plain.body);
+    assert!(!plain.body.contains("\"words\""), "plain response omits words: {}", plain.body);
+
+    let timed = post_json(
+        server.port,
+        "/api/experimental/generate/transcription",
+        r#"{"model":{"providerID":"mockmedia","id":"whisper-test"},"audio":{"data":"UklGRg==","mime":"audio/wav"},"language":"en","prompt":"OpenCode","timestamps":"word"}"#,
+    );
+    assert_eq!(timed.status, 200, "timed transcription body: {}", timed.body);
+    assert_contains(&timed.body, "\"segments\":[{", "timed transcription segments");
+    assert_contains(&timed.body, "\"text\":\"Hi\"", "segment text trimmed");
+    assert_contains(&timed.body, "\"startSeconds\":0.25", "segment startSeconds");
+    assert_contains(&timed.body, "\"endSeconds\":0.75", "segment endSeconds");
+    assert_contains(&timed.body, "\"words\":[{", "timed transcription words");
+    assert_contains(&timed.body, "\"startSeconds\":0.1", "word startSeconds");
+    assert_contains(&timed.body, "\"tokens\":{\"input\":3,\"output\":4}", "transcription usage tokens");
+
+    let requests = mock.requests();
+    let first = &requests[0];
+    assert!(first.starts_with("POST /v1/audio/transcriptions"), "request: {first}");
+    assert_contains(first, "authorization: Bearer mock-key", "provider auth header");
+    assert_contains(first, "content-type: multipart/form-data; boundary=", "multipart content type");
+    assert_contains(first, "name=\"file\"; filename=\"audio.wav\"", "audio file part name");
+    assert_contains(first, "Content-Type: audio/wav", "audio file part mime");
+    assert_contains(first, "\r\n\r\nRIFF\r\n", "audio bytes decoded from base64");
+    assert_contains(first, "name=\"model\"\r\n\r\nwhisper-test\r\n", "model form field");
+    assert!(!first.contains("response_format"), "plain request has no timestamp response_format: {first}");
+
+    let second = &requests[1];
+    assert_contains(second, "name=\"language\"\r\n\r\nen\r\n", "language form field");
+    assert_contains(second, "name=\"prompt\"\r\n\r\nOpenCode\r\n", "prompt form field");
+    assert_contains(second, "name=\"response_format\"\r\n\r\nverbose_json\r\n", "verbose response format");
+    assert_contains(
+        second,
+        "name=\"timestamp_granularities[]\"\r\n\r\nword\r\n",
+        "timestamp granularity field",
+    );
+}
+
+/// v2.6 `generate.test.ts`: speech request schema and provider JSON payload,
+/// raw audio response with format media type and `cache-control: no-store`.
+#[test]
+fn generate_speech_provider_payload_and_audio_response() {
+    let mut mock = spawn_fake_http_server("POST /v1/audio/speech", "audio/wav", b"RIFFfake".to_vec(), 1);
+    let config = format!(
+        r#"{{"providers":{{"mockmedia":{{"package":"@opencode/ai/providers/openai-compatible","settings":{{"baseURL":"{}/v1","apiKey":"mock-key","fetchModels":false}},"models":{{"tts-test":{{"type":"speech"}}}}}}}}}}"#,
+        mock.base_url
+    );
+    let server = start_server_with_config_env(Some(&config), &[]);
+    mock.start();
+
+    let resp = post_json(
+        server.port,
+        "/api/experimental/generate/speech",
+        r#"{"model":{"providerID":"mockmedia","id":"tts-test"},"text":"Hola [laughs]","voice":"A3b5TePKEPlJ2JbL6n1c","format":"wav","speed":1.1,"language":"es","instructions":"cheerful"}"#,
+    );
+    assert_eq!(resp.status, 200, "speech response body: {}", resp.body);
+    assert_eq!(resp.header("content-type"), Some("audio/wav"), "speech media type");
+    assert_eq!(resp.header("cache-control"), Some("no-store"), "speech cache control");
+    assert_eq!(resp.body, "RIFFfake", "speech raw audio bytes");
+
+    let requests = mock.requests();
+    let request = &requests[0];
+    assert!(request.starts_with("POST /v1/audio/speech"), "request: {request}");
+    assert_contains(request, "authorization: Bearer mock-key", "speech provider auth");
+    assert_contains(request, "content-type: application/json", "speech JSON content type");
+    let body_start = request.find("\r\n\r\n").expect("request body separator") + 4;
+    let body: serde_json::Value = serde_json::from_str(&request[body_start..]).expect("speech request JSON");
+    assert_eq!(body["model"], serde_json::json!("tts-test"));
+    assert_eq!(body["input"], serde_json::json!("Hola [laughs]"));
+    assert_eq!(body["voice"], serde_json::json!("A3b5TePKEPlJ2JbL6n1c"));
+    assert_eq!(body["response_format"], serde_json::json!("wav"));
+    assert_eq!(body["speed"], serde_json::json!(1.1));
+    assert_eq!(body["language"], serde_json::json!("es"));
+    assert_eq!(body["instructions"], serde_json::json!("cheerful"));
+}

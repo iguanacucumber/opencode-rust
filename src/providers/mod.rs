@@ -3,7 +3,10 @@ pub(crate) mod freeform;
 pub mod go;
 pub mod openrouter;
 
-use crate::types::{ChatMessage, ModelInfo, Provider, ProviderInfo, StreamEvent};
+use crate::types::{
+    ChatMessage, ModelInfo, Provider, ProviderInfo, StreamEvent, TranscriptionInput, TranscriptionOutput,
+    TranscriptionTiming,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -3375,6 +3378,190 @@ mod decisions_tests {
 // provider failure -> 502 `ProviderRequestError{providerID, ...}`;
 // no provider credential -> 503 `ServiceUnavailableError` like the
 // text route's no-key shape.
+
+/// Upstream `OpenAITranscription` model capabilities (`protocols/openai-transcription.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TranscriptionCapabilities {
+    pub segments: bool,
+    pub words: bool,
+    pub diarize: bool,
+    pub languages_field: bool,
+}
+
+#[must_use]
+pub(crate) fn transcription_capabilities(model_id: &str) -> TranscriptionCapabilities {
+    let mut capabilities = TranscriptionCapabilities {
+        segments: false,
+        words: false,
+        diarize: false,
+        languages_field: false,
+    };
+    if model_id.starts_with("whisper") || model_id == "jeff-asr" {
+        capabilities.segments = true;
+        capabilities.words = true;
+    }
+    if model_id.contains("diarize") {
+        capabilities.segments = true;
+        capabilities.diarize = true;
+    }
+    if model_id.starts_with("gpt-transcribe") {
+        capabilities.languages_field = true;
+    }
+    capabilities
+}
+
+/// Upstream `mediaTypeExtension` names for audio uploads accepted by the
+/// OpenAI transcription protocol.
+#[must_use]
+pub(crate) fn audio_upload_extension(mime: &str) -> Option<&'static str> {
+    let kind = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match kind.as_str() {
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => Some("m4a"),
+        "audio/aac" => Some("aac"),
+        "audio/wav" | "audio/wave" | "audio/x-wav" => Some("wav"),
+        "audio/webm" => Some("webm"),
+        "audio/ogg" => Some("ogg"),
+        "audio/flac" | "audio/x-flac" => Some("flac"),
+        _ => None,
+    }
+}
+
+/// Build the multipart transcription request shared by OpenAI-compatible
+/// providers: file part (`audio.<ext>`), model, optional language/prompt, and
+/// verbose timestamp fields when requested. Returns `(content_type, body)`.
+pub(crate) fn transcription_form_payload(
+    model_id: &str,
+    input: &TranscriptionInput,
+) -> anyhow::Result<(String, Vec<u8>)> {
+    let extension = audio_upload_extension(&input.mime)
+        .ok_or_else(|| anyhow::anyhow!("unsupported audio mime type: {}", input.mime))?;
+    let capabilities = transcription_capabilities(model_id);
+    let boundary = go::transcription_boundary();
+    let file_name = format!("audio.{extension}");
+    let mut fields: Vec<(String, String)> = Vec::new();
+    fields.push(("model".to_string(), model_id.to_string()));
+    if let Some(language) = input.language.as_deref().filter(|value| !value.is_empty()) {
+        if capabilities.languages_field {
+            fields.push(("languages[]".to_string(), language.to_string()));
+        } else {
+            fields.push(("language".to_string(), language.to_string()));
+        }
+    }
+    if capabilities.diarize {
+        fields.push(("response_format".to_string(), "diarized_json".to_string()));
+        fields.push(("chunking_strategy".to_string(), "auto".to_string()));
+    } else if let Some(timestamps) = input.timestamps.as_deref().filter(|value| *value != "none") {
+        fields.push(("response_format".to_string(), "verbose_json".to_string()));
+        fields.push(("timestamp_granularities[]".to_string(), timestamps.to_string()));
+    }
+    if let Some(prompt) = input.prompt.as_deref().filter(|value| !value.is_empty()) {
+        fields.push(("prompt".to_string(), prompt.to_string()));
+    }
+    let body = go::build_transcription_multipart_fields(&file_name, &input.mime, &input.audio, &fields, &boundary);
+    Ok((format!("multipart/form-data; boundary={boundary}"), body))
+}
+
+/// Parse an OpenAI-compatible transcription JSON response into the
+/// normalized result (`text`, lowercased language, duration, timings).
+pub(crate) fn parse_transcription_output(v: &Value) -> Result<TranscriptionOutput, String> {
+    if let Some(message) = provider_error_message(v) {
+        return Err(format!("transcription response error: {message}"));
+    }
+    let Some(text) = v.get("text").and_then(Value::as_str) else {
+        return Err("transcription response missing string `text` field".to_owned());
+    };
+    let language = v
+        .get("language")
+        .and_then(Value::as_str)
+        .or_else(|| v.pointer("/languages/0/code").and_then(Value::as_str))
+        .map(|value| value.to_ascii_lowercase());
+    let duration = v
+        .get("duration")
+        .or_else(|| v.get("durationSeconds"))
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite());
+    let parse_timings = |key: &str, word: bool| -> Option<Vec<TranscriptionTiming>> {
+        let items = v.get(key)?.as_array()?;
+        if items.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let text = if word {
+                item.get("text").or_else(|| item.get("word")).and_then(Value::as_str)
+            } else {
+                item.get("text").and_then(Value::as_str)
+            }?;
+            let start = item.get("startSeconds").or_else(|| item.get("start")).and_then(Value::as_f64)?;
+            let end = item.get("endSeconds").or_else(|| item.get("end")).and_then(Value::as_f64)?;
+            if !start.is_finite() || !end.is_finite() {
+                return None;
+            }
+            out.push(TranscriptionTiming {
+                text: if word { text.to_owned() } else { text.trim().to_owned() },
+                start_seconds: start,
+                end_seconds: end,
+            });
+        }
+        Some(out)
+    };
+    let tokens = v.get("usage").and_then(Value::as_object).and_then(|usage| {
+        let input = usage.get("input_tokens").or_else(|| usage.get("prompt_tokens")).and_then(Value::as_f64);
+        let output = usage.get("output_tokens").or_else(|| usage.get("completion_tokens")).and_then(Value::as_f64);
+        if input.is_none() && output.is_none() {
+            return None;
+        }
+        let mut map = serde_json::Map::new();
+        let number = |value: f64| {
+            if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0 {
+                serde_json::json!(value as i64)
+            } else {
+                serde_json::json!(value)
+            }
+        };
+        if let Some(value) = input {
+            map.insert("input".to_string(), number(value));
+        }
+        if let Some(value) = output {
+            map.insert("output".to_string(), number(value));
+        }
+        Some(Value::Object(map))
+    });
+    Ok(TranscriptionOutput {
+        text: text.to_owned(),
+        language,
+        duration,
+        segments: parse_timings("segments", false),
+        words: parse_timings("words", true),
+        tokens,
+        native: None,
+    })
+}
+
+/// Speech output media type for a requested format (default mp3).
+#[must_use]
+pub(crate) fn speech_media_type(format: Option<&str>) -> &'static str {
+    match format.unwrap_or("mp3") {
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "pcm" => "audio/pcm",
+        "opus" => "audio/ogg",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Validate the requested speech format against the provider's supported
+/// formats (OpenAI speech and xAI speech).
+pub(crate) fn speech_format_supported(provider_id: &str, format: &str) -> bool {
+    if provider_id.eq_ignore_ascii_case("xai") {
+        matches!(format, "mp3" | "wav" | "pcm" | "mulaw" | "alaw")
+    } else {
+        matches!(format, "mp3" | "opus" | "aac" | "flac" | "wav" | "pcm")
+    }
+}
 
 /// Message of a top-level `error` envelope (string, or object with a
 /// `message` string), truncated to 512 chars; `None` when absent/null.

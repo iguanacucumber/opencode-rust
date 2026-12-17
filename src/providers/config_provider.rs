@@ -108,7 +108,10 @@
 //! headers already carry that header name (case-insensitive), and the first
 //! trace occurrence wins.
 
-use crate::types::{BoxStream, ChatMessage, ModelInfo, Provider, StreamEvent, ToolDef};
+use crate::types::{
+    BoxStream, ChatMessage, ModelInfo, Provider, SpeechInput, StreamEvent, ToolDef, TranscriptionInput,
+    TranscriptionOutput,
+};
 use anyhow::Context;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -1410,6 +1413,88 @@ impl ConfigProvider {
     pub fn with_retry_policy(mut self, retry: crate::providers::RetryPolicy) -> Self {
         self.retry = retry;
         self
+    }
+
+    /// Build headers for OpenAI-compatible audio media requests from the
+    /// provider/model config, including bearer (or Azure `api-key`) auth.
+    fn media_headers(&self, model: &ModelInfo) -> anyhow::Result<Vec<(String, String)>> {
+        match self.transport {
+            Transport::ChatCompletions | Transport::AzureChatCompletions => {}
+            _ => anyhow::bail!(
+                "config provider {} does not support audio media for this transport",
+                self.id
+            ),
+        }
+        let mut headers: Vec<(String, String)> = self
+            .headers
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        for (name, value) in model.headers.iter() {
+            push_header(&mut headers, name, value);
+        }
+        if let Some(settings) = model.settings.as_object() {
+            if let Some(map) = settings
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("headers"))
+                .and_then(|(_, value)| value.as_object())
+            {
+                for (name, value) in map {
+                    if let Some(value) = value.as_str().map(str::trim).filter(|value| !value.is_empty()) {
+                        push_header(&mut headers, name, &expand_env_templates(value));
+                    }
+                }
+            }
+        }
+        if let Some(key) = self.resolved_api_key().filter(|key| !key.trim().is_empty()) {
+            match self.transport {
+                Transport::ChatCompletions => push_header(&mut headers, "Authorization", &format!("Bearer {key}")),
+                Transport::AzureChatCompletions => push_header(&mut headers, "api-key", &key),
+                _ => {}
+            }
+        }
+        Ok(headers)
+    }
+
+    /// POST an audio media payload with the provider's timeout/retry policy
+    /// and map non-2xx responses into provider errors.
+    async fn media_post(
+        &self,
+        model: &ModelInfo,
+        url: &str,
+        headers: &[(String, String)],
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> anyhow::Result<reqwest::Response> {
+        let send = crate::providers::with_retry(&self.retry, || {
+            let request = apply_headers(self.client.post(url), headers)
+                .header("content-type", content_type)
+                .body(body.clone());
+            request.send()
+        });
+        let timeout = timeout_for(model, self.timeout);
+        let response = match timeout {
+            Some(timeout) => match tokio::time::timeout(timeout, send).await {
+                Ok(result) => result.with_context(|| format!("config provider {} request to {url} failed", self.id))?,
+                Err(_) => anyhow::bail!(
+                    "config provider {} request to {url} timed out after {} ms",
+                    self.id,
+                    timeout.as_millis()
+                ),
+            },
+            None => send
+                .await
+                .with_context(|| format!("config provider {} request to {url} failed", self.id))?,
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let text = truncate_body(&response.text().await.unwrap_or_default(), 512);
+            if text.is_empty() {
+                anyhow::bail!("config provider {} request failed with status {status}", self.id);
+            }
+            anyhow::bail!("config provider {} request failed with status {status}: {text}", self.id);
+        }
+        Ok(response)
     }
 
     /// Resolve AWS auth at request time. `settings.auth` selects `auto`
@@ -4579,6 +4664,62 @@ fn apply_headers(mut request: reqwest::RequestBuilder, headers: &[(String, Strin
 impl Provider for ConfigProvider {
     fn id(&self) -> &str {
         &self.id
+    }
+
+    fn transcribe<'a>(
+        &'a self,
+        model: &'a ModelInfo,
+        input: TranscriptionInput,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<TranscriptionOutput>> + Send + 'a>> {
+        Box::pin(async move {
+            let (content_type, body) = crate::providers::transcription_form_payload(&model.model_id, &input)?;
+            let headers = self.media_headers(model)?;
+            let url = join_base_path(&self.base_url, "/audio/transcriptions");
+            let response = self.media_post(model, &url, &headers, &content_type, body).await?;
+            let value: Value = response
+                .json()
+                .await
+                .with_context(|| format!("config provider {} transcription response was not valid JSON", self.id))?;
+            crate::providers::parse_transcription_output(&value).map_err(|message| anyhow::anyhow!(message))
+        })
+    }
+
+    fn speech<'a>(
+        &'a self,
+        model: &'a ModelInfo,
+        input: SpeechInput,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<u8>>> + Send + 'a>> {
+        Box::pin(async move {
+            let headers = self.media_headers(model)?;
+            let mut body = Map::new();
+            body.insert("model".to_owned(), Value::String(model.model_id.clone()));
+            body.insert("input".to_owned(), Value::String(input.text));
+            if let Some(voice) = input.voice.filter(|value| !value.is_empty()) {
+                body.insert("voice".to_owned(), Value::String(voice));
+            }
+            if let Some(format) = input.format.filter(|value| !value.is_empty()) {
+                body.insert("response_format".to_owned(), Value::String(format));
+            }
+            if let Some(speed) = input.speed {
+                body.insert("speed".to_owned(), json!(speed));
+            }
+            if let Some(language) = input.language.filter(|value| !value.is_empty()) {
+                body.insert("language".to_owned(), Value::String(language));
+            }
+            if let Some(instructions) = input.instructions.filter(|value| !value.is_empty()) {
+                body.insert("instructions".to_owned(), Value::String(instructions));
+            }
+            let url = join_base_path(&self.base_url, "/audio/speech");
+            let payload = serde_json::to_vec(&Value::Object(body))?;
+            let response = self
+                .media_post(model, &url, &headers, "application/json", payload)
+                .await?;
+            let bytes = response
+                .bytes()
+                .await
+                .with_context(|| format!("config provider {} speech response body read failed", self.id))?;
+            Ok(bytes.to_vec())
+        })
     }
 
     fn stream_chat<'a>(

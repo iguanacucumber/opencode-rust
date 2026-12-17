@@ -246,6 +246,305 @@ pub(crate) async fn generate_image_handler(State(s): State<crate::AppState>, bod
     .into_response()
 }
 
+
+fn media_invalid(field: &str, message: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::BAD_REQUEST,
+        crate::types::err_body("InvalidRequestError", message, vec![("field", json!(field))]),
+    )
+}
+
+fn media_payload_object(body: &[u8]) -> Result<Value, axum::response::Response> {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(value) if value.is_object() => Ok(value),
+        Ok(_) => Err(err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                "request body must be a JSON object",
+                vec![("kind", json!("Payload"))],
+            ),
+        )),
+        Err(_) => Err(err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                "request body is not valid JSON",
+                vec![("kind", json!("Payload"))],
+            ),
+        )),
+    }
+}
+
+fn optional_media_string(parsed: &Value, key: &str) -> Result<Option<String>, axum::response::Response> {
+    match parsed.get(key) {
+        None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(media_invalid(key, &format!("{key} must be a string"))),
+    }
+}
+
+fn strict_audio_base64(value: &str) -> Option<Vec<u8>> {
+    if value.len() % 4 != 0 || !value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')) {
+        return None;
+    }
+    let padding = value.bytes().rev().take_while(|byte| *byte == b'=').count();
+    if padding > 2 || value.as_bytes()[..value.len().saturating_sub(padding)].contains(&b'=') {
+        return None;
+    }
+    crate::session::base64_decode(value)
+}
+
+fn media_provider_failure(provider_id: &str, error: anyhow::Error) -> axum::response::Response {
+    let message = format!("{error:#}");
+    if message.contains("OPENCODE_API_KEY not set") || message.contains("OPENCODE_GO_API_KEY not set") {
+        return generate_unavailable("Generation credentials are unavailable");
+    }
+    err_status(
+        StatusCode::BAD_GATEWAY,
+        crate::types::err_body(
+            "ProviderRequestError",
+            &message,
+            vec![("providerID", json!(provider_id)), ("reason", json!("provider"))],
+        ),
+    )
+}
+
+fn media_json_number(value: f64) -> Value {
+    if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0 {
+        json!(value as i64)
+    } else {
+        json!(value)
+    }
+}
+
+fn transcription_timings_json(items: &[crate::types::TranscriptionTiming]) -> Value {
+    Value::Array(
+        items
+            .iter()
+            .map(|item| {
+                json!({
+                    "text": item.text,
+                    "startSeconds": media_json_number(item.start_seconds),
+                    "endSeconds": media_json_number(item.end_seconds),
+                })
+            })
+            .collect(),
+    )
+}
+
+pub(crate) async fn generate_transcription_handler(
+    State(s): State<crate::AppState>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let parsed = match media_payload_object(&body) {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
+    let (provider_id, model_id) = match model_ref(&parsed) {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let Some(audio) = parsed.get("audio").and_then(Value::as_object) else {
+        return media_invalid("audio", "audio is required and must be an object");
+    };
+    let Some(data) = audio.get("data").and_then(Value::as_str) else {
+        return media_invalid("audio.data", "audio.data is required and must be a base64 string");
+    };
+    let Some(bytes) = strict_audio_base64(data) else {
+        return media_invalid("audio.data", "audio.data must be valid base64");
+    };
+    let Some(mime) = audio
+        .get("mime")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    else {
+        return media_invalid("audio.mime", "audio.mime is required and must be a non-empty string");
+    };
+    let language = match optional_media_string(&parsed, "language") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let prompt = match optional_media_string(&parsed, "prompt") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let timestamps = match optional_media_string(&parsed, "timestamps") {
+        Ok(Some(value)) if value == "segment" || value == "word" => Some(value),
+        Ok(Some(_)) => return media_invalid("timestamps", "timestamps must be one of: segment, word"),
+        Ok(None) => None,
+        Err(response) => return response,
+    };
+    let model = match resolve_generate_model(&s, &provider_id, &model_id, "transcription") {
+        Ok(model) => model,
+        Err(response) => return response,
+    };
+    let capabilities = crate::providers::transcription_capabilities(&model.model_id);
+    if let Some(requested) = timestamps.as_deref() {
+        let supported = match requested {
+            "segment" => capabilities.segments,
+            "word" => capabilities.words,
+            _ => false,
+        };
+        if !supported {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::invalid_request(&format!("{} does not return {requested} timestamps", model.model_id)),
+            );
+        }
+    }
+    if capabilities.diarize && prompt.is_some() {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(&format!("{} does not accept a prompt", model.model_id)),
+        );
+    }
+    if crate::providers::audio_upload_extension(mime).is_none() {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request(&format!(
+                "OpenAI Transcription cannot name a {mime} upload; send mp3, mp4, m4a, wav, webm, ogg, or flac audio"
+            )),
+        );
+    }
+    let Some(provider) = s.registry.get(&provider_id) else {
+        return err_status(
+            StatusCode::BAD_GATEWAY,
+            crate::types::err_body(
+                "ProviderRequestError",
+                &format!("provider not registered: {provider_id}"),
+                vec![("providerID", json!(provider_id)), ("reason", json!("provider"))],
+            ),
+        );
+    };
+    let input = crate::types::TranscriptionInput {
+        audio: bytes,
+        mime: mime.to_string(),
+        language,
+        prompt,
+        timestamps: timestamps.clone(),
+    };
+    let output = match provider.transcribe(&model, input).await {
+        Ok(output) => output,
+        Err(error) => return media_provider_failure(&provider_id, error),
+    };
+    let mut data = serde_json::Map::new();
+    data.insert("text".to_string(), json!(output.text));
+    if let Some(language) = output.language {
+        data.insert("language".to_string(), json!(language));
+    }
+    if let Some(duration) = output.duration {
+        data.insert("duration".to_string(), media_json_number(duration));
+    }
+    if timestamps.is_some() {
+        if let Some(segments) = output.segments.as_deref() {
+            data.insert("segments".to_string(), transcription_timings_json(segments));
+        }
+        if let Some(words) = output.words.as_deref() {
+            data.insert("words".to_string(), transcription_timings_json(words));
+        }
+    }
+    if let Some(tokens) = output.tokens {
+        data.insert("tokens".to_string(), tokens);
+    }
+    if let Some(native) = output.native {
+        data.insert("native".to_string(), native);
+    }
+    Json(json!({"data": Value::Object(data)})).into_response()
+}
+
+pub(crate) async fn generate_speech_handler(
+    State(s): State<crate::AppState>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let parsed = match media_payload_object(&body) {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
+    let (provider_id, model_id) = match model_ref(&parsed) {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let Some(text) = parsed
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    else {
+        return media_invalid("text", "text is required and must be a non-empty string");
+    };
+    let voice = match optional_media_string(&parsed, "voice") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let format = match optional_media_string(&parsed, "format") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let language = match optional_media_string(&parsed, "language") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let instructions = match optional_media_string(&parsed, "instructions") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let speed = match parsed.get("speed") {
+        None => None,
+        Some(value) => match value.as_f64().filter(|number| number.is_finite() && *number > 0.0) {
+            Some(number) => Some(number),
+            None => return media_invalid("speed", "speed must be a number greater than 0"),
+        },
+    };
+    let model = match resolve_generate_model(&s, &provider_id, &model_id, "speech") {
+        Ok(model) => model,
+        Err(response) => return response,
+    };
+    if let Some(requested) = format.as_deref() {
+        if !crate::providers::speech_format_supported(&provider_id, requested) {
+            let (route, formats) = if provider_id.eq_ignore_ascii_case("xai") {
+                ("xAI Speech", "mp3, wav, pcm, mulaw, and alaw")
+            } else {
+                ("OpenAI Speech", "mp3, opus, aac, flac, wav, and pcm")
+            };
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::invalid_request(&format!("{route} supports the {formats} formats, not \"{requested}\"")),
+            );
+        }
+    }
+    let Some(provider) = s.registry.get(&provider_id) else {
+        return err_status(
+            StatusCode::BAD_GATEWAY,
+            crate::types::err_body(
+                "ProviderRequestError",
+                &format!("provider not registered: {provider_id}"),
+                vec![("providerID", json!(provider_id)), ("reason", json!("provider"))],
+            ),
+        );
+    };
+    let input = crate::types::SpeechInput {
+        text: text.to_string(),
+        voice,
+        format: format.clone(),
+        speed,
+        language,
+        instructions,
+    };
+    let bytes = match provider.speech(&model, input).await {
+        Ok(bytes) => bytes,
+        Err(error) => return media_provider_failure(&provider_id, error),
+    };
+    let mime = crate::providers::speech_media_type(format.as_deref());
+    bytes_response(
+        StatusCode::OK,
+        vec![
+            ("content-type".to_string(), mime.to_string()),
+            ("cache-control".to_string(), "no-store".to_string()),
+        ],
+        bytes,
+    )
+}
+
 pub(crate) async fn generate_decisions_handler(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
     // Schema-level presence, then duplicate-name check BEFORE model resolution (handlers/generate.ts).

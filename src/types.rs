@@ -60,6 +60,47 @@ pub enum StreamEvent {
     },
 }
 
+/// Decoded transcription request passed to a provider adapter.
+#[derive(Debug, Clone, Default)]
+pub struct TranscriptionInput {
+    pub audio: Vec<u8>,
+    pub mime: String,
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+    pub timestamps: Option<String>,
+}
+
+/// One timed transcript span or word.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptionTiming {
+    pub text: String,
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+}
+
+/// Normalized provider transcription result (`Generate.TranscriptionResult`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TranscriptionOutput {
+    pub text: String,
+    pub language: Option<String>,
+    pub duration: Option<f64>,
+    pub segments: Option<Vec<TranscriptionTiming>>,
+    pub words: Option<Vec<TranscriptionTiming>>,
+    pub tokens: Option<Value>,
+    pub native: Option<Value>,
+}
+
+/// Decoded speech request passed to a provider adapter.
+#[derive(Debug, Clone, Default)]
+pub struct SpeechInput {
+    pub text: String,
+    pub voice: Option<String>,
+    pub format: Option<String>,
+    pub speed: Option<f64>,
+    pub language: Option<String>,
+    pub instructions: Option<String>,
+}
+
 pub trait Provider: Send + Sync {
     fn id(&self) -> &str;
     /// Stream a chat completion. `trace_headers` carries inbound W3C
@@ -75,6 +116,35 @@ pub trait Provider: Send + Sync {
         session_id: &'a str,
         trace_headers: &'a [(String, String)],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>>;
+
+    /// Transcribe audio with a transcription model. Providers that do not
+    /// implement the media API fail with a provider error.
+    fn transcribe<'a>(
+        &'a self,
+        model: &'a ModelInfo,
+        input: TranscriptionInput,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<TranscriptionOutput>> + Send + 'a>> {
+        let provider = self.id().to_owned();
+        let model_id = model.model_id.clone();
+        Box::pin(async move {
+            let _ = (model, input);
+            anyhow::bail!("provider {provider} does not support transcription for {model_id}")
+        })
+    }
+
+    /// Synthesize speech with a speech model.
+    fn speech<'a>(
+        &'a self,
+        model: &'a ModelInfo,
+        input: SpeechInput,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<u8>>> + Send + 'a>> {
+        let provider = self.id().to_owned();
+        let model_id = model.model_id.clone();
+        Box::pin(async move {
+            let _ = (model, input);
+            anyhow::bail!("provider {provider} does not support speech for {model_id}")
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
