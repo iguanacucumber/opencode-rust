@@ -589,16 +589,15 @@ mod media_blob_tests {
             .status()
     }
 
-    /// G7 blob DELETE endpoint release: bytes survive while another
-    /// catalog row or a bare-hash media ref names the hash, and are
-    /// dropped once the last catalog row goes — even when catalog-keyed
-    /// refs existed at delete time (they are cleared by the delete).
+    /// v2.6 blob DELETE release: a session reference blocks deletion with
+    /// 409 ConflictError and leaves refs/bytes/row intact; unreferenced
+    /// rows delete and shared bytes survive until the last catalog row goes.
     #[tokio::test]
     async fn blob_delete_releases_bytes_only_at_zero_refs() {
         let state = media_test_state();
         let db = &state.engine.db;
 
-        // Catalog-shared hash: first delete keeps bytes, second drops them.
+        // Catalog-shared hash: first unreferenced delete keeps bytes.
         let hash = crate::storage::sha256_hex(b"catalog-shared");
         db.put_blob(&hash, b"catalog-shared", "video/mp4").unwrap();
         let (id_a, id_b) = (valid_test_blob_id("AGAAAABBBBCCCC"), valid_test_blob_id("AGAAAABBBBCCCD"));
@@ -607,23 +606,37 @@ mod media_blob_tests {
         assert_eq!(blob_delete_status(&state, &id_a).await, StatusCode::NO_CONTENT);
         assert!(matches!(db.get_blob(&hash), Ok(Some(_))), "surviving catalog row keeps bytes");
 
-        // Catalog-keyed ref on the last row: cleared by the delete, and
-        // the bytes must still be released (not leaked behind refs_before).
+        // Catalog-keyed ref on the last row: 409 ConflictError, nothing removed.
         db.add_ref(&id_b, "ses_x", "msg_1").unwrap();
+        let conflict = blob_delete(State(state.clone()), Path(id_b.clone())).await.into_response();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(conflict.into_body(), 1024).await.expect("conflict body");
+        let body: Value = serde_json::from_slice(&body).expect("conflict json");
+        assert_eq!(body["_tag"], json!("ConflictError"));
+        assert_eq!(body["message"], json!(format!("Blob {id_b} is still referenced by a session")));
+        assert_eq!(body["resource"], json!(id_b));
+        assert_eq!(db.refcount(&id_b).unwrap(), 1, "ref survives conflict");
+        assert!(matches!(db.get_catalog(&id_b), Ok(Some(_))), "row survives conflict");
+        assert!(matches!(db.get_blob(&hash), Ok(Some(_))), "bytes survive conflict");
+
+        // Release the ref: delete succeeds and shared bytes go with last row.
+        db.release_refs_for_message("ses_x", "msg_1").unwrap();
         assert_eq!(blob_delete_status(&state, &id_b).await, StatusCode::NO_CONTENT);
         assert!(matches!(db.get_blob(&hash), Ok(None)), "bytes released at zero refs");
         assert_eq!(db.refcount(&id_b).unwrap(), 0);
 
-        // Bare-hash (media) ref keeps bytes alive past catalog deletion;
-        // releasing that session then drops the bytes.
+        // Bare-hash (media) ref also blocks catalog deletion in this store.
         let hash2 = crate::storage::sha256_hex(b"media-ref-kept");
         db.put_blob(&hash2, b"media-ref-kept", "image/png").unwrap();
         let id_c = valid_test_blob_id("AGAAAABBBBCCCE");
         db.put_catalog(&id_c, &hash2, "image/png", 14, None).unwrap();
         db.add_ref(&hash2, "ses_y", "msg_2").unwrap();
-        assert_eq!(blob_delete_status(&state, &id_c).await, StatusCode::NO_CONTENT);
-        assert!(matches!(db.get_blob(&hash2), Ok(Some(_))), "bare-hash ref keeps bytes");
+        assert_eq!(blob_delete_status(&state, &id_c).await, StatusCode::CONFLICT);
+        assert!(matches!(db.get_catalog(&id_c), Ok(Some(_))), "catalog row kept while referenced");
         assert_eq!(media_status(&state, &hash2).await, StatusCode::OK);
+        db.release_refs_for_message("ses_y", "msg_2").unwrap();
+        assert_eq!(blob_delete_status(&state, &id_c).await, StatusCode::NO_CONTENT);
+        assert!(matches!(db.get_blob(&hash2), Ok(None)), "bytes released after ref release");
     }
 
     /// G7 session-delete release: a blob referenced by two sessions

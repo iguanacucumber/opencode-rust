@@ -136,6 +136,39 @@ fn start_server_with_config_env(opencode_json: Option<&str>, extra_files: &[(&st
     server
 }
 
+/// Spawn a server with an isolated `XDG_DATA_HOME` (inside the server temp
+/// dir, removed with it on drop) and explicit `OPENCODE_FLAGS`, mirroring
+/// upstream `scratch.test.ts`'s `Flag.Overrides` + temp global layer.
+fn start_scratch_server(flags: &str) -> Server {
+    let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+    let suffix = unique_suffix();
+    let directory = std::env::temp_dir().join(format!("opencode-rust-official-session2-{suffix}"));
+    std::fs::create_dir_all(&directory).expect("create temp directory for scratch server");
+    let db_path = std::env::temp_dir().join(format!("opencode-rust-official-session2-{suffix}.db"));
+    let data_home = directory.join(".xdg-data");
+    let child = Command::new(env!("CARGO_BIN_EXE_opencode-rust"))
+        .env("OPENCODE_RUST_PORT", PORT.to_string())
+        .env("OPENCODE_RUST_HOST", HOST)
+        .env("OPENCODE_RUST_DB", &db_path)
+        .env("OPENCODE_RUST_DIRECTORY", &directory)
+        .env("OPENCODE_FLAGS", flags)
+        .env("XDG_DATA_HOME", &data_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn opencode-rust scratch server");
+    let mut server = Server {
+        child,
+        port: PORT,
+        directory,
+        db_path,
+        _serial: serial,
+    };
+    server.wait_until_ready();
+    server
+}
+
 impl Server {
     fn wait_until_ready(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2017,4 +2050,102 @@ fn inbox_survives_server_restart_active() {
     assert_contains(&body, "\"delivery\":\"queue\"", "patched delivery survives restart");
     assert_contains(&body, "\"type\":\"synthetic\"", "inbox item kind survives restart");
     assert!(!body.contains(&cancelled_id), "cancelled item must stay gone after restart: {body}");
+}
+
+// ---------------------------------------------------------------------------
+// Active: upstream v2.6.0 `packages/server/test/scratch.test.ts`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scratch_creation_rejected_when_no_project_disabled() {
+    let server = start_scratch_server("-no_project");
+    let (status, body) = http_request("POST", server.port, "/api/experimental/location/scratch", None);
+    assert_eq!(status, 403, "scratch with no_project disabled body: {body}");
+    assert_contains(&body, "\"_tag\":\"ForbiddenError\"", "scratch disabled tag");
+    assert_contains(&body, "\"message\":\"No project is disabled\"", "scratch disabled message");
+}
+
+#[test]
+fn scratch_sessions_have_independent_roots_and_move_to_listed_project() {
+    let server = start_scratch_server("no_project");
+    let port = server.port;
+    let create_scratch = || -> String {
+        let (status, body) = http_request("POST", port, "/api/experimental/location/scratch", None);
+        assert_eq!(status, 200, "POST scratch body: {body}");
+        let directory = extract_str_field(&body, "directory");
+        assert!(std::path::Path::new(&directory).is_dir(), "scratch directory must exist: {directory}");
+        directory
+    };
+    let first_location = create_scratch();
+    let second_location = create_scratch();
+    assert_ne!(first_location, second_location, "scratch locations must be distinct");
+
+    let create_scratch_session = |location: &str| -> (String, String) {
+        let body = format!("{{\"location\":{{\"directory\":\"{location}\"}}}}");
+        let (status, resp) = http_post_status_body(port, "/api/session", &body);
+        assert_eq!(status, 200, "create scratch session body: {resp}");
+        assert_contains(
+            &resp,
+            &format!("\"location\":{{\"directory\":\"{location}\"}}"),
+            "scratch session keeps location",
+        );
+        let project_id = extract_str_field(&resp, "projectID");
+        assert!(project_id.starts_with("scratch-"), "scratch projectID: {resp}");
+        (extract_id(&resp), resp)
+    };
+    let (first_id, first_body) = create_scratch_session(&first_location);
+    let (second_id, second_body) = create_scratch_session(&second_location);
+    let first_project = extract_str_field(&first_body, "projectID");
+    let second_project = extract_str_field(&second_body, "projectID");
+    assert_ne!(first_project, second_project, "scratch project IDs must be distinct");
+
+    let (status, projects) = http_get(port, "/api/project?archived=true");
+    assert_eq!(status, 200, "project list body: {projects}");
+    assert!(!projects.contains(&first_project), "scratch project must not be listed: {projects}");
+    assert!(!projects.contains(&second_project), "scratch project must not be listed: {projects}");
+
+    let target = temp_subdir("scratch-target");
+    let target_path = target.display().to_string();
+    let (status, body) = http_request(
+        "POST",
+        port,
+        &format!("/api/session/{first_id}/move"),
+        Some(&format!("{{\"directory\":\"{target_path}\"}}")),
+    );
+    assert_eq!(status, 204, "move scratch session body: {body}");
+
+    let mut moved_body = String::new();
+    for _ in 0..100 {
+        let (status, body) = http_get(port, &format!("/api/session/{first_id}"));
+        assert_eq!(status, 200, "GET moved scratch session body: {body}");
+        moved_body = body;
+        if moved_body.contains(&format!("\"directory\":\"{target_path}\"")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_contains(&moved_body, &format!("\"directory\":\"{target_path}\""), "moved location");
+    let moved_project = extract_str_field(&moved_body, "projectID");
+    assert!(!moved_project.starts_with("scratch-"), "moved projectID must leave scratch namespace: {moved_body}");
+
+    let (status, second) = http_get(port, &format!("/api/session/{second_id}"));
+    assert_eq!(status, 200, "GET second scratch session body: {second}");
+    assert_contains(
+        &second,
+        &format!("\"directory\":\"{second_location}\""),
+        "second scratch session unchanged",
+    );
+    assert_eq!(extract_str_field(&second, "projectID"), second_project, "second projectID unchanged");
+
+    let (status, projects) = http_get(port, "/api/project");
+    assert_eq!(status, 200, "project list after move body: {projects}");
+    let target_canonical = std::fs::canonicalize(&target)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| target_path.clone());
+    assert!(
+        projects.contains(&format!("\"canonical\":\"{target_canonical}\""))
+            || projects.contains(&format!("\"canonical\":\"{target_path}\"")),
+        "moved-to project must be listed with canonical target: {projects}"
+    );
+    let _ = std::fs::remove_dir_all(&target);
 }

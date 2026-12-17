@@ -1323,21 +1323,23 @@ pub(crate) async fn blob_delete(State(s): State<crate::AppState>, Path(id): Path
     if !valid_blob_id(&id) {
         return blob_malformed().into_response();
     }
-    match s.engine.db.get_catalog(&id) {
-        Ok(Some(_)) => {}
-        Ok(None) => return blob_not_found(&id).into_response(),
-        Err(e) => return blob_internal_error(e).into_response(),
+    // Upstream `BlobStore.remove`: the reference check and delete are one
+    // transaction. A session reference (catalog-id or media hash keying in
+    // this store) returns 409 ConflictError and leaves row/refs/bytes intact.
+    match s.engine.db.delete_catalog_if_unreferenced(&id) {
+        Ok(crate::storage::DeleteCatalogOutcome::Deleted(_)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(crate::storage::DeleteCatalogOutcome::NotFound) => blob_not_found(&id).into_response(),
+        Ok(crate::storage::DeleteCatalogOutcome::InUse) => err_status(
+            StatusCode::CONFLICT,
+            crate::types::err_body(
+                "ConflictError",
+                &format!("Blob {id} is still referenced by a session"),
+                vec![("resource", json!(id))],
+            ),
+        )
+        .into_response(),
+        Err(e) => blob_internal_error(e).into_response(),
     }
-    // `Db::delete_catalog` (one transaction) removes refs keyed by this
-    // catalog id, the catalog row, and — only when no other catalog row and
-    // no ref (bare-hash or catalog-id keyed) still names the bytes — the
-    // shared `blobs` row itself. Keeping the bytes drop inside that same
-    // transaction preserves upstream's shared-file semantics without a
-    // delete-vs-upload race on the content hash.
-    if let Err(e) = s.engine.db.delete_catalog(&id) {
-        return blob_internal_error(e).into_response();
-    }
-    StatusCode::NO_CONTENT.into_response()
 }
 
 /// Upstream `ContentHeaders.download` content-type rule: html/js/xml-ish

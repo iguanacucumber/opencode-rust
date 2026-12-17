@@ -3257,6 +3257,76 @@ pub(crate) fn seed_projects(s: &crate::AppState, guard: &mut Vec<Value>) {
     }
 }
 
+/// Resolve and persist a directory's project row (upstream `Project.resolve`,
+/// called by session create/move). Returns the project id, skipping both the
+/// implicit `global` row and projectless scratch projects (upstream
+/// `visibleProject` excludes `scratch-%`).
+pub(crate) fn register_project_directory(server_directory: &str, directory: &str) -> String {
+    let id = crate::session::project_id_for_directory(directory, server_directory);
+    if id == "global" || id.starts_with("scratch-") {
+        return id;
+    }
+    let canonical = std::fs::canonicalize(directory)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| {
+            let path = std::path::Path::new(directory);
+            if path.is_absolute() {
+                directory.to_string()
+            } else {
+                std::env::current_dir().unwrap_or_default().join(path).display().to_string()
+            }
+        });
+    let now = crate::types::now_ms();
+    let mut guard = lock_projects();
+    if let Some(existing) = guard
+        .iter_mut()
+        .find(|project| project.get("id").and_then(Value::as_str) == Some(id.as_str()))
+    {
+        if let Some(time) = existing.get_mut("time").and_then(Value::as_object_mut) {
+            time.insert("updated".to_string(), json!(now));
+        }
+    } else {
+        guard.push(json!({
+            "id": id,
+            "canonical": canonical,
+            "time": {"created": now, "updated": now},
+            "sandboxes": []
+        }));
+    }
+    id
+}
+
+/// `POST /api/experimental/location/scratch`: create a persistent
+/// projectless working directory, gated by the location's `no_project` flag.
+pub(crate) async fn location_scratch(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    if let Some(gate) = crate::loc_gate(&dir) {
+        return gate;
+    }
+    if !crate::config::feature_flag_enabled(&dir, "no_project") {
+        return err_status(
+            StatusCode::FORBIDDEN,
+            crate::types::err_body("ForbiddenError", "No project is disabled", Vec::new()),
+        );
+    }
+    match crate::session::create_scratch_location() {
+        Ok(directory) => Json(json!({"directory": directory})).into_response(),
+        Err(message) => err_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::types::err_body(
+                "ServiceUnavailableError",
+                &message,
+                vec![("service", json!("location"))],
+            ),
+        ),
+    }
+}
+
 pub(crate) fn project_not_found(id: &str) -> axum::response::Response {
     err_status(
         StatusCode::NOT_FOUND,
@@ -3271,7 +3341,18 @@ pub(crate) fn project_not_found(id: &str) -> axum::response::Response {
 pub(crate) async fn project_list(State(s): State<crate::AppState>) -> Json<Value> {
     let mut guard = lock_projects();
     seed_projects(&s, &mut guard);
-    Json(Value::Array(guard.clone()))
+    Json(Value::Array(
+        guard
+            .iter()
+            .filter(|project| {
+                !project
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.starts_with("scratch-"))
+            })
+            .cloned()
+            .collect(),
+    ))
 }
 
 pub(crate) async fn project_update(State(s): State<crate::AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {

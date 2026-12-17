@@ -314,28 +314,10 @@ async fn location(
     if let Some(g) = loc_gate(&dir) {
         return g;
     }
-    // Non-server directories get a stable project id derived from the
-    // resolved directory itself (canonical when it exists, else the
-    // absolutized path); the server directory keeps the "global" id.
-    // No other handler reads this id: session/project defaults that use
-    // "global" are independent fallbacks, not derived from this field.
-    let project_id = if dir != s.directory {
-        let canon = std::path::Path::new(&dir)
-            .canonicalize()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| {
-                let p = std::path::Path::new(&dir);
-                if p.is_absolute() {
-                    dir.clone()
-                } else {
-                    std::env::current_dir().unwrap_or_default().join(p).display().to_string()
-                }
-            });
-        let hash = crate::storage::sha256_hex(canon.as_bytes());
-        format!("proj_{}", &hash[..16])
-    } else {
-        "global".to_string()
-    };
+    // Resolve the directory through the same project identity rules used
+    // for session creation/moves (scratch UUID folders get `scratch-<uuid>`,
+    // the server directory keeps "global", other directories key by project).
+    let project_id = crate::session::project_id_for_directory(&dir, &s.directory);
     Json(json!({
         "directory": dir,
         "project": {"id":project_id,"directory":dir,"canonical":dir}

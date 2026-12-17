@@ -719,11 +719,97 @@ fn same_directory(a: &str, b: &str) -> bool {
         )
 }
 
+/// Whether `value` is a canonical lowercase/uppercase UUID version 4 string
+/// (upstream `Schema.isUUID(4)` in `Project.resolve`).
+fn is_uuid_v4(value: &str) -> bool {
+    if value.len() != 36 {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            if byte != b'-' {
+                return false;
+            }
+        } else if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    bytes[14].eq_ignore_ascii_case(&b'4') && matches!(bytes[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
+}
+
+/// Upstream `Global.data` root (`$XDG_DATA_HOME/opencode` or
+/// `~/.local/share/opencode`). Scratch locations live under its `scratch/`.
+pub(crate) fn global_data_root() -> PathBuf {
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local").join("share")
+        });
+    let absolute = if data_home.is_absolute() {
+        data_home
+    } else {
+        std::env::current_dir().unwrap_or_default().join(data_home)
+    };
+    absolute.join("opencode")
+}
+
+/// Canonical scratch root (the parent of every projectless session folder).
+pub(crate) fn scratch_root_dir() -> PathBuf {
+    canonical_or_self(&global_data_root()).join("scratch")
+}
+
+/// Project id for a projectless scratch directory (`scratch-<uuid>`), or
+/// `None` for an ordinary path. Mirrors upstream `Project.resolve`: previously
+/// created scratch sessions still resolve to their scratch project after
+/// `no_project` is turned off.
+fn scratch_project_id_for_directory(directory: &str) -> Option<String> {
+    let resolved = canonical_or_self(Path::new(directory));
+    let root = scratch_root_dir();
+    if resolved.parent() != Some(root.as_path()) {
+        return None;
+    }
+    let name = resolved.file_name()?.to_str()?;
+    is_uuid_v4(name).then(|| format!("scratch-{name}"))
+}
+
+/// Create a unique projectless scratch directory under `Global.data/scratch`
+/// with owner-only permissions and return its resolved absolute path.
+pub(crate) fn create_scratch_location() -> Result<String, String> {
+    let root = global_data_root().join("scratch");
+    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+    }
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let directory = root.join(crate::types::gen_uuid_v4());
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(&directory).map_err(|error| error.to_string())?;
+    let resolved = std::fs::canonicalize(&directory).map_err(|error| error.to_string())?;
+    resolved
+        .to_str()
+        .map(str::to_owned)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| "scratch location path is not valid UTF-8".to_string())
+}
+
 /// Project id for a root session at `directory` on a server rooted at
-/// `server_directory`: `"global"` only for the server directory itself,
-/// else `proj_<first 16 hex of sha256(project key)>` so equal origins
-/// (and linked worktrees of one checkout) share an id across clones.
-fn project_id_for_directory(directory: &str, server_directory: &str) -> String {
+/// `server_directory`: scratch UUID folders under `Global.data/scratch` get
+/// `scratch-<uuid>`; `"global"` is only for the server directory itself;
+/// else `proj_<first 16 hex of sha256(project key)>` so equal origins (and
+/// linked worktrees of one checkout) share an id across clones.
+pub(crate) fn project_id_for_directory(directory: &str, server_directory: &str) -> String {
+    if let Some(scratch) = scratch_project_id_for_directory(directory) {
+        return scratch;
+    }
     if same_directory(directory, server_directory) {
         return "global".to_string();
     }
@@ -833,7 +919,7 @@ impl Engine {
         let project_id = parent
             .as_ref()
             .and_then(|p| p.get("projectID").and_then(|v| v.as_str()).map(|s| s.to_string()))
-            .unwrap_or_else(|| project_id_for_directory(&directory, &self.directory));
+            .unwrap_or_else(|| crate::routes_misc::register_project_directory(&self.directory, &directory));
         let id = explicit_id.unwrap_or_else(|| gen_id("ses"));
         let (pid, mid) = model
             .as_ref()
@@ -2164,10 +2250,12 @@ impl Engine {
             .filter_map(|c| c.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
             .collect();
         let dest_in = dest_str.clone();
+        let project_id = crate::routes_misc::register_project_directory(&self.directory, &dest_str);
         let moved = self
             .update_info(id, move |info| {
                 info["location"] = serde_json::json!({"directory": dest_in});
                 info["directory"] = serde_json::json!(dest_in);
+                info["projectID"] = serde_json::json!(project_id);
             })
             .map_err(|e| storage_permanent_error(&e).unwrap_or_else(|| SessionError::NotFound(id.to_string())))?;
         // Source-location interactions do not follow the session: drop
