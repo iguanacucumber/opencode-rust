@@ -20,7 +20,7 @@ Config env (defaults): `OPENCODE_RUST_PORT=4096` (env wins over `--port`), `OPEN
 
 ## Status
 
-212/212 V2 spec operations registered; behavioral parity incomplete — 3 ported tests pending, 7 upstream files NOT-RUN, some upstream-runner legs shim-assisted. Details: [docs/UPSTREAM-TESTS.md](docs/UPSTREAM-TESTS.md), `scripts/official-full.sh`, [docs/PORTING.md](docs/PORTING.md).
+212/212 V2 spec operations registered; behavioral parity incomplete — 0 ported tests pending, 7 upstream files NOT-RUN, some upstream-runner legs shim-assisted. Details: [docs/UPSTREAM-TESTS.md](docs/UPSTREAM-TESTS.md), `scripts/official-full.sh`, [docs/PORTING.md](docs/PORTING.md).
 
 <!-- BENCH:START -->
 ### CI release benchmark (auto-updated)

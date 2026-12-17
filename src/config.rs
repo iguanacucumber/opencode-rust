@@ -4579,8 +4579,9 @@ mod tests {
 
     /// Round-19 managed policy layering. The crate is edition 2024 with
     /// `unsafe_code = "forbid"`, so `std::env::set_var` cannot be called
-    /// in-process. The env-override cases run as an ignored child test with
-    /// its own environment (race-free, no production test seams).
+    /// in-process. The env-override cases run a child test process with its
+    /// own environment (race-free, no production test seams); without the
+    /// child env marker it returns immediately during normal test runs.
     const LAYERING_CHILD: &str = "config::tests::policy_layering_child";
 
     struct LayeringDirs {
@@ -4613,7 +4614,7 @@ mod tests {
 
         fn run_child_with_system(&self, case: &str, system: &Path) {
             let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
-                .args(["--exact", LAYERING_CHILD, "--ignored", "--test-threads", "1"])
+                .args(["--exact", LAYERING_CHILD, "--test-threads", "1"])
                 .env("OPENCODE_RUST_SYSTEM_CONFIG_DIR", system)
                 .env("OPENCODE_RUST_GLOBAL_CONFIG_DIR", &self.global)
                 .env("R19_LAYER_CASE", case)
@@ -4637,7 +4638,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "spawned by policy/config layering tests with controlled config dirs"]
     fn policy_layering_child() {
         let Ok(case) = std::env::var("R19_LAYER_CASE") else {
             return;

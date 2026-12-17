@@ -3319,3 +3319,21 @@ pub(crate) async fn job_cancel(State(s): State<crate::AppState>, Path(id): Path<
     }
     StatusCode::NO_CONTENT.into_response()
 }
+
+#[cfg(test)]
+mod xai_voice_tests {
+    use super::*;
+
+    #[test]
+    fn xai_canonical_realtime_websocket_url_shape() {
+        assert_eq!(XAI_REALTIME_BASE_URL, "https://api.x.ai/v1");
+        assert_eq!(
+            xai_websocket_url(XAI_REALTIME_BASE_URL, "grok-voice-3.0"),
+            "wss://api.x.ai/v1/realtime?model=grok-voice-3.0"
+        );
+        assert_eq!(
+            xai_websocket_url("http://127.0.0.1:8080", "model/with space"),
+            "ws://127.0.0.1:8080/realtime?model=model%2Fwith%20space"
+        );
+    }
+}

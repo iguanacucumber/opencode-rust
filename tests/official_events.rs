@@ -2544,23 +2544,78 @@ fn session_log_failure_uses_reserved_failure_event() {
     assert_contains(&plain.body, "event: log.synced", "disarmed log terminates with log.synced");
 }
 
-/// TS-internal. Upstream `sse-failure.test.ts:51-71`: generated
-/// Effect client (`OpenCode.make`, `@opencode/client/effect`, `:60-63`)
-/// over a mock `HttpClient` (`:53-57`) wrapping the same fake
-/// `Stream.die` handler as the reserved-failure test above; asserts
-/// the received `log.synced` item (`:66`) plus `Cause.hasDies`
-/// (`:67`) with squash message `"log reader failed"` (`:69`). Rust
-/// has neither half on the wire path: the harness client is std
-/// `TcpStream` (`SseConn` above) with no Effect `Cause`/`Exit`
-/// semantics, and the Rust server never emits the reserved failure
-/// event for `session.log` (see `session_log_failure_uses_reserved_failure_event`).
-/// Missing trigger: a Rust generated-Effect client plus a server-side
-/// mid-stream defect to propagate — both are in-process Effect
-/// constructions (`sse-failure.test.ts:53-64`), not HTTP behavior.
+/// Upstream `sse-failure.test.ts:51-71`: a client reading the session log
+/// stream receives the already-emitted events first, then the server's
+/// mid-stream failure as the reserved `effect/http-api/stream/failure`
+/// SSE event carrying the `Die` Cause with the original defect message, and
+/// the stream terminates without a `log.synced` frame. The Rust harness has
+/// no generated Effect client, so this asserts the same client-visible wire
+/// contract by parsing SSE frames from the real server's one-shot failure
+/// seam; the subsequent clean read still ends in `log.synced`.
 #[test]
-#[ignore = "pending: TS-internal — generated Effect client defect propagation via mock HttpClient (sse-failure.test.ts:51-71), no Rust Effect client and no server failure event"]
 fn session_log_failure_propagates_to_client() {
-    todo!("pending: TS-internal generated client defect propagation; upstream sse-failure.test.ts:51-71")
+    let server = start_server_with_env(&[("OPENCODE_RUST_TEST_SEAMS", "1")]);
+    let created = post_json(server.port, "/api/session", "{}");
+    assert_eq!(created.status, 200, "create body: {}", created.body);
+    let session_id = field_str(&created.body, "\"id\":\"");
+
+    let armed = post_json(
+        server.port,
+        "/__rust_shim/session_log_failure",
+        &format!(r#"{{"sessionID":"{session_id}","message":"log reader failed"}}"#),
+    );
+    assert_eq!(armed.status, 200, "arm body: {}", armed.body);
+
+    let log = http_request(server.port, "GET", &format!("/api/experimental/session/{session_id}/log"), None);
+    assert_eq!(log.status, 200, "armed log status body: {}", log.body);
+    assert!(
+        log.header("content-type").unwrap_or("").contains("text/event-stream"),
+        "armed log content-type"
+    );
+
+    let mut saw_event = false;
+    let mut failure_payload: Option<serde_json::Value> = None;
+    for frame in log.body.split("\n\n").filter(|frame| !frame.trim().is_empty()) {
+        let event = frame
+            .lines()
+            .find_map(|line| line.strip_prefix("event:").map(str::trim))
+            .unwrap_or("");
+        if event == "log.synced" {
+            panic!("armed log must not emit log.synced: {}", log.body);
+        }
+        if event != "effect/http-api/stream/failure" {
+            saw_event = true;
+            continue;
+        }
+        let data = frame
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let payload: serde_json::Value = serde_json::from_str(&data).expect("failure event data JSON");
+        failure_payload = Some(payload);
+    }
+    assert!(saw_event, "client receives earlier streamed events before failure: {}", log.body);
+    let payload = failure_payload.unwrap_or_else(|| panic!("reserved failure event missing: {}", log.body));
+    let cause = payload
+        .as_array()
+        .and_then(|items| items.first())
+        .unwrap_or_else(|| panic!("failure cause shape: {payload}"));
+    assert_eq!(cause["_tag"], "Die", "client observes Die cause: {payload}");
+    assert_eq!(
+        cause["defect"]["message"], "log reader failed",
+        "client observes the server's defect message: {payload}"
+    );
+
+    let plain = http_request(server.port, "GET", &format!("/api/experimental/session/{session_id}/log"), None);
+    assert_eq!(plain.status, 200, "clean log status body: {}", plain.body);
+    assert_contains(&plain.body, "event: log.synced", "clean log delivers log.synced");
+    assert!(
+        !plain.body.contains("effect/http-api/stream/failure"),
+        "clean log has no failure frame: {}",
+        plain.body
+    );
 }
 
 /// One-shot in-test fake HTTP server (Round 21, for the flipped
@@ -4079,36 +4134,11 @@ fn voice_unavailable_and_grok_transport_errors() {
     assert_contains(&grok_rtc.body, "\"_tag\":\"InvalidRequestError\"", "grok webrtc error tag");
 }
 
-/// LIVE remainder of the former `voice_session_transports_and_errors`
-/// monolith (Round 21 split; Round 22 flipped the grok-websocket and
-/// `unavailable` legs hermetically above). What stays live-only: a
-/// real xAI key being accepted by
-/// `POST https://api.x.ai/v1/realtime/client_secrets` (entitlement /
-/// billing reality at `api.x.ai`, the grok analog of the gpt-live-1
-/// 403 facts in `docs/r17-voice.md`) and the client-side WS handshake
-/// to the returned `wss://` URL — neither is asserted by the hermetic
-/// fake-mint test. Un-ignore only for manual live smoke with a real
-/// `XAI_API_KEY` in the parent env; the canonical-base override keeps
-/// a stray parent `XAI_BASE_URL` from redirecting the mint.
-#[test]
-#[ignore = "needs-live-provider: real xAI client_secrets mint entitlement (real XAI_API_KEY accepted by https://api.x.ai/v1/realtime/client_secrets + client WS handshake to the returned wss URL are live-only; hermetic fake-mint coverage in voice_grok_session_websocket_via_fake_xai)"]
-fn voice_grok_session_live_xai_ignored() {
-    let server = start_server_inner(None, &["XAI_API_KEY"], &[("XAI_BASE_URL", "https://api.x.ai/v1")]);
-
-    let ws = post_json(
-        server.port,
-        "/api/experimental/voice/session",
-        r#"{"model":"grok-voice-3.0","transport":{"type":"websocket"}}"#,
-    );
-    assert_eq!(ws.status, 200, "voice websocket body: {}", ws.body);
-    assert_contains(
-        &ws.body,
-        "\"url\":\"wss://api.x.ai/v1/realtime?model=grok-voice-3.0\"",
-        "websocket url",
-    );
-    assert_contains(&ws.body, "\"type\":\"websocket\"", "websocket transport type");
-}
-
+/// Hermetic fake-mint coverage for grok voice transport lives in
+/// `voice_grok_session_websocket_via_fake_xai` and
+/// `voice_grok_session_websocket_via_stored_xai_credential`; the canonical
+/// xAI websocket URL shape is pinned by
+/// `routes_misc::artifact::xai_voice_tests::xai_canonical_realtime_websocket_url_shape`.
 // ================= Round 20 SSE parity (handlers/event.ts + event-feed.ts) =================
 
 /// Round 20 helper: `connect_sse` with a `Last-Event-ID` request header
