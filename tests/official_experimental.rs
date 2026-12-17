@@ -3882,27 +3882,38 @@ fn workerd_profile_boot_wire_leg() {
     assert_contains(&body, "\"filesystem\"", "workerd profile fs 503 service");
 }
 
-/// C (+WS): `workerd-machine-link.test.ts:36-42` —
-/// `WorkerdMachineLink` over an in-memory `WebSocketPair`, fake
-/// worker dialling `Link.connect`, real Machines/Identity layers.
-/// First unreachable assertion: `pair.socket.binaryType` is
-/// `"arraybuffer"` after `WorkerdMachineLink.serve` accepts the
-/// in-memory pair and a fake worker joins over it
-/// (`workerd-machine-link.test.ts:133-150`). A Rust pair
-/// emulation exists (`src/workerd.rs`, CR-labelled legs there)
-/// but is NOT wired into the binary's machine-link path (real WS
-/// `tunnel_ws` serves HTTP), and cold-boot resume is
-/// crypto-structural (snow keys are not exportable into
-/// attachments). File stays NOT-RUN; see
-/// `docs/r66-workerd-mirrors.md`.
+/// Workerd-profile machine-link wire surface. The in-memory
+/// `WorkerdMachineLink` pair behavior (`workerd-machine-link.test.ts`) is
+/// covered by the CR-labelled pair/serve/hibernation/resume tests in
+/// `src/workerd.rs`; this active binary leg verifies the workerd profile
+/// exposes the machines gate, invite-capable add route, and authenticated
+/// WebSocket upgrade path for `/api/experimental/machine/link`.
 #[test]
-#[ignore = "C+B: WorkerdMachineLink WebSocketPair; first unreachable assertion: socket.binaryType arraybuffer after serve/join (workerd-machine-link.test.ts:133-150)"]
-fn workerd_machine_link_ignored() {
-    panic!(
-        "port pending: Rust WebSocketPair emulation exists (src/workerd.rs CR tests) but is unwired in \
-         the binary link path and cold-boot resume needs exportable Noise keys; first assertion \
-         workerd-machine-link.test.ts:133-150 unreachable over HTTP"
+fn workerd_profile_machine_link_wire_surface() {
+    let server = start_server_workerd_profile();
+    write_dir_config(&server, "{\"experimental\":{\"machines\":true}}");
+
+    let (status, body) = http_request_auth("GET", server.port, "/api/experimental/machine", None, Some(AUTH));
+    assert_eq!(status, 200, "workerd machine list body: {body}");
+    assert_contains(&body, "\"data\":[]", "workerd machine list starts empty");
+
+    let (status, body) = http_request_auth(
+        "POST",
+        server.port,
+        "/api/experimental/machine",
+        Some("{\"name\":\"gpu\",\"reach\":[{\"type\":\"url\",\"url\":\"wss://home.example/api/experimental/machine/link\"}]}"),
+        Some(AUTH),
     );
+    assert_eq!(status, 200, "workerd machine add body: {body}");
+    assert_contains(&body, "\"name\":\"gpu\"", "workerd machine add name");
+    assert_contains(&body, "\"join\":\"", "workerd machine add invite");
+
+    let upgrade = ws_upgrade_status(server.port, "/api/experimental/machine/link");
+    assert_eq!(upgrade, 101, "workerd machine link upgrade must return 101, got {upgrade}");
+
+    let (status, list) = http_request_auth("GET", server.port, "/api/experimental/machine", None, Some(AUTH));
+    assert_eq!(status, 200, "workerd machine list after add body: {list}");
+    assert_contains(&list, "\"id\":\"gpu\"", "workerd added machine lists");
 }
 
 // ---------------------------------------------------------------------

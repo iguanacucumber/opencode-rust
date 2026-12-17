@@ -1774,18 +1774,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "temporary r19-m11 real-payload parity probe"]
-    fn tmp_real_models_dev_payload_parity() {
-        let bytes = std::fs::read("/tmp/opencode/models-dev-r19m11.json").expect("fixture");
-        let value: Value = serde_json::from_slice(&bytes).expect("value parse");
-        let value_models = parse_models_dev(&value);
-        let streamed = parse_models_dev_bytes(&bytes).expect("streaming parse");
-        assert_eq!(streamed.len(), value_models.len());
-        assert_eq!(streamed, value_models);
-        eprintln!("real payload parity: {} models", streamed.len());
-    }
-
-    #[test]
     fn parse_models_dev_maps_both_providers_only() {
         let v = json!({
             "opencode-go": {
