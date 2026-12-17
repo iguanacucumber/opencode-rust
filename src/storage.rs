@@ -2104,6 +2104,17 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Whether a pending (unconsumed) inbox item with `id` exists in any session.
+    pub fn inbox_pending(&self, id: &str) -> anyhow::Result<bool> {
+        let c = self.conn.lock().unwrap();
+        let found: i64 = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbox_items WHERE id = ?1 AND COALESCE(consumed, 0) = 0)",
+            [id],
+            |row| row.get(0),
+        )?;
+        Ok(found != 0)
+    }
+
     /// Delete pending inbox rows enqueued at/after `seq` (revert commit).
     pub fn delete_inbox_from_seq(&self, session_id: &str, seq: i64) -> anyhow::Result<()> {
         let c = self.conn.lock().unwrap();

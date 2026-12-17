@@ -247,6 +247,34 @@ fn tool_parts(messages: &Value) -> Vec<Value> {
     out
 }
 
+fn wait_for_text(port: u16, session_id: &str, needle: &str, context: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let current = messages(port, session_id);
+        if current.to_string().contains(needle) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {context}; messages: {current}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn wait_for_tool_part(port: u16, session_id: &str, name: &str, status: &str, context: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let current = messages(port, session_id);
+        let parts = tool_parts(&current);
+        if let Some(part) = parts
+            .iter()
+            .find(|part| part["name"] == name && part["state"]["status"] == status)
+        {
+            return part.clone();
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {context}; messages: {current}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
 fn wait_for_automation(port: u16, id: &str, predicate: impl Fn(&Value) -> bool, context: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -363,6 +391,66 @@ fn start_mock_provider(responses: Vec<Vec<String>>) -> MockProvider {
     MockProvider {
         base_url: format!("http://{HOST}:{port}"),
         requests,
+    }
+}
+
+struct DynamicProvider {
+    base_url: String,
+    requests: Arc<Mutex<Vec<String>>>,
+    queue: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+impl DynamicProvider {
+    fn bodies(&self) -> Vec<String> {
+        self.requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    fn push(&self, responses: Vec<Vec<String>>) {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(responses);
+    }
+}
+
+fn start_dynamic_provider() -> DynamicProvider {
+    let listener = TcpListener::bind((HOST, 0)).expect("bind dynamic mock provider");
+    let port = listener.local_addr().expect("dynamic mock addr").port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let queue: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = requests.clone();
+    let pending = queue.clone();
+    std::thread::spawn(move || {
+        for _ in 0..64 {
+            let Ok((mut stream, _)) = listener.accept() else { continue };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let Some(body) = pm_read_body(&mut stream) else { continue };
+            sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(body);
+            let parts = {
+                let mut queue = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if queue.is_empty() {
+                    None
+                } else {
+                    Some(queue.remove(0))
+                }
+            }
+            .unwrap_or_else(|| pm_stop_chunks("fallback"));
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            for part in &parts {
+                if pm_write_chunk(&mut stream, part.as_bytes()).is_err() {
+                    break;
+                }
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+            let _ = stream.flush();
+        }
+    });
+    DynamicProvider {
+        base_url: format!("http://{HOST}:{port}"),
+        requests,
+        queue,
     }
 }
 
@@ -643,12 +731,16 @@ fn handle_mcp_connection(mut stream: TcpStream, state: Arc<Mutex<MockMcpState>>)
 }
 
 fn provider_config(provider: &MockProvider, mcp_url: &str, extra: Value) -> Value {
+    provider_config_url(&provider.base_url, mcp_url, extra)
+}
+
+fn provider_config_url(base_url: &str, mcp_url: &str, extra: Value) -> Value {
     let mut config = json!({
         "providers": {
             "mock": {
                 "name": "Mock SSE Provider",
                 "package": "aisdk:@ai-sdk/openai-compatible",
-                "settings": {"baseURL": provider.base_url, "apiKey": "test-key", "fetchModels": false},
+                "settings": {"baseURL": base_url, "apiKey": "test-key", "fetchModels": false},
                 "models": {"mock-1": {"name": "Mock 1"}}
             }
         },
@@ -1026,6 +1118,33 @@ fn event_watch_pause_resume_dedups_seen_ids_and_permission_deny() {
     );
     assert_eq!(row["lastOutcome"], "failed", "terminated outcome: {row}");
     assert_eq!(row["runCount"], 2, "terminated run count unchanged: {row}");
+
+    // Pausing a failed watch sends a synthetic notice to its creating session.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let notice = loop {
+        let current = messages(server.port, &session_id);
+        if let Some(message) = current["data"].as_array().and_then(|items| {
+            items.iter().find(|message| {
+                message["type"] == "synthetic"
+                    && message["description"] == "Automation \"Watch pause\" paused"
+                    && message.pointer("/metadata/automation/id") == Some(&json!(automation_id))
+            })
+        }) {
+            break message.clone();
+        }
+        assert!(Instant::now() < deadline, "pause notice missing: {current}");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    assert_eq!(
+        notice["text"],
+        format!("Automation \"Watch pause\" ({automation_id}) paused: revoked"),
+        "pause notice text: {notice}"
+    );
+    assert_eq!(
+        notice["metadata"],
+        json!({"automation": {"id": automation_id, "name": "Watch pause"}}),
+        "pause notice metadata: {notice}"
+    );
 }
 
 
@@ -1104,6 +1223,273 @@ return { state: "should-not-commit", done: true, send: { prompt: "blocked", to: 
     );
 }
 
+
+#[test]
+fn tool_trigger_updates_switch_timer_event_and_reconcile() {
+    let mock = MockMcp::start();
+    let provider = start_dynamic_provider();
+    let server = start_server(&provider_config_url(&provider.base_url, &mock.url, json!({})));
+    let session_id = create_session(server.port, json!({}));
+
+    let (status, body) = http_request(
+        server.port,
+        "POST",
+        "/api/experimental/automation",
+        Some(&json!({
+            "sessionID": session_id,
+            "name": "switch",
+            "trigger": {"type": "every", "every": "1 hour"},
+            "action": {"type": "prompt", "prompt": "poll"}
+        })
+        .to_string()),
+    );
+    assert_eq!(status, 200, "timer automation create body: {body}");
+    let created: Value = serde_json::from_str(&body).expect("automation create json");
+    let automation_id = created["data"]["id"].as_str().expect("automation id").to_owned();
+
+    // Timer -> event through the owning session's automation_update tool.
+    let update_event = json!({
+        "id": automation_id,
+        "trigger": {"type": "event", "server": "jobs", "event": "job.finished", "args": {"build": 7}}
+    });
+    provider.push(vec![
+        pm_tool_call_chunks("call_switch_event", "automation_update", &update_event.to_string()),
+        pm_stop_chunks("Timer switched to event"),
+    ]);
+    post_prompt(server.port, &session_id, "switch timer to event");
+    wait_for_text(server.port, &session_id, "Timer switched to event", "timer to event update");
+    let current = messages(server.port, &session_id);
+    let parts = tool_parts(&current);
+    let part = parts
+        .iter()
+        .rev()
+        .find(|part| part["name"] == "automation_update")
+        .expect("automation_update tool part");
+    assert_eq!(part["state"]["status"], "completed", "trigger switch tool result: {part}");
+    let updated: Value = serde_json::from_str(
+        part.pointer("/state/content/0/text").and_then(Value::as_str).unwrap_or(""),
+    )
+    .expect("automation update tool json");
+    assert_eq!(updated["trigger"]["type"], "event", "tool result trigger: {updated}");
+    assert!(updated.get("nextDueAt").is_none(), "event watch has no nextDueAt: {updated}");
+
+    // Reconciliation opens one MCP watch for the new event trigger.
+    let stream_id = mock.wait_stream(1, Duration::from_secs(10))[0];
+    let params = mock.stream_params(stream_id);
+    assert_eq!(params["name"], "job.finished", "watch stream params: {params}");
+    assert_eq!(params["arguments"], json!({"build": 7}), "watch stream args: {params}");
+    assert!(params.get("cursor").is_none(), "new watch starts without cursor: {params}");
+    let watch = wait_for_automation(
+        server.port,
+        &automation_id,
+        |row| row["status"] == "active" && row["trigger"]["type"] == "event" && row.get("nextDueAt").is_none(),
+        "timer switched to active event watch",
+    );
+    assert!(!watch.to_string().contains("_eventPosition"), "watch position stays internal: {watch}");
+
+    mock.event(stream_id, "e1", "pending", Some("c1"));
+    let fired = wait_for_automation(
+        server.port,
+        &automation_id,
+        |row| row["runCount"] == 1 && row["lastOutcome"] == "fired",
+        "event watch fired after trigger update",
+    );
+    assert_eq!(fired["lastOutput"], format!("Prompted {session_id}"), "fired summary: {fired}");
+    wait_for_text(server.port, &session_id, "fallback", "event handoff wake response");
+
+    // Event -> timer through the owning session closes the watch and schedules normally.
+    let update_timer = json!({
+        "id": automation_id,
+        "trigger": {"type": "every", "every": "2 hours"}
+    });
+    provider.push(vec![
+        pm_tool_call_chunks("call_switch_timer", "automation_update", &update_timer.to_string()),
+        pm_stop_chunks("Event switched to timer"),
+    ]);
+    post_prompt(server.port, &session_id, "switch event to timer");
+    wait_for_text(server.port, &session_id, "Event switched to timer", "event to timer update");
+    let current = messages(server.port, &session_id);
+    let parts = tool_parts(&current);
+    let part = parts
+        .iter()
+        .rev()
+        .find(|part| part["name"] == "automation_update")
+        .expect("automation_update tool part");
+    let updated: Value = serde_json::from_str(
+        part.pointer("/state/content/0/text").and_then(Value::as_str).unwrap_or(""),
+    )
+    .expect("automation update tool json");
+    assert_eq!(updated["trigger"]["type"], "every", "timer trigger stored: {updated}");
+    assert!(updated.get("nextDueAt").and_then(Value::as_i64).is_some(), "timer scheduled: {updated}");
+    let timer = wait_for_automation(
+        server.port,
+        &automation_id,
+        |row| row["trigger"]["type"] == "every" && row.get("nextDueAt").is_some(),
+        "event switched to active timer",
+    );
+    assert_eq!(timer["status"], "active", "timer status: {timer}");
+    assert_eq!(timer["runCount"], 1, "run count preserved across trigger edits: {timer}");
+    std::thread::sleep(Duration::from_millis(350));
+    let stream_opens = mock
+        .requests()
+        .iter()
+        .filter(|request| request.get("method").and_then(Value::as_str) == Some("events/stream"))
+        .count();
+    assert_eq!(stream_opens, 1, "switching to a timer must not open another watch stream");
+
+    // Another session cannot switch this automation back to an event watch.
+    let other_session = create_session(server.port, json!({}));
+    provider.push(vec![
+        pm_tool_call_chunks(
+            "call_hijack",
+            "automation_update",
+            &json!({
+                "id": automation_id,
+                "trigger": {"type": "event", "server": "jobs", "event": "job.finished", "args": {"build": 8}}
+            })
+            .to_string(),
+        ),
+        pm_stop_chunks("Hijack finished"),
+    ]);
+    post_prompt(server.port, &other_session, "hijack automation");
+    wait_for_text(server.port, &other_session, "Hijack finished", "unauthorized update response");
+    let other_messages = messages(server.port, &other_session);
+    let other_parts = tool_parts(&other_messages);
+    let hijack = other_parts
+        .iter()
+        .rev()
+        .find(|part| part["name"] == "automation_update")
+        .expect("hijack automation_update tool part");
+    assert_eq!(hijack["state"]["status"], "error", "hijack update rejected: {hijack}");
+    assert!(
+        hijack.to_string().contains(&format!(
+            "Update this automation from its owning session ({session_id})"
+        )),
+        "hijack error message: {hijack}"
+    );
+    let after = wait_for_automation(
+        server.port,
+        &automation_id,
+        |row| row["trigger"]["type"] == "every",
+        "automation kept its timer after rejected update",
+    );
+    assert_eq!(after["status"], "active", "rejected update left timer active: {after}");
+}
+
+#[test]
+fn staged_revert_keeps_unconsumed_prompt_and_coalesces_manual_run() {
+    let mock = MockMcp::start();
+    let provider = start_mock_provider(vec![]);
+    let server = start_server(&provider_config(&provider, &mock.url, json!({})));
+    let session_id = create_session(server.port, json!({}));
+
+    // Seed a message, then stage a revert at it. Synthetic admissions stay
+    // pending and do not wake the reverted session.
+    let (status, body) = http_request(
+        server.port,
+        "POST",
+        &format!("/api/session/{session_id}/synthetic"),
+        Some(r#"{"text":"boundary","resume":false}"#),
+    );
+    assert_eq!(status, 200, "seed synthetic body: {body}");
+    let transcript = messages(server.port, &session_id);
+    let boundary_id = transcript["data"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|message| message["type"] == "synthetic" && message["text"] == "boundary")
+        })
+        .and_then(|message| message["id"].as_str())
+        .expect("boundary synthetic id")
+        .to_owned();
+    let (status, body) = http_request(
+        server.port,
+        "POST",
+        &format!("/api/session/{session_id}/revert/stage"),
+        Some(&json!({"messageID": boundary_id}).to_string()),
+    );
+    assert_eq!(status, 200, "stage revert body: {body}");
+
+    let (status, body) = http_request(
+        server.port,
+        "POST",
+        "/api/experimental/automation",
+        Some(&json!({
+            "sessionID": session_id,
+            "name": "poll",
+            "trigger": {"type": "every", "every": "1 hour"},
+            "action": {"type": "prompt", "prompt": "poll"}
+        })
+        .to_string()),
+    );
+    assert_eq!(status, 200, "poll automation create body: {body}");
+    let created: Value = serde_json::from_str(&body).expect("automation create json");
+    let automation_id = created["data"]["id"].as_str().expect("automation id").to_owned();
+    let next_due = created["data"]["nextDueAt"].as_i64().expect("initial nextDueAt");
+
+    let run_once = |expected_run: i64, expected_outcome: &str| {
+        let (status, body) = http_request(
+            server.port,
+            "POST",
+            &format!("/api/experimental/automation/{automation_id}/run"),
+            Some(""),
+        );
+        assert_eq!(status, 200, "automation manual run body: {body}");
+        let parsed: Value = serde_json::from_str(&body).expect("automation run json");
+        let row = parsed["data"].clone();
+        assert_eq!(row["runCount"], expected_run, "run count after manual run: {row}");
+        assert_eq!(row["lastOutcome"], expected_outcome, "outcome after manual run: {row}");
+        assert_eq!(
+            row["lastOutput"],
+            format!("Prompted {session_id}"),
+            "last output after manual run: {row}"
+        );
+        assert!(row.get("lastMessageID").is_none(), "internal last message id hidden: {row}");
+        assert_eq!(row["nextDueAt"], next_due, "manual run keeps schedule: {row}");
+        row
+    };
+
+    run_once(1, "fired");
+    let message_id = format!("msg_{automation_id}_1");
+    let transcript = messages(server.port, &session_id);
+    let synthetic = transcript["data"]
+        .as_array()
+        .and_then(|items| items.iter().find(|message| message["id"] == message_id))
+        .unwrap_or_else(|| panic!("first prompt synthetic missing: {transcript}"));
+    assert_eq!(synthetic["type"], "synthetic", "handoff type: {synthetic}");
+    assert_eq!(synthetic["description"], "Automation \"poll\"", "handoff description: {synthetic}");
+    let (status, inbox) = http_request(server.port, "GET", &format!("/api/session/{session_id}/inbox"), None);
+    assert_eq!(status, 200, "inbox body: {inbox}");
+    assert!(inbox.contains(&message_id), "handoff stays pending behind staged revert: {inbox}");
+    assert!(
+        provider.bodies().is_empty(),
+        "staged revert must not wake the session: {:?}",
+        provider.bodies()
+    );
+
+    // The second manual run skips admitting another prompt because the first
+    // handoff is still unconsumed; run count stays one and the output is kept.
+    run_once(1, "skipped");
+    let transcript = messages(server.port, &session_id);
+    let occurrences = transcript
+        .to_string()
+        .matches(&format!("\"id\":\"{message_id}\""))
+        .count();
+    assert_eq!(occurrences, 1, "no second prompt admitted: {transcript}");
+    assert!(
+        !transcript.to_string().contains(&format!("msg_{automation_id}_2")),
+        "coalesced run must not mint run 2: {transcript}"
+    );
+    let (status, inbox) = http_request(server.port, "GET", &format!("/api/session/{session_id}/inbox"), None);
+    assert_eq!(status, 200, "inbox after coalesce body: {inbox}");
+    assert!(inbox.contains(&message_id), "unconsumed handoff remains pending: {inbox}");
+    assert!(
+        provider.bodies().is_empty(),
+        "coalesced skip must not start a model request: {:?}",
+        provider.bodies()
+    );
+}
 
 const LOCAL_EVENTS_PY: &str = r#"import json, sys
 def send(obj):
