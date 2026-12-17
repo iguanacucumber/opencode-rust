@@ -1886,6 +1886,8 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/generate/image", post(generate_image_handler))
         .route("/api/experimental/generate/video", post(generate_video_create))
         .route("/api/experimental/generate/video/{id}", get(generate_video_get))
+        .route("/api/experimental/generate/transcription", post(generate_transcription_handler))
+        .route("/api/experimental/generate/speech", post(generate_speech_handler))
         .route("/api/experimental/generate/decisions", post(generate_decisions_handler))
         .route("/api/experimental/location/scratch", post(location_scratch))
         .route("/api/experimental/config", patch(config_patch))

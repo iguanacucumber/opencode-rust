@@ -1,4 +1,7 @@
-use crate::types::{BoxStream, ChatMessage, ModelInfo, Provider, StreamEvent, ToolDef};
+use crate::types::{
+    BoxStream, ChatMessage, ModelInfo, Provider, SpeechInput, StreamEvent, ToolDef, TranscriptionInput,
+    TranscriptionOutput,
+};
 use anyhow::Context;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -693,6 +696,40 @@ fn multipart_file_name(file_name: &str) -> String {
         .collect()
 }
 
+/// Shared transcription multipart body: file part (`audio.<ext>`), then the
+/// ordered form fields (model, language/prompt, timestamp options).
+#[must_use]
+pub(crate) fn build_transcription_multipart_fields(
+    file_name: &str,
+    mime: &str,
+    audio: &[u8],
+    fields: &[(String, String)],
+    boundary: &str,
+) -> Vec<u8> {
+    let file_name = multipart_file_name(file_name);
+    let content_type = if mime.trim().is_empty() {
+        audio_content_type(&file_name)
+    } else {
+        mime
+    };
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!("Content-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\n").as_bytes(),
+    );
+    body.extend_from_slice(format!("Content-Type: {content_type}\r\n\r\n").as_bytes());
+    body.extend_from_slice(audio);
+    body.extend_from_slice(b"\r\n");
+    for (name, value) in fields {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes());
+        body.extend_from_slice(value.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
 /// Pure: hand-built `multipart/form-data` body for a transcription
 /// request — a `file` part carrying `audio` under `file_name`
 /// (sanitised via [`multipart_file_name`]), then a `model` part.
@@ -702,25 +739,23 @@ fn multipart_file_name(file_name: &str) -> String {
 #[must_use]
 #[allow(dead_code)]
 pub fn build_transcription_multipart(model: &str, file_name: &str, audio: &[u8], boundary: &str) -> Vec<u8> {
-    let file_name = multipart_file_name(file_name);
-    let mut body = Vec::new();
-    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-    body.extend_from_slice(format!("Content-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\n").as_bytes());
-    body.extend_from_slice(format!("Content-Type: {}\r\n\r\n", audio_content_type(&file_name)).as_bytes());
-    body.extend_from_slice(audio);
-    body.extend_from_slice(b"\r\n");
-    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-    body.extend_from_slice(b"Content-Disposition: form-data; name=\"model\"\r\n\r\n");
-    body.extend_from_slice(model.as_bytes());
-    body.extend_from_slice(b"\r\n");
-    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-    body
+    build_transcription_multipart_fields(
+        file_name,
+        "",
+        audio,
+        &[("model".to_string(), model.to_string())],
+        boundary,
+    )
 }
 
 /// Boundary for a hand-built multipart body: process id, wall-clock
 /// nanoseconds and a per-process counter keep successive bodies (and
 /// other processes) from colliding with the file contents.
 #[allow(dead_code)]
+pub(crate) fn transcription_boundary() -> String {
+    multipart_boundary()
+}
+
 fn multipart_boundary() -> String {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1068,6 +1103,56 @@ impl GoProvider {
         Ok(bytes.to_vec())
     }
 
+    /// Transcription with the full request options (language, prompt,
+    /// timestamp granularity); returns the normalized provider result.
+    pub async fn transcribe_input(&self, model: &str, input: &TranscriptionInput) -> anyhow::Result<TranscriptionOutput> {
+        self.ensure_api_key()?;
+        let (content_type, body) = crate::providers::transcription_form_payload(model, input)?;
+        let mut headers = self.request_headers();
+        push_header(&mut headers, "Content-Type", &content_type);
+        let url = format!("{}{}", inference_root(&self.base_url), OPENAI_TRANSCRIPTIONS_PATH);
+        let response = self
+            .checked_response(|| apply_headers(self.client.post(&url), &headers).body(body.clone()), "transcribe")
+            .await?;
+        let value: Value = response
+            .json()
+            .await
+            .context("opencode-go transcribe response was not valid JSON")?;
+        crate::providers::parse_transcription_output(&value).map_err(|message| anyhow::anyhow!(message))
+    }
+
+    /// Speech synthesis with the full request options; returns raw audio bytes.
+    pub async fn speech_input(&self, model: &str, input: &SpeechInput) -> anyhow::Result<Vec<u8>> {
+        self.ensure_api_key()?;
+        let mut body = Map::new();
+        body.insert("model".to_owned(), Value::String(model.to_owned()));
+        body.insert("input".to_owned(), Value::String(input.text.clone()));
+        if let Some(voice) = input.voice.as_deref().filter(|value| !value.is_empty()) {
+            body.insert("voice".to_owned(), Value::String(voice.to_owned()));
+        }
+        if let Some(format) = input.format.as_deref().filter(|value| !value.is_empty()) {
+            body.insert("response_format".to_owned(), Value::String(format.to_owned()));
+        }
+        if let Some(speed) = input.speed {
+            body.insert("speed".to_owned(), json!(speed));
+        }
+        if let Some(language) = input.language.as_deref().filter(|value| !value.is_empty()) {
+            body.insert("language".to_owned(), Value::String(language.to_owned()));
+        }
+        if let Some(instructions) = input.instructions.as_deref().filter(|value| !value.is_empty()) {
+            body.insert("instructions".to_owned(), Value::String(instructions.to_owned()));
+        }
+        let url = format!("{}{}", inference_root(&self.base_url), OPENAI_SPEECH_PATH);
+        let response = self
+            .checked_response(
+                || apply_headers(self.client.post(&url), &self.request_headers()).json(&Value::Object(body.clone())),
+                "speech",
+            )
+            .await?;
+        let bytes = response.bytes().await.context("opencode-go speech response body read failed")?;
+        Ok(bytes.to_vec())
+    }
+
     /// `POST {root}/systemone/v1/systemone`, where `{root}` is
     /// [`inference_root`] of the configured `base_url`, with a JSON
     /// body of `model`, `state` and `questions` (see
@@ -1150,6 +1235,22 @@ impl GoProvider {
 impl Provider for GoProvider {
     fn id(&self) -> &str {
         "opencode-go"
+    }
+
+    fn transcribe<'a>(
+        &'a self,
+        model: &'a ModelInfo,
+        input: TranscriptionInput,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<TranscriptionOutput>> + Send + 'a>> {
+        Box::pin(async move { self.transcribe_input(&model.model_id, &input).await })
+    }
+
+    fn speech<'a>(
+        &'a self,
+        model: &'a ModelInfo,
+        input: SpeechInput,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<u8>>> + Send + 'a>> {
+        Box::pin(async move { self.speech_input(&model.model_id, &input).await })
     }
 
     fn stream_chat<'a>(
