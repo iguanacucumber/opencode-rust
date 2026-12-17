@@ -5311,7 +5311,8 @@ async fn execute_automation_or_events_tool(
             Ok(crate::routes_misc::automation_info(&entry).to_string())
         }
         "automation_update" => {
-            let value = crate::routes_misc::automation_tool_update(engine, &invocation.session_id, args).await?;
+            let value =
+                crate::routes_misc::automation_tool_update(engine, &invocation.session_id, args, &invocation).await?;
             Ok(value.to_string())
         }
         "automation_list" => {

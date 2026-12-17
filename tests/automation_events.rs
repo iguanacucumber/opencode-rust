@@ -788,6 +788,37 @@ fn session_tools_list_events_and_watch_prompt_action() {
         std::thread::sleep(Duration::from_millis(30));
     }
 
+    // The event handoff is stored as a synthetic message with source metadata.
+    let transcript = messages(server.port, &session_id);
+    let synthetic = transcript["data"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|message| message["id"] == format!("msg_{automation_id}_1"))
+        })
+        .unwrap_or_else(|| panic!("event synthetic message missing: {transcript}"));
+    assert_eq!(synthetic["type"], "synthetic", "handoff message type: {synthetic}");
+    assert_eq!(
+        synthetic["description"], "Automation \"Watch build\" · jobs/job.finished",
+        "handoff description: {synthetic}"
+    );
+    assert_eq!(synthetic["metadata"]["source"], "automation", "handoff metadata: {synthetic}");
+    assert_eq!(
+        synthetic["metadata"]["automation"],
+        json!({
+            "id": automation_id,
+            "name": "Watch build",
+            "run": 1,
+            "dueAt": synthetic["metadata"]["automation"]["dueAt"],
+            "late": false,
+            "trigger": "event",
+            "server": "jobs",
+            "event": "job.finished"
+        }),
+        "handoff automation metadata: {synthetic}"
+    );
+
     // Oversized rendered event prompt is skipped and still advances the cursor.
     mock.event(stream_id, "big", &"x".repeat(33 * 1024), Some("c2"));
     let skipped = wait_for_automation(
