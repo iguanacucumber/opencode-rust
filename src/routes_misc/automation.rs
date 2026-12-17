@@ -80,6 +80,30 @@ pub(crate) fn session_lookup(engine: &crate::session::Engine, id: &str) -> Optio
     engine.get(id).or_else(|| engine.db.get_session(id).ok().flatten())
 }
 
+fn session_workspace_id(info: &Value) -> Option<&str> {
+    info.pointer("/location/workspaceID")
+        .and_then(Value::as_str)
+        .filter(|workspace_id| !workspace_id.is_empty())
+}
+
+/// Upstream `CodeModeAgents.isClosedWorker`: only a marker whose `childID`
+/// matches the session and whose `closed` flag is explicitly true counts.
+fn session_is_closed_worker(info: &Value) -> bool {
+    let Some(session_id) = info.get("id").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(marker) = info.pointer("/metadata/codemodeAgent").and_then(Value::as_object) else {
+        return false;
+    };
+    marker.get("childID").and_then(Value::as_str) == Some(session_id)
+        && matches!(marker.get("structured"), Some(Value::Bool(_)))
+        && marker.get("closed").and_then(Value::as_bool) == Some(true)
+}
+
+fn session_project_id(info: &Value) -> Option<&str> {
+    info.get("projectID").and_then(Value::as_str)
+}
+
 fn session_has_staged_revert(engine: &crate::session::Engine, id: &str) -> bool {
     session_lookup(engine, id)
         .and_then(|info| info.get("revert").cloned())
@@ -1260,6 +1284,44 @@ pub(crate) async fn execute_automation(
             automation_apply_advance(&id, snapshot, now, manual, done);
         }
     };
+    let unexpected_failure = |reason: &str| {
+        let reason = cap_output_bytes(reason, 32 * 1024);
+        if event.is_some() {
+            let mut settled = false;
+            automation_store_update(&id, |obj| {
+                if obj.get("status").and_then(Value::as_str) == Some("done")
+                    || obj.get("runCount").and_then(Value::as_i64).unwrap_or(0) != snapshot_run_count
+                {
+                    return;
+                }
+                obj.insert("lastOutcome".to_string(), json!("failed"));
+                obj.insert("lastOutput".to_string(), json!(reason.clone()));
+                settled = true;
+            });
+            if settled {
+                apply_advance(false);
+            }
+        } else if manual {
+            automation_note_failure(&id, snapshot_run_count, now, &reason, None);
+        } else {
+            automation_note_failure(
+                &id,
+                snapshot_run_count,
+                now,
+                &reason,
+                Some(AUTOMATION_FAILED_RETRY_MS),
+            );
+        }
+    };
+    let run_directory = snapshot
+        .get("directory")
+        .and_then(Value::as_str)
+        .unwrap_or(&s.directory)
+        .to_owned();
+    if !run_directory.is_empty() && !std::path::Path::new(&run_directory).is_dir() {
+        pause_with(&format!("Directory no longer exists: {run_directory}"));
+        return;
+    }
     match atype.as_str() {
         "prompt" => {
             let base_prompt = action.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_owned();
@@ -1288,9 +1350,21 @@ pub(crate) async fn execute_automation(
             let message_id = format!("msg_{}_{}", id, runs);
             let mut subagent_job: Option<(String, Value)> = None;
             let to = action.get("to").cloned().unwrap_or(json!({}));
+            let record_project = snapshot.get("projectID").and_then(Value::as_str);
             let (target_id, summary) = if let Some(sess) = to.get("session").and_then(|v| v.as_str()) {
-                if !session_exists(s, sess) {
+                let Some(target_info) = session_lookup(&s.engine, sess) else {
                     pause_with(&format!("Target session {sess} no longer exists"));
+                    return;
+                };
+                if let (Some(record_project), Some(target_project)) =
+                    (record_project, session_project_id(&target_info))
+                    && record_project != target_project
+                {
+                    pause_with(&format!("Target session {sess} moved to another project"));
+                    return;
+                }
+                if session_is_closed_worker(&target_info) {
+                    unexpected_failure(&format!("Session is closed and read-only: {sess}"));
                     return;
                 }
                 (sess.to_owned(), format!("Prompted {sess}"))
@@ -1303,6 +1377,13 @@ pub(crate) async fn execute_automation(
                     pause_with("The session that created this automation no longer exists");
                     return;
                 };
+                if let (Some(record_project), Some(owner_project)) =
+                    (record_project, session_project_id(&owner_info))
+                    && record_project != owner_project
+                {
+                    pause_with("The session that created this automation moved to another project");
+                    return;
+                }
                 let directory = snapshot.get("directory").and_then(Value::as_str).unwrap_or(&s.directory);
                 if let Err(reason) =
                     validate_subagent_target(directory, Some(&owner_info), subagent, to.get("model").and_then(Value::as_str))
@@ -1330,6 +1411,10 @@ pub(crate) async fn execute_automation(
                 match created {
                     Ok(info) => {
                         let child = info.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                        if session_is_closed_worker(&info) {
+                            unexpected_failure(&format!("Session is closed and read-only: {child}"));
+                            return;
+                        }
                         subagent_job = Some((owner, info));
                         (child.clone(), format!("Started subagent {child}"))
                     }
@@ -1368,34 +1453,7 @@ pub(crate) async fn execute_automation(
                 return;
             }
             if let Err(error) = admit_automation_handoff(s, &target_id, &message_id, &prompt, &description, &metadata) {
-                let reason = format!("Failed to admit automation prompt: {error}");
-                if event.is_some() {
-                    let reason = cap_output_bytes(&reason, 32 * 1024);
-                    let mut settled = false;
-                    automation_store_update(&id, |obj| {
-                        if obj.get("status").and_then(Value::as_str) == Some("done")
-                            || obj.get("runCount").and_then(Value::as_i64).unwrap_or(0) != snapshot_run_count
-                        {
-                            return;
-                        }
-                        obj.insert("lastOutcome".to_string(), json!("failed"));
-                        obj.insert("lastOutput".to_string(), json!(reason.clone()));
-                        settled = true;
-                    });
-                    if settled {
-                        apply_advance(false);
-                    }
-                } else if manual {
-                    automation_note_failure(&id, snapshot_run_count, now, &reason, None);
-                } else {
-                    automation_note_failure(
-                        &id,
-                        snapshot_run_count,
-                        now,
-                        &reason,
-                        Some(AUTOMATION_FAILED_RETRY_MS),
-                    );
-                }
+                unexpected_failure(&format!("Failed to admit automation prompt: {error}"));
                 return;
             }
             if let Some((owner, info)) = subagent_job {
@@ -1415,8 +1473,12 @@ pub(crate) async fn execute_automation(
                 pause_with("A shell action needs a session");
                 return;
             };
-            if !session_exists(s, &owner) {
+            let Some(owner_info) = session_lookup(&s.engine, &owner) else {
                 pause_with("The session that authorized this command no longer exists");
+                return;
+            };
+            if session_workspace_id(&owner_info).is_some() {
+                pause_with("The session that authorized this command runs in a workspace environment");
                 return;
             }
             let command = action.get("command").and_then(|v| v.as_str()).unwrap_or("").to_owned();
@@ -1498,8 +1560,19 @@ pub(crate) async fn execute_automation(
                 pause_with("The session that authorized this automation's tools no longer exists");
                 return;
             };
-            if !session_exists(s, &owner) {
+            let Some(owner_info) = session_lookup(&s.engine, &owner) else {
                 pause_with("The session that authorized this automation's tools no longer exists");
+                return;
+            };
+            if let (Some(record_project), Some(owner_project)) =
+                (snapshot.get("projectID").and_then(Value::as_str), session_project_id(&owner_info))
+                && record_project != owner_project
+            {
+                pause_with("The session that authorized this automation's tools moved to another project");
+                return;
+            }
+            if session_workspace_id(&owner_info).is_some() {
+                pause_with("The session that authorized this automation's tools runs in a workspace environment");
                 return;
             }
             let runs = snapshot.get("runCount").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
@@ -1775,7 +1848,18 @@ fn event_watch_authorization_error(state: &crate::AppState, entry: &Value, serve
         return Some("The session that authorized this watch moved or was deleted".to_string());
     };
     let directory = entry.get("directory").and_then(Value::as_str).unwrap_or("");
-    if session_directory(&owner).as_deref() != Some(directory) {
+    let project_moved = match (
+        entry.get("projectID").and_then(Value::as_str),
+        session_project_id(&owner),
+    ) {
+        (Some(record_project), Some(owner_project)) => record_project != owner_project,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if session_directory(&owner).as_deref() != Some(directory)
+        || project_moved
+        || session_workspace_id(&owner).is_some()
+    {
         return Some("The session that authorized this watch moved or was deleted".to_string());
     }
     let expected_agent = entry.pointer("/_eventPosition/agent").and_then(Value::as_str).unwrap_or("");
@@ -1823,6 +1907,16 @@ fn event_watch_fresh_state(state: &crate::AppState, id: &str, server: &str, dire
     let now = crate::types::now_ms();
     if entry.get("expires").and_then(Value::as_i64).is_some_and(|expires| now >= expires) {
         expire_watch(id, now);
+        persist_automation_by_id(&state.engine.db, id);
+        return Err("stopped");
+    }
+    if !directory.is_empty() && !std::path::Path::new(directory).is_dir() {
+        pause_watch_with(
+            Some(state),
+            id,
+            now,
+            &format!("Directory no longer exists: {directory}"),
+        );
         persist_automation_by_id(&state.engine.db, id);
         return Err("stopped");
     }
@@ -2829,6 +2923,11 @@ pub(crate) async fn create_automation_internal(
             None => return Err(AutomationCreateError::SessionNotFound(sid.clone())),
         }
     }
+    if owner_info.as_ref().is_some_and(|info| session_workspace_id(info).is_some()) {
+        return Err(AutomationCreateError::Invalid(
+            "Create or update an automation from a local session, not one in a workspace environment".to_string(),
+        ));
+    }
     let directory = match &owner_info {
         Some(info) => session_directory(info).unwrap_or_else(|| default_directory.to_string()),
         None => parsed
@@ -3504,6 +3603,15 @@ async fn update_automation_internal(
                 "Update this automation from its owning session ({owner_id}) to approve the action or trigger"
             )));
         }
+    }
+
+    if owner_info.as_ref().is_some_and(|info| session_workspace_id(info).is_some()) {
+        return Err(automation_invalid(
+            "Create or update an automation from a local session, not one in a workspace environment",
+        ));
+    }
+    if !directory.is_empty() && !std::path::Path::new(&directory).is_dir() {
+        return Err(automation_invalid(&format!("Directory does not exist: {directory}")));
     }
 
     // Event watches carry the authorizing agent; replacing the trigger or

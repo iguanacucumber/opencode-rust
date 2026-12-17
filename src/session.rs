@@ -2229,16 +2229,39 @@ impl Engine {
     /// inbox items are dropped and the route-layer form/permission
     /// stores are purged for its id (see `move_session_inner`).
     pub fn move_session(&self, id: &str, directory: String) -> Result<Value, SessionError> {
-        self.move_session_inner(id, directory, &mut HashSet::new())
+        self.move_session_with_workspace(id, directory, None)
     }
 
-    fn move_session_inner(&self, id: &str, directory: String, visited: &mut HashSet<String>) -> Result<Value, SessionError> {
+    /// [`Engine::move_session`] with an optional destination workspace id
+    /// (upstream `SessionMove.move` input `workspaceID`).
+    pub fn move_session_with_workspace(
+        &self,
+        id: &str,
+        directory: String,
+        workspace_id: Option<String>,
+    ) -> Result<Value, SessionError> {
+        self.move_session_inner(
+            id,
+            directory,
+            workspace_id.filter(|workspace_id| !workspace_id.is_empty()),
+            &mut HashSet::new(),
+        )
+    }
+
+    fn move_session_inner(
+        &self,
+        id: &str,
+        directory: String,
+        workspace_id: Option<String>,
+        visited: &mut HashSet<String>,
+    ) -> Result<Value, SessionError> {
         if !visited.insert(id.to_string()) {
             // Parent-cycle in corrupt data: already moved by this call.
             return self.find_info(id).ok_or_else(|| SessionError::NotFound(id.to_string()));
         }
         let info = self.find_info(id).ok_or_else(|| SessionError::NotFound(id.to_string()))?;
         let old_dir = session_location_directory(&info).unwrap_or_else(|| self.directory.clone());
+        let old_workspace = session_location_workspace(&info).map(str::to_owned);
         let home = std::env::var("HOME").unwrap_or_default();
         let dest = resolve_move_destination(&old_dir, &directory, &home);
         let dest_str = dest.to_string_lossy().into_owned();
@@ -2251,14 +2274,21 @@ impl Engine {
         let children: Vec<String> = self
             .list_filtered(ParentFilter::ChildrenOf(id), None)
             .into_iter()
-            .filter(|c| session_location_directory(c).as_deref() == Some(old_dir.as_str()))
+            .filter(|c| {
+                session_location_directory(c).as_deref() == Some(old_dir.as_str())
+                    && session_location_workspace(c).map(str::to_owned) == old_workspace
+            })
             .filter_map(|c| c.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
             .collect();
         let dest_in = dest_str.clone();
+        let dest_workspace = workspace_id.clone();
         let project_id = crate::routes_misc::register_project_directory(&self.directory, &dest_str);
         let moved = self
             .update_info(id, move |info| {
-                info["location"] = serde_json::json!({"directory": dest_in});
+                info["location"] = match dest_workspace.as_deref() {
+                    Some(workspace_id) => serde_json::json!({"directory": dest_in, "workspaceID": workspace_id}),
+                    None => serde_json::json!({"directory": dest_in}),
+                };
                 info["directory"] = serde_json::json!(dest_in);
                 info["projectID"] = serde_json::json!(project_id);
             })
@@ -2280,7 +2310,7 @@ impl Engine {
         crate::routes_misc::purge_session_interactions(id);
         crate::session_asset::reconcile_followed_session_assets(self, id);
         for child in children {
-            if let Err(e) = self.move_session_inner(&child, dest_str.clone(), visited) {
+            if let Err(e) = self.move_session_inner(&child, dest_str.clone(), workspace_id.clone(), visited) {
                 tracing::warn!("session move did not reach child {child}: {e}");
             }
         }
@@ -5889,6 +5919,12 @@ fn session_location_directory(info: &Value) -> Option<String> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .or_else(|| info.get("directory").and_then(|v| v.as_str()).map(|s| s.to_string()))
+}
+
+fn session_location_workspace(info: &Value) -> Option<&str> {
+    info.pointer("/location/workspaceID")
+        .and_then(Value::as_str)
+        .filter(|workspace_id| !workspace_id.is_empty())
 }
 
 /// Resolve a move destination like upstream `FileAccess.resolvePath`
