@@ -101,7 +101,7 @@ pub fn try_serialize(v: &Value) -> String {
 /// Parse the `types` filter from `GET /api/event` query pairs.
 ///
 /// Upstream's query schema (`packages/protocol/src/groups/event.ts`)
-/// is `types?: ArrayEnsure<Union<102 event-type literals, rpc.*>>`:
+/// is `types?: ArrayEnsure<Union<105 event-type literals, rpc.*>>`:
 /// the parameter is `types` (plural — a singular `type=` is ignored),
 /// a single value means a one-element filter, and repeated parameters
 /// (`?types=a&types=b`) collect in order. Comma-separated values
@@ -145,7 +145,7 @@ pub fn parse_event_types(query: &[(String, String)]) -> Option<Vec<String>> {
 /// literals, `rpc.*` plugin types, `server.connected`, mixed case and
 /// interior spaces all pass: this helper deliberately does **not**
 /// check membership of a literal set. There is consequently no
-/// `VALID_EVENT_TYPES: &[&str]` constant here — embedding the 107
+/// `VALID_EVENT_TYPES: &[&str]` constant here — embedding the 110
 /// `V2Event` variant literals would drift from the upstream schema
 /// and duplicate the OpenAPI enum for no behavioural gain at this
 /// layer.
@@ -181,7 +181,7 @@ pub fn validate_event_type_values(types: &[String]) -> Result<(), String> {
 }
 
 /// Event types a `GET /api/event` subscriber may request via `?types=`:
-/// the 102 `ServerDefinitions` literals of upstream's query schema
+/// the 105 `ServerDefinitions` literals of upstream's query schema
 /// (`packages/protocol/src/groups/event.ts`, snapshot enum in
 /// `docs/spec/openapi.json` `paths./api/event.parameters[0]`), plus the
 /// `rpc.*` pattern alternative handled by [`is_subscribe_event_type`].
@@ -279,6 +279,9 @@ pub const SUBSCRIBE_EVENT_TYPES: &[&str] = &[
     "websearch.updated",
     "experimental.push.updated",
     "artifact.updated",
+    "session.asset.added",
+    "session.asset.updated",
+    "session.asset.removed",
     "env_secret.updated",
     "session.status",
     "session.idle",
@@ -294,7 +297,7 @@ pub const SUBSCRIBE_EVENT_TYPES: &[&str] = &[
     "experimental.mcp.event",
 ];
 
-/// Whether `ty` is a valid `?types=` value upstream: one of the 102
+/// Whether `ty` is a valid `?types=` value upstream: one of the 105
 /// [`SUBSCRIBE_EVENT_TYPES`] literals, or matching the query schema's
 /// `rpc.*` alternative (pattern `^rpc\.[\s\S]*?$` — any suffix,
 /// including empty). Exact and case-sensitive, like the schema.
@@ -305,7 +308,7 @@ pub fn is_subscribe_event_type(ty: &str) -> bool {
 
 /// Schema-level validation of parsed `?types=` values, mirroring
 /// upstream's Effect query decode (`protocol/src/groups/event.ts`
-/// `query()` schema): a value outside the 102 literals + `rpc.*`
+/// `query()` schema): a value outside the 105 literals + `rpc.*`
 /// fails request decoding with a `400` before the handler subscribes.
 /// The handler maps the `Err` message to its `400 InvalidRequestError`
 /// body. Complements (does not replace) the structural hygiene of
@@ -1798,8 +1801,8 @@ mod tests {
 
     #[test]
     fn subscribe_event_types_schema_validation() {
-        // The 102-literal snapshot pick: one entry per prefix family.
-        assert_eq!(SUBSCRIBE_EVENT_TYPES.len(), 102);
+        // The 105-literal snapshot pick: one entry per prefix family.
+        assert_eq!(SUBSCRIBE_EVENT_TYPES.len(), 105);
         for ty in [
             "location.shutdown",
             "credential.switched",

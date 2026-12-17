@@ -29,6 +29,7 @@ mod reference;
 mod routes_misc;
 mod service_status;
 mod session;
+mod session_asset;
 mod shell_scan;
 mod shell_parse;
 mod space;
