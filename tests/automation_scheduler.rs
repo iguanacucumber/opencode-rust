@@ -194,7 +194,12 @@ fn poll_until_done(port: u16, id: &str, deadline: Instant) -> serde_json::Value 
         let (status, body) = http_request(port, "GET", &format!("/api/experimental/automation/{id}"), None);
         assert_eq!(status, 200, "automation get body: {body}");
         let parsed: serde_json::Value = serde_json::from_str(&body).expect("automation get json");
-        if parsed["data"]["status"].as_str() == Some("done") {
+        // A shell action advances its schedule at launch, so wait until the
+        // detached command has recorded its outcome too.
+        if parsed["data"]["status"].as_str() == Some("done")
+            && parsed["data"]["lastOutcome"].is_string()
+            && parsed["data"].get("running").is_none()
+        {
             return parsed["data"].clone();
         }
         assert!(
