@@ -1789,6 +1789,8 @@ mod machines;
 pub(crate) use machines::*;
 mod sessions;
 pub(crate) use sessions::*;
+mod session_asset;
+pub(crate) use session_asset::*;
 mod codemode;
 pub(crate) use codemode::*;
 
@@ -1837,6 +1839,7 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/session/{sessionID}/generate", post(session_generate))
         .route("/api/session/{sessionID}/message/{messageID}", get(session_message_get))
         .route("/api/experimental/session/stats", get(session_stats))
+        .route("/api/experimental/session/{sessionID}/asset", get(session_asset_list))
         .route("/api/experimental/session/{sessionID}/context/raw", get(session_context_raw))
         .route(
             "/api/experimental/session/{sessionID}/instructions/entries",

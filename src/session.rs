@@ -470,6 +470,9 @@ pub struct Engine {
     /// Pending inbox items per session id, oldest first (insertion
     /// order). In-memory only; see [`InboxItem`].
     pub inbox: Mutex<HashMap<String, Vec<InboxItem>>>,
+    /// Sessions a client has listed through the session asset route; only
+    /// these are reconciled by event hooks (upstream `followed` map).
+    pub session_asset_followed: Mutex<HashSet<String>>,
     /// Background job registry attached by the server bootstrap
     /// (`attach_runtime`). `None` in standalone engine fixtures.
     pub jobs: std::sync::OnceLock<Arc<crate::job::JobStore>>,
@@ -830,6 +833,7 @@ impl Engine {
             cancelled: Mutex::new(HashSet::new()),
             running: Mutex::new(HashSet::new()),
             inbox: Mutex::new(HashMap::new()),
+            session_asset_followed: Mutex::new(HashSet::new()),
             jobs: std::sync::OnceLock::new(),
             self_weak: std::sync::OnceLock::new(),
         }
@@ -1071,6 +1075,7 @@ impl Engine {
         lock_unpoisoned(&self.cancelled).remove(id);
         lock_unpoisoned(&self.running).remove(id);
         lock_unpoisoned(&self.inbox).remove(id);
+        lock_unpoisoned(&self.session_asset_followed).remove(id);
         for child in &children {
             self.delete(child)?;
         }
@@ -2273,6 +2278,7 @@ impl Engine {
             tracing::error!("failed to clear persisted inbox for moved session {id}: {e}");
         }
         crate::routes_misc::purge_session_interactions(id);
+        crate::session_asset::reconcile_followed_session_assets(self, id);
         for child in children {
             if let Err(e) = self.move_session_inner(&child, dest_str.clone(), visited) {
                 tracing::warn!("session move did not reach child {child}: {e}");
@@ -3269,6 +3275,21 @@ impl Engine {
         if let Err(e) = result {
             let code = crate::storage::primary_storage_code(&e);
             tracing::error!("{}", format_record_event_failure(ty, session_id, code));
+        }
+        if matches!(
+            ty,
+            "session.synthetic"
+                | "session.inbox.delivered"
+                | "session.tool.success"
+                | "session.tool.failed"
+                | "session.step.ended"
+                | "session.step.failed"
+                | "session.execution.succeeded"
+                | "session.execution.failed"
+                | "session.execution.interrupted"
+                | "session.revert.committed"
+        ) {
+            crate::session_asset::reconcile_followed_session_assets(self, session_id);
         }
     }
 

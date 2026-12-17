@@ -807,7 +807,7 @@ fn session_upsert_on(conn: &Connection, s: &Value) -> rusqlite::Result<usize> {
     conn.execute(
         "INSERT INTO sessions(id,project_id,directory,agent,model_json,title,cost,tokens_json,time_created,time_updated,parent_id,location_json,metadata_json,permissions_json,time_archived,revert_json)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
-         ON CONFLICT(id) DO UPDATE SET agent=excluded.agent, model_json=excluded.model_json, title=excluded.title, tokens_json=excluded.tokens_json, time_updated=excluded.time_updated, parent_id=excluded.parent_id, location_json=excluded.location_json, metadata_json=excluded.metadata_json, permissions_json=excluded.permissions_json, time_archived=excluded.time_archived, revert_json=COALESCE(excluded.revert_json, sessions.revert_json)",
+         ON CONFLICT(id) DO UPDATE SET directory=COALESCE(excluded.directory, sessions.directory), agent=excluded.agent, model_json=excluded.model_json, title=excluded.title, tokens_json=excluded.tokens_json, time_updated=excluded.time_updated, parent_id=excluded.parent_id, location_json=excluded.location_json, metadata_json=excluded.metadata_json, permissions_json=excluded.permissions_json, time_archived=excluded.time_archived, revert_json=COALESCE(excluded.revert_json, sessions.revert_json)",
         rusqlite::params![
             s.get("id").and_then(|v| v.as_str()),
             s.get("projectID").and_then(|v| v.as_str()),
@@ -904,6 +904,102 @@ fn blob_type_for_mime(mime: &str) -> &'static str {
     } else {
         "file"
     }
+}
+
+/// One persisted `session_asset` row (upstream `SessionAssetTable`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionAssetRow {
+    pub id: String,
+    pub session_id: String,
+    pub message_id: String,
+    pub seq: i64,
+    pub position: i64,
+    pub call_id: Option<String>,
+    pub source: String,
+    pub kind: String,
+    pub mime: String,
+    pub name: Option<String>,
+    pub key: String,
+    pub blob_id: Option<String>,
+    pub path: Option<String>,
+    pub environment_id: Option<String>,
+    pub bytes: Option<i64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub text: Option<String>,
+    pub time_created: i64,
+    pub time_updated: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionAssetBlob {
+    pub id: String,
+    pub bytes: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionAssetDiff {
+    pub added: Vec<SessionAssetRow>,
+    pub updated: Vec<SessionAssetRow>,
+    pub removed: Vec<SessionAssetRow>,
+}
+
+const SESSION_ASSET_COLUMNS: &str = "id, session_id, message_id, seq, position, call_id, source, type, mime, name, key, blob_id, path, environment_id, bytes, width, height, duration_ms, text, time_created, time_updated";
+
+fn session_asset_row_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionAssetRow> {
+    Ok(SessionAssetRow {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        message_id: row.get(2)?,
+        seq: row.get(3)?,
+        position: row.get(4)?,
+        call_id: row.get(5)?,
+        source: row.get(6)?,
+        kind: row.get(7)?,
+        mime: row.get(8)?,
+        name: row.get(9)?,
+        key: row.get(10)?,
+        blob_id: row.get(11)?,
+        path: row.get(12)?,
+        environment_id: row.get(13)?,
+        bytes: row.get(14)?,
+        width: row.get(15)?,
+        height: row.get(16)?,
+        duration_ms: row.get(17)?,
+        text: row.get(18)?,
+        time_created: row.get(19)?,
+        time_updated: row.get(20)?,
+    })
+}
+
+fn load_session_asset_rows_on(conn: &Connection, session_id: &str) -> rusqlite::Result<Vec<SessionAssetRow>> {
+    let sql = format!(
+        "SELECT {SESSION_ASSET_COLUMNS} FROM session_asset WHERE session_id = ?1 ORDER BY seq ASC, position ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([session_id], session_asset_row_from_row)?;
+    rows.collect()
+}
+
+fn same_asset_row(current: &SessionAssetRow, next: &SessionAssetRow) -> bool {
+    current.seq == next.seq
+        && current.position == next.position
+        && current.call_id == next.call_id
+        && current.source == next.source
+        && current.kind == next.kind
+        && current.mime == next.mime
+        && current.name == next.name
+        && current.key == next.key
+        && current.blob_id == next.blob_id
+        && current.path == next.path
+        && current.bytes == next.bytes
+        && current.width == next.width
+        && current.height == next.height
+        && current.duration_ms == next.duration_ms
+        && current.text == next.text
+        && current.environment_id == next.environment_id
+        && current.time_created == next.time_created
 }
 
 /// Decoded blob list cursor anchor (upstream `BlobStore.ListAnchor`). The
@@ -1028,8 +1124,13 @@ fn migrate_messages(conn: &Connection) {
 fn compat_views(conn: &Connection) {
     for stmt in [
         "DROP TRIGGER IF EXISTS session_message_insert_compat",
+        "DROP TRIGGER IF EXISTS session_message_delete_compat",
         "DROP TRIGGER IF EXISTS blob_insert_compat",
+        "DROP TRIGGER IF EXISTS session_v2_update_compat",
+        "DROP TRIGGER IF EXISTS session_part_delete_compat",
         "DROP VIEW IF EXISTS session_message",
+        "DROP VIEW IF EXISTS session_v2",
+        "DROP VIEW IF EXISTS session_part",
         "DROP VIEW IF EXISTS blob",
         "CREATE VIEW blob AS SELECT hash, mime, length(data) AS bytes, data, created AS time_created FROM blobs",
         "CREATE TRIGGER blob_insert_compat INSTEAD OF INSERT ON blob BEGIN
@@ -1046,6 +1147,21 @@ fn compat_views(conn: &Connection) {
              VALUES(NEW.id, NEW.session_id, json_set(NEW.data, '$.id', NEW.id, '$.type', NEW.type), NEW.time_created,
                     COALESCE(NEW.seq, (SELECT COALESCE(MAX(COALESCE(seq, rowid)), 0) + 1 FROM messages WHERE session_id = NEW.session_id)),
                     COALESCE(NEW.time_updated, NEW.time_created));
+         END",
+        "CREATE TRIGGER session_message_delete_compat INSTEAD OF DELETE ON session_message BEGIN
+           DELETE FROM messages WHERE id = OLD.id;
+         END",
+        "CREATE VIEW session_v2 AS SELECT id, project_id, directory, workspace_id, revert_json AS revert FROM sessions",
+        "CREATE TRIGGER session_v2_update_compat INSTEAD OF UPDATE ON session_v2 BEGIN
+           UPDATE sessions SET
+             directory = CASE WHEN NEW.directory IS NOT OLD.directory THEN NEW.directory ELSE directory END,
+             workspace_id = CASE WHEN NEW.workspace_id IS NOT OLD.workspace_id THEN NEW.workspace_id ELSE workspace_id END,
+             revert_json = CASE WHEN NEW.revert IS NOT OLD.revert THEN NEW.revert ELSE revert_json END
+           WHERE id = OLD.id;
+         END",
+        "CREATE VIEW session_part AS SELECT NULL AS message_id, NULL AS session_id, NULL AS type, NULL AS data WHERE 0",
+        "CREATE TRIGGER session_part_delete_compat INSTEAD OF DELETE ON session_part BEGIN
+           SELECT 1;
          END",
     ] {
         let _ = conn.execute_batch(stmt);
@@ -1273,6 +1389,9 @@ fn create_indexes(conn: &Connection) -> anyhow::Result<()> {
          CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
          CREATE INDEX IF NOT EXISTS idx_events_session_time ON events(session_id, time_created);
          CREATE INDEX IF NOT EXISTS idx_blob_catalog_hash ON blob_catalog(hash);
+         CREATE INDEX IF NOT EXISTS idx_session_asset_session_seq ON session_asset(session_id, seq, position);
+         CREATE INDEX IF NOT EXISTS idx_session_asset_session_key ON session_asset(session_id, key);
+         CREATE INDEX IF NOT EXISTS idx_session_asset_blob ON session_asset(blob_id);
          CREATE INDEX IF NOT EXISTS idx_inbox_session_consumed ON inbox_items(session_id, consumed, time_created);",
     )?;
     Ok(())
@@ -1485,7 +1604,7 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
         "CREATE TABLE IF NOT EXISTS sessions (
            id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, agent TEXT,
            model_json TEXT, title TEXT, cost REAL DEFAULT 0, tokens_json TEXT DEFAULT '{}',
-           time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0, parent_id TEXT, location_json TEXT, metadata_json TEXT, permissions_json TEXT, time_archived INTEGER, revert_json TEXT);
+           time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0, parent_id TEXT, location_json TEXT, metadata_json TEXT, permissions_json TEXT, time_archived INTEGER, revert_json TEXT, workspace_id TEXT);
          CREATE TABLE IF NOT EXISTS messages (
            id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER, seq INTEGER, time_updated INTEGER);
          CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, time_created);
@@ -1509,7 +1628,29 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
          CREATE TABLE IF NOT EXISTS pty_state (
            id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);
          CREATE TABLE IF NOT EXISTS video_jobs (
-           id TEXT PRIMARY KEY, data_json TEXT NOT NULL, time_created INTEGER, time_updated INTEGER);",
+           id TEXT PRIMARY KEY, data_json TEXT NOT NULL, time_created INTEGER, time_updated INTEGER);
+         CREATE TABLE IF NOT EXISTS session_asset (
+           id TEXT PRIMARY KEY,
+           session_id TEXT NOT NULL,
+           message_id TEXT NOT NULL,
+           seq INTEGER NOT NULL,
+           position INTEGER NOT NULL,
+           call_id TEXT,
+           source TEXT NOT NULL,
+           type TEXT NOT NULL,
+           mime TEXT NOT NULL,
+           name TEXT,
+           key TEXT NOT NULL,
+           blob_id TEXT,
+           path TEXT,
+           environment_id TEXT,
+           bytes INTEGER,
+           width INTEGER,
+           height INTEGER,
+           duration_ms INTEGER,
+           text TEXT,
+           time_created INTEGER NOT NULL,
+           time_updated INTEGER NOT NULL);",
     )?;
     // DBs created before `archived` existed: add the column (no-op if present).
     let _ = conn.execute("ALTER TABLE sessions ADD COLUMN archived INTEGER DEFAULT 0", []);
@@ -1520,6 +1661,7 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
         "permissions_json TEXT",
         "time_archived INTEGER",
         "revert_json TEXT",
+        "workspace_id TEXT",
     ] {
         let _ = conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {col}"), []);
     }
@@ -2042,6 +2184,7 @@ impl Db {
         hashes.dedup();
         tx.execute("DELETE FROM sessions WHERE id=?1", [id])?;
         tx.execute("DELETE FROM messages WHERE session_id=?1", [id])?;
+        tx.execute("DELETE FROM session_asset WHERE session_id=?1", [id])?;
         tx.execute("DELETE FROM inbox_items WHERE session_id=?1", [id])?;
         tx.execute("DELETE FROM blob_refs WHERE session_id=?1", [id])?;
         tx.execute("DELETE FROM events WHERE session_id=?1", [id])?;
@@ -2102,6 +2245,249 @@ impl Db {
         Ok(rows
             .map(|r| r.map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)))
             .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Fresh session placement/revert inputs for the session asset index:
+    /// `(directory, workspaceID, staged revert messageID)`. Reads the
+    /// durable row directly (not the RAM session cache), matching upstream
+    /// `SessionAsset.placement`/`revertSeq`.
+    pub fn session_asset_context(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<(String, Option<String>, Option<String>)>> {
+        let c = self.conn.lock().unwrap();
+        let row: Option<(Option<String>, Option<String>, Option<String>)> = c
+            .query_row(
+                "SELECT directory, workspace_id, revert_json FROM sessions WHERE id = ?1",
+                [session_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(directory, workspace_id, revert_json)| {
+            let revert_message_id = revert_json
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .and_then(|value| value.get("messageID").and_then(Value::as_str).map(str::to_owned));
+            (directory.unwrap_or_default(), workspace_id, revert_message_id)
+        }))
+    }
+
+    /// Messages in durable (`seq`) order with their effective seq and
+    /// message time, for asset extraction. Uses SQLite's stored JSON blob
+    /// directly; no rendered/redacted message projection.
+    pub fn session_asset_messages(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<(String, i64, i64, Value)>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare(
+            "SELECT id, COALESCE(seq, rowid), \
+                    COALESCE(time_created, json_extract(data_json, '$.time.created'), 0), data_json \
+             FROM messages WHERE session_id = ?1 ORDER BY seq NULLS LAST, rowid",
+        )?;
+        let rows = stmt.query_map([session_id], |r| {
+            let id: String = r.get(0)?;
+            let seq: i64 = r.get(1)?;
+            let created: i64 = r.get(2)?;
+            let text: String = r.get(3)?;
+            Ok((id, seq, created, serde_json::from_str::<Value>(&text).unwrap_or(Value::Null)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Stored referenced blobs for asset rows. Each returned blob has a
+    /// durable catalog id; a hash-only stored/ref'd blob (the media-path
+    /// keying) gets a deterministic catalog row lazily so `blobID` is
+    /// resolvable through `/api/experimental/blob/:id/content`.
+    pub fn resolve_session_asset_blobs(
+        &self,
+        hashes: &[String],
+        session_id: &str,
+    ) -> anyhow::Result<HashMap<String, SessionAssetBlob>> {
+        let mut out = HashMap::new();
+        if hashes.is_empty() {
+            return Ok(out);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for hash in hashes {
+            let stored: Option<(Option<i64>, Option<String>)> = tx
+                .query_row(
+                    "SELECT length(data), mime FROM blobs WHERE hash = ?1",
+                    [hash],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((data_len, mime)) = stored else {
+                continue;
+            };
+            let referenced: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM blob_refs WHERE blob_id = ?1 \
+                     OR blob_id IN (SELECT id FROM blob_catalog WHERE hash = ?1) LIMIT 1",
+                    [hash],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if referenced.is_none() {
+                continue;
+            }
+            let existing: Option<(String, Option<i64>)> = tx
+                .query_row(
+                    "SELECT id, size FROM blob_catalog WHERE hash = ?1 \
+                     ORDER BY CASE WHEN session_id = ?2 THEN 0 ELSE 1 END, created ASC, rowid ASC LIMIT 1",
+                    rusqlite::params![hash, session_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (id, bytes) = if let Some((id, size)) = existing {
+                (id, size.unwrap_or(data_len.unwrap_or(0)))
+            } else {
+                let fallback_hash = sha256_hex(hash.as_bytes());
+                let id = if hash.len() >= 26 {
+                    format!("blob_{}{}", &hash[..12], &hash[12..26])
+                } else {
+                    format!("blob_{}{}", &fallback_hash[..12], &fallback_hash[12..26])
+                };
+                let mime = mime.unwrap_or_else(|| "application/octet-stream".to_string());
+                let size = data_len.unwrap_or(0);
+                let now = now_ms();
+                tx.execute(
+                    "INSERT OR IGNORE INTO blob_catalog(id, hash, mime, size, created, metadata_json, name, session_id, type, updated) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6, ?7, ?8)",
+                    rusqlite::params![id, hash, mime, size, now, session_id, blob_type_for_mime(&mime), now],
+                )?;
+                let chosen: Option<(String, Option<i64>)> = tx
+                    .query_row(
+                        "SELECT id, size FROM blob_catalog WHERE hash = ?1 \
+                         ORDER BY CASE WHEN session_id = ?2 THEN 0 ELSE 1 END, created ASC, rowid ASC LIMIT 1",
+                        rusqlite::params![hash, session_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                match chosen {
+                    Some((chosen_id, chosen_size)) => (chosen_id, chosen_size.unwrap_or(size)),
+                    None => (id, size),
+                }
+            };
+            out.insert(hash.clone(), SessionAssetBlob { id, bytes });
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Persisted asset rows for a session, oldest first by seq/position.
+    pub fn list_session_asset_rows(&self, session_id: &str) -> anyhow::Result<Vec<SessionAssetRow>> {
+        let c = self.conn.lock().unwrap();
+        Ok(load_session_asset_rows_on(&c, session_id)?)
+    }
+
+    /// Atomic index update matching upstream `asset.ts write`: rows that
+    /// are gone are removed unless their file path could not be checked,
+    /// unchanged rows keep `time_updated`, new/changed rows stamp now.
+    pub fn write_session_asset_rows(
+        &self,
+        session_id: &str,
+        mut next: Vec<SessionAssetRow>,
+        unchecked: &std::collections::HashSet<String>,
+    ) -> anyhow::Result<SessionAssetDiff> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = load_session_asset_rows_on(&tx, session_id)?;
+        let mut existing_by_id: HashMap<String, SessionAssetRow> =
+            existing.iter().cloned().map(|row| (row.id.clone(), row)).collect();
+        let wanted: std::collections::HashSet<String> = next.iter().map(|row| row.id.clone()).collect();
+        let mut diff = SessionAssetDiff::default();
+        for row in existing {
+            if !wanted.contains(&row.id)
+                && !(row.path.is_some() && unchecked.contains(&row.message_id))
+            {
+                tx.execute("DELETE FROM session_asset WHERE id = ?1", [&row.id])?;
+                existing_by_id.remove(&row.id);
+                diff.removed.push(row);
+            }
+        }
+        for row in next.iter_mut() {
+            row.session_id = session_id.to_string();
+            let same = existing_by_id
+                .get(&row.id)
+                .is_some_and(|current| same_asset_row(current, row));
+            if same {
+                continue;
+            }
+            let preserve_path = existing_by_id.get(&row.id).is_some_and(|current| {
+                current.path.is_some() && row.path.is_none() && unchecked.contains(&row.message_id)
+            });
+            if preserve_path {
+                continue;
+            }
+            let now = now_ms();
+            row.time_updated = now;
+            if existing_by_id.contains_key(&row.id) {
+                tx.execute(
+                    "UPDATE session_asset SET session_id=?2, message_id=?3, seq=?4, position=?5, call_id=?6, \
+                     source=?7, type=?8, mime=?9, name=?10, key=?11, blob_id=?12, path=?13, environment_id=?14, \
+                     bytes=?15, width=?16, height=?17, duration_ms=?18, text=?19, time_created=?20, time_updated=?21 \
+                     WHERE id=?1",
+                    rusqlite::params![
+                        row.id,
+                        row.session_id,
+                        row.message_id,
+                        row.seq,
+                        row.position,
+                        row.call_id,
+                        row.source,
+                        row.kind,
+                        row.mime,
+                        row.name,
+                        row.key,
+                        row.blob_id,
+                        row.path,
+                        row.environment_id,
+                        row.bytes,
+                        row.width,
+                        row.height,
+                        row.duration_ms,
+                        row.text,
+                        row.time_created,
+                        row.time_updated
+                    ],
+                )?;
+                diff.updated.push(row.clone());
+            } else {
+                tx.execute(
+                    "INSERT INTO session_asset(id, session_id, message_id, seq, position, call_id, source, type, mime, \
+                     name, key, blob_id, path, environment_id, bytes, width, height, duration_ms, text, time_created, time_updated) \
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+                    rusqlite::params![
+                        row.id,
+                        row.session_id,
+                        row.message_id,
+                        row.seq,
+                        row.position,
+                        row.call_id,
+                        row.source,
+                        row.kind,
+                        row.mime,
+                        row.name,
+                        row.key,
+                        row.blob_id,
+                        row.path,
+                        row.environment_id,
+                        row.bytes,
+                        row.width,
+                        row.height,
+                        row.duration_ms,
+                        row.text,
+                        row.time_created,
+                        row.time_updated
+                    ],
+                )?;
+                diff.added.push(row.clone());
+            }
+        }
+        tx.commit()?;
+        Ok(diff)
     }
 
     /// Durable insertion sequence (effective `seq`: the stored `seq`, or

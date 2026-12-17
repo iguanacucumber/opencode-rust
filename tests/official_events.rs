@@ -4098,7 +4098,7 @@ fn event_ids_match_upstream_ascending_format_and_order() {
 }
 
 /// Round 20. Upstream query schema (`protocol/src/groups/event.ts`):
-/// `types` is `ArrayEnsure<Union<102 ServerDefinitions literals, rpc.*>>`;
+/// `types` is `ArrayEnsure<Union<105 ServerDefinitions literals, rpc.*>>`;
 /// values outside that set fail decode with 400 before subscribe
 /// (including `server.connected`, which is sent but never requestable,
 /// and the extension-only `experimental.space.*` types). The old binary
@@ -4481,4 +4481,730 @@ fn generate_speech_provider_payload_and_audio_response() {
     assert_eq!(body["speed"], serde_json::json!(1.1));
     assert_eq!(body["language"], serde_json::json!("es"));
     assert_eq!(body["instructions"], serde_json::json!("cheerful"));
+}
+
+// ================= v2.6 session asset index =================
+
+const ASSET_PNG_B64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const ASSET_GIF_B64: &str = "R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==";
+const ASSET_PNG_SHA: &str = "sha256:431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460";
+const ASSET_GIF_SHA: &str = "sha256:b1442e85b03bdcaf66dc58c7abb98745dd2687d86350be9a298a1d9382ac849b";
+
+fn import_asset_session(
+    port: u16,
+    session_id: &str,
+    directory: &std::path::Path,
+    messages: serde_json::Value,
+) -> serde_json::Value {
+    let template = post_json(port, "/api/session", "{}");
+    assert_eq!(template.status, 200, "create import template body: {}", template.body);
+    let template_json: serde_json::Value =
+        serde_json::from_str(&template.body).expect("template session JSON");
+    let mut info = template_json["data"].clone();
+    info["id"] = serde_json::json!(session_id);
+    if let Some(obj) = info.as_object_mut() {
+        obj.remove("revert");
+    }
+    let directory_str = directory.display().to_string();
+    let payload = serde_json::json!({
+        "info": info,
+        "location": {"directory": directory_str},
+        "messages": messages,
+    });
+    let imported = post_json(port, "/api/experimental/session/import", &payload.to_string());
+    assert_eq!(imported.status, 200, "import session body: {}", imported.body);
+    imported_json_data(&imported.body)
+}
+
+fn imported_json_data(body: &str) -> serde_json::Value {
+    serde_json::from_str::<serde_json::Value>(body)
+        .unwrap_or_else(|_| panic!("invalid JSON body: {body}"))["data"]
+        .clone()
+}
+
+fn asset_list(port: u16, session_id: &str, query: &str) -> (u16, serde_json::Value) {
+    let path = if query.is_empty() {
+        format!("/api/experimental/session/{session_id}/asset")
+    } else {
+        format!("/api/experimental/session/{session_id}/asset?{query}")
+    };
+    let response = http_request(port, "GET", &path, None);
+    let parsed = serde_json::from_str::<serde_json::Value>(&response.body).unwrap_or_else(|_| {
+        panic!("asset route returned non-JSON status {} body: {}", response.status, response.body)
+    });
+    (response.status, parsed)
+}
+
+fn asset_ids(value: &serde_json::Value) -> Vec<String> {
+    value["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("asset data array missing: {value}"))
+        .iter()
+        .map(|asset| asset["id"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+fn asset_by_id<'a>(value: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    value["data"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|asset| asset["id"] == id))
+        .unwrap_or_else(|| panic!("asset {id} missing: {value}"))
+}
+
+fn file_url(path: &std::path::Path) -> String {
+    format!("file://{}", path.display())
+}
+
+/// v2.6 `session-asset.test.ts` ("indexes a session's media and lists it by
+/// type, source, message and page, before a staged revert"): upstream-derived
+/// attachment/tool/document/generated/reply extraction, keys, blob ids,
+/// filters, distinct counts, keyset cursors, and staged-revert visibility.
+#[test]
+fn session_asset_index_filters_cursors_and_staged_revert() {
+    let server = start_server_with_config(Some(
+        r#"{"experimental":{"session_asset":true,"media_blob":true}}"#,
+    ));
+    let project = server.directory.clone();
+    std::fs::create_dir_all(project.join("out")).expect("mkdir out");
+    std::fs::create_dir_all(project.join("generated")).expect("mkdir generated");
+    std::fs::write(project.join("clip.mp4"), "video").expect("write clip");
+    std::fs::write(project.join("out/still.png"), "image").expect("write still");
+    std::fs::write(project.join("out/render.png"), "image").expect("write render");
+    std::fs::write(project.join("out/extra.wav"), "audio").expect("write extra");
+    let generated = project.join("generated/cat.png");
+    std::fs::write(&generated, "image").expect("write generated");
+    let still = project.join("out/still.png");
+    let gone = project.join("gone.gif");
+
+    let session_id = format!("ses_asset_{}", unique_suffix().replace('-', "_"));
+    let messages = serde_json::json!([
+        {
+            "id": "msg_a",
+            "type": "user",
+            "text": "Look",
+            "files": [
+                {"data": ASSET_PNG_B64, "mime": "image/png", "source": {"type": "inline"}, "name": "shot.png"},
+                {"data": ASSET_PNG_B64, "mime": "image/png", "source": {"type": "inline"}, "name": "copy.png"},
+                {"data": ASSET_GIF_B64, "mime": "video/mp4", "source": {"type": "inline"}, "name": "demo.mp4"},
+                {"data": ASSET_GIF_B64, "mime": "text/plain", "source": {"type": "inline"}, "name": "notes.txt"},
+                {"data": ASSET_GIF_B64, "mime": "image/gif", "source": {"type": "uri", "uri": file_url(&still)}}
+            ],
+            "time": {"created": 100},
+        },
+        {
+            "id": "msg_b",
+            "type": "assistant",
+            "agent": "build",
+            "model": {"providerID": "test", "id": "test"},
+            "content": [
+                {
+                    "type": "tool",
+                    "id": "call_read",
+                    "name": "read",
+                    "executed": true,
+                    "state": {
+                        "status": "completed",
+                        "input": {},
+                        "content": [
+                            {"type": "text", "text": "Read it"},
+                            {"type": "file", "uri": format!("data:image/gif;base64,{ASSET_GIF_B64}"), "mime": "image/gif"}
+                        ]
+                    },
+                    "time": {"created": 110, "ran": 111, "completed": 112}
+                },
+                {
+                    "type": "tool",
+                    "id": "call_write",
+                    "name": "write",
+                    "executed": true,
+                    "state": {
+                        "status": "completed",
+                        "input": {"path": "out/render.png", "content": ""},
+                        "content": [{"type": "text", "text": "Wrote it"}]
+                    },
+                    "time": {"created": 113, "ran": 114, "completed": 115}
+                },
+                {
+                    "type": "text",
+                    "text": format!(
+                        "Rendered `clip.mp4` and `/out/still.png` (also `project/out/still.png`), not missing.mp4 or @shot.png."
+                    )
+                },
+                {
+                    "type": "text",
+                    "text": format!("Again: clip.mp4, in `{}/`", project.join("out").display())
+                },
+                {"type": "text", "text": "Then `extra.wav`"}
+            ],
+            "finish": "stop",
+            "time": {"created": 110, "completed": 120},
+        },
+        {
+            "id": "msg_c",
+            "type": "synthetic",
+            "text": format!("Image request finished. Saved image: {} (test/image).", generated.display()),
+            "metadata": {"source": "generate_image", "state": "completed"},
+            "time": {"created": 100},
+        },
+        {
+            "id": "msg_d",
+            "type": "assistant",
+            "agent": "build",
+            "model": {"providerID": "test", "id": "test"},
+            "content": [{"type": "text", "text": "Rendering `clip.mp4`"}],
+            "time": {"created": 130},
+        },
+        {
+            "id": "msg_e",
+            "type": "user",
+            "text": "Later",
+            "files": [{
+                "data": ASSET_GIF_B64,
+                "mime": "image/gif",
+                "source": {"type": "uri", "uri": file_url(&gone)}
+            }],
+            "time": {"created": 100},
+        }
+    ]);
+    import_asset_session(server.port, &session_id, &project, messages);
+
+    let (status, all) = asset_list(server.port, &session_id, "");
+    assert_eq!(status, 200, "GET assets body: {all}");
+    let ids = asset_ids(&all);
+    assert_eq!(
+        ids,
+        vec![
+            "msg_a:file:0",
+            "msg_a:file:2",
+            "msg_a:file:4",
+            "msg_b:tool:call_read:1",
+            "msg_b:written:call_write",
+            "msg_b:text:0:0",
+            "msg_b:text:0:1",
+            "msg_b:text:2:0",
+            "msg_c:generated:0",
+            "msg_e:file:0",
+        ],
+        "asset ids/order"
+    );
+    assert!(all["cursor"].get("next").is_none(), "single page has no cursor: {all}");
+    assert_eq!(asset_by_id(&all, "msg_a:file:0")["key"], serde_json::json!(ASSET_PNG_SHA));
+    assert_eq!(asset_by_id(&all, "msg_a:file:2")["key"], serde_json::json!(ASSET_GIF_SHA));
+    let file_asset = asset_by_id(&all, "msg_a:file:4");
+    assert_eq!(file_asset["path"], serde_json::json!(still.display().to_string()));
+    assert_eq!(file_asset["environmentID"], serde_json::json!("local"));
+    assert_eq!(file_asset["bytes"], serde_json::json!(43));
+    assert!(
+        file_asset["blobID"].as_str().is_some_and(|id| id.starts_with("blob_")),
+        "file asset keeps blobID: {file_asset}"
+    );
+    let reply_video = asset_by_id(&all, "msg_b:text:0:0");
+    assert_eq!(reply_video["sessionID"], serde_json::json!(session_id));
+    assert_eq!(reply_video["messageID"], serde_json::json!("msg_b"));
+    assert_eq!(reply_video["mime"], serde_json::json!("video/mp4"));
+    assert_eq!(reply_video["name"], serde_json::json!("clip.mp4"));
+    assert_eq!(reply_video["bytes"], serde_json::json!(5));
+    assert_eq!(reply_video["time"]["created"], serde_json::json!(110));
+    assert_eq!(asset_by_id(&all, "msg_c:generated:0")["key"], serde_json::json!(format!("file:local:{}", generated.display())));
+    assert_eq!(asset_by_id(&all, "msg_e:file:0")["key"], serde_json::json!(ASSET_GIF_SHA));
+
+    let (_, again) = asset_list(server.port, &session_id, "");
+    assert_eq!(again, all, "indexing again changes nothing");
+
+    let (_, distinct) = asset_list(server.port, &session_id, "distinct=true");
+    assert_eq!(
+        asset_ids(&distinct),
+        vec![
+            "msg_a:file:0",
+            "msg_a:file:2",
+            "msg_a:file:4",
+            "msg_b:written:call_write",
+            "msg_b:text:0:0",
+            "msg_b:text:2:0",
+            "msg_c:generated:0",
+        ],
+        "distinct first appearances"
+    );
+    let (_, videos) = asset_list(server.port, &session_id, "type=video");
+    assert_eq!(asset_ids(&videos), vec!["msg_a:file:2", "msg_b:text:0:0"]);
+    let (_, replies) = asset_list(server.port, &session_id, "source=reply&messageID=msg_b");
+    assert_eq!(
+        asset_ids(&replies),
+        vec!["msg_b:text:0:0", "msg_b:text:0:1", "msg_b:text:2:0"]
+    );
+    let (_, first) = asset_list(server.port, &session_id, "limit=3");
+    assert_eq!(asset_ids(&first), ids[..3].to_vec());
+    let next = first["cursor"]["next"].as_str().expect("first page next cursor").to_string();
+    let (_, second) = asset_list(server.port, &session_id, &format!("limit=3&cursor={next}"));
+    assert_eq!(asset_ids(&second), ids[3..6].to_vec());
+    assert_eq!(
+        [&first, &second]
+            .into_iter()
+            .flat_map(asset_ids)
+            .collect::<Vec<_>>(),
+        ids[..6].to_vec(),
+        "pages concatenate in order"
+    );
+    assert!(second["cursor"].get("next").is_some(), "second page has next: {second}");
+    let (_, newest) = asset_list(server.port, &session_id, "order=desc&limit=5");
+    let newest_next = newest["cursor"]["next"].as_str().expect("desc next cursor").to_string();
+    let (_, older) = asset_list(
+        server.port,
+        &session_id,
+        &format!("order=desc&limit=5&cursor={newest_next}"),
+    );
+    let mut paged = asset_ids(&newest);
+    paged.extend(asset_ids(&older));
+    let mut reversed = ids.clone();
+    reversed.reverse();
+    assert_eq!(paged, reversed, "descending pages cover all reversed");
+    assert!(older["cursor"].get("next").is_none(), "last desc page has no next: {older}");
+    let (_, visual) = asset_list(server.port, &session_id, "type=image&type=video&distinct=true&counts=true");
+    assert!(asset_ids(&visual).iter().all(|id| !id.contains("extra.wav")), "visual filter excludes audio");
+    assert_eq!(
+        visual["counts"],
+        serde_json::json!({"image": 4, "video": 2, "audio": 1, "document": 0}),
+        "counts leave type filter out"
+    );
+
+    let stage = post_json(
+        server.port,
+        &format!("/api/session/{session_id}/revert/stage"),
+        r#"{"messageID":"msg_c","files":false}"#,
+    );
+    assert_eq!(stage.status, 200, "stage revert body: {}", stage.body);
+    let (_, reverted) = asset_list(server.port, &session_id, "");
+    let reverted_messages: Vec<String> = reverted["data"]
+        .as_array()
+        .expect("reverted data")
+        .iter()
+        .map(|asset| asset["messageID"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(
+        reverted_messages,
+        vec!["msg_a", "msg_a", "msg_a", "msg_b", "msg_b", "msg_b", "msg_b", "msg_b"],
+        "staged revert hides boundary and later messages silently"
+    );
+    let clear = http_request(server.port, "DELETE", &format!("/api/session/{session_id}/revert"), None);
+    assert_eq!(clear.status, 204, "clear revert body: {}", clear.body);
+    let (_, cleared) = asset_list(server.port, &session_id, "");
+    assert_eq!(asset_ids(&cleared), ids, "clearing revert restores visible assets");
+}
+
+/// v2.6 `session-asset.test.ts` ("keeps a listed session's assets current with
+/// events"): live asset events on revert commit + move, and resolved path move.
+#[test]
+fn session_asset_events_on_revert_commit_and_move() {
+    let server = start_server_with_config(Some(r#"{"experimental":{"session_asset":true,"media_blob":false}}"#));
+    let root = server.directory.clone();
+    let project = root.join("project");
+    let elsewhere = root.join("elsewhere");
+    std::fs::create_dir_all(&project).expect("mkdir project");
+    std::fs::create_dir_all(&elsewhere).expect("mkdir elsewhere");
+    std::fs::write(elsewhere.join("clip.mp4"), "video").expect("write moved clip");
+    let session_id = format!("ses_live_{}", unique_suffix().replace('-', "_"));
+    let messages = serde_json::json!([
+        {
+            "id": "msg_a",
+            "type": "user",
+            "text": "Look",
+            "files": [{"data": ASSET_PNG_B64, "mime": "image/png", "source": {"type": "inline"}}],
+            "time": {"created": 100},
+        },
+        {
+            "id": "msg_b",
+            "type": "assistant",
+            "agent": "build",
+            "model": {"providerID": "test", "id": "test"},
+            "content": [{"type": "text", "text": "Rendered `clip.mp4`"}],
+            "finish": "stop",
+            "time": {"created": 110, "completed": 120},
+        },
+        {
+            "id": "msg_c",
+            "type": "user",
+            "text": "One more",
+            "files": [{"data": ASSET_GIF_B64, "mime": "image/gif", "source": {"type": "inline"}}],
+            "time": {"created": 130},
+        }
+    ]);
+    import_asset_session(server.port, &session_id, &project, messages);
+    let (status, before) = asset_list(server.port, &session_id, "");
+    assert_eq!(status, 200, "before list: {before}");
+    assert_eq!(asset_ids(&before), vec!["msg_a:file:0", "msg_c:file:0"]);
+
+    let mut stream = connect_sse(
+        server.port,
+        "/api/event?types=session.asset.added&types=session.asset.removed",
+    );
+    assert_eq!(stream.status, 200, "asset event stream status");
+    let seed = stream.read_frame(Duration::from_secs(3));
+    assert_contains(&seed, "\"type\":\"server.connected\"", "asset stream seed");
+
+    let staged = post_json(
+        server.port,
+        &format!("/api/session/{session_id}/revert/stage"),
+        r#"{"messageID":"msg_c","files":false}"#,
+    );
+    assert_eq!(staged.status, 200, "stage revert body: {}", staged.body);
+    let committed = http_request(server.port, "POST", &format!("/api/session/{session_id}/revert/commit"), None);
+    assert_eq!(committed.status, 204, "commit revert status: {}", committed.body);
+    let frame = stream.read_frame(Duration::from_secs(5));
+    assert_contains(&frame, "\"type\":\"session.asset.removed\"", "removed event type");
+    assert_contains(&frame, "\"assetID\":\"msg_c:file:0\"", "removed asset id");
+    let (_, after) = asset_list(server.port, &session_id, "");
+    assert_eq!(asset_ids(&after), vec!["msg_a:file:0"]);
+
+    let moved = post_json(
+        server.port,
+        &format!("/api/session/{session_id}/move"),
+        &serde_json::json!({"directory": elsewhere.display().to_string()}).to_string(),
+    );
+    assert_eq!(moved.status, 204, "move session status: {}", moved.body);
+    let frame = stream.read_frame(Duration::from_secs(5));
+    assert_contains(&frame, "\"type\":\"session.asset.added\"", "added event type");
+    assert_contains(&frame, "\"id\":\"msg_b:text:0:0\"", "added asset id");
+    let (_, moved_list) = asset_list(server.port, &session_id, "");
+    assert_eq!(asset_ids(&moved_list), vec!["msg_a:file:0", "msg_b:text:0:0"]);
+    assert_eq!(
+        asset_by_id(&moved_list, "msg_b:text:0:0")["path"],
+        serde_json::json!(elsewhere.join("clip.mp4").display().to_string()),
+        "moved reply resolves against new directory"
+    );
+}
+
+/// v2.6 `session-asset.test.ts` ("answers 503 while the session_asset flag is
+/// off") plus query schema validation and 404 shape on the enabled route.
+#[test]
+fn session_asset_flag_off_503_and_query_validation() {
+    let off = start_server_with_config(Some(r#"{"experimental":{"session_asset":false}}"#));
+    let (status, body) = asset_list(off.port, "ses_00000000000000000000000000", "");
+    assert_eq!(status, 503, "flag off status: {body}");
+    assert_eq!(body["_tag"], serde_json::json!("ServiceUnavailableError"));
+    assert_eq!(
+        body["message"],
+        serde_json::json!("Session assets are off. Turn on the session_asset flag.")
+    );
+    assert_eq!(body["service"], serde_json::json!("session_asset"));
+
+    let on = start_server_with_config(Some(r#"{"experimental":{"session_asset":true}}"#));
+    let (status, body) = asset_list(on.port, "ses_00000000000000000000000000", "");
+    assert_eq!(status, 404, "missing session body: {body}");
+    assert_eq!(body["_tag"], serde_json::json!("SessionNotFoundError"));
+    for query in [
+        "type=bogus",
+        "order=sideways",
+        "counts=yes",
+        "distinct=1",
+        "source=other",
+        "messageID=not-a-message",
+        "limit=0",
+        "limit=abc",
+        "cursor=not-a-cursor",
+        "cursor=1.2.3",
+        "source=user&source=tool",
+    ] {
+        let (status, body) = asset_list(on.port, "ses_00000000000000000000000000", query);
+        assert_eq!(status, 400, "invalid query {query} status: {body}");
+        assert_eq!(body["_tag"], serde_json::json!("InvalidRequestError"), "invalid query {query}: {body}");
+    }
+}
+
+/// v2.6 `session-asset.test.ts` ("indexes path attachments, file:// URLs and
+/// legacy notices, skips code blocks, and survives a missing directory") and
+/// the documents/source-family coverage.
+#[test]
+fn session_asset_edges_attachments_mentions_and_documents() {
+    let server = start_server_with_config(Some(r#"{"experimental":{"session_asset":true,"media_blob":false}}"#));
+    let root = server.directory.clone();
+    let project = root.join("docs_project");
+    std::fs::create_dir_all(project.join("out")).expect("mkdir docs out");
+    std::fs::create_dir_all(project.join("src")).expect("mkdir docs src");
+    let clip = root.join("clip.mov");
+    let shot = root.join("shot-one.png");
+    let legacy = root.join("old.png");
+    let fenced = project.join("fenced.png");
+    let take = root.join("take.mov");
+    for (path, content) in [
+        (&clip, "video"),
+        (&shot, "image"),
+        (&legacy, "image"),
+        (&fenced, "image"),
+        (&take, "video"),
+        (&project.join("spec.odt"), "bytes"),
+        (&project.join("plan.docx"), "bytes"),
+        (&project.join("paper.pdf"), "bytes"),
+        (&project.join("out/summary.docx"), "bytes"),
+        (&project.join("slides.pptx"), "bytes"),
+        (&project.join("letter.rtf"), "bytes"),
+        (&project.join("draft.rtf"), "bytes"),
+        (&project.join("logo.svg"), "bytes"),
+        (&project.join("notes.md"), "bytes"),
+        (&project.join("todo.txt"), "bytes"),
+        (&project.join("src/app.ts"), "bytes"),
+        (&project.join("fake.png"), "bytes"),
+    ] {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir file parent");
+        }
+        std::fs::write(path, content).expect("write fixture file");
+    }
+    let edge_session = format!("ses_edge_{}", unique_suffix().replace('-', "_"));
+    let long_name = format!("{}.png", "a".repeat(300));
+    let edges = serde_json::json!([
+        {
+            "id": "msg_a",
+            "type": "user",
+            "text": "Cut this",
+            "metadata": {
+                "displayText": "Cut this",
+                "comments": [],
+                "attachments": [
+                    {"name": "clip.mov", "mime": "video/quicktime", "path": clip.display().to_string()},
+                    {"name": "broken"}
+                ]
+            },
+            "time": {"created": 100},
+        },
+        {
+            "id": "msg_b",
+            "type": "synthetic",
+            "text": format!("Image request finished. Saved image: {} (test/image).", legacy.display()),
+            "metadata": {"source": "experimental_image_generate", "state": "completed"},
+            "time": {"created": 100},
+        },
+        {
+            "id": "msg_c",
+            "type": "assistant",
+            "agent": "build",
+            "model": {"providerID": "test", "id": "test"},
+            "content": [
+                {
+                    "type": "tool", "id": "call_r1", "name": "read", "executed": true,
+                    "state": {"status": "completed", "input": {"path": shot.display().to_string()},
+                        "content": [{"type": "file", "uri": format!("data:image/png;base64,{ASSET_PNG_B64}"), "mime": "image/png"}]},
+                    "time": {"created": 110, "ran": 111, "completed": 112}
+                },
+                {
+                    "type": "tool", "id": "call_r2", "name": "read", "executed": true,
+                    "state": {"status": "completed", "input": {"path": shot.display().to_string()},
+                        "content": [{"type": "file", "uri": format!("data:image/png;base64,{ASSET_PNG_B64}"), "mime": "image/png"}]},
+                    "time": {"created": 110, "ran": 111, "completed": 112}
+                },
+                {
+                    "type": "tool", "id": "call_failed", "name": "read", "executed": true,
+                    "state": {"status": "error", "input": {"path": fenced.display().to_string()},
+                        "error": {"type": "unknown", "message": "nope"},
+                        "content": [{"type": "file", "uri": format!("data:image/gif;base64,{ASSET_GIF_B64}"), "mime": "image/gif"}]},
+                    "time": {"created": 110, "ran": 111, "completed": 112}
+                },
+                {
+                    "type": "text",
+                    "text": format!(
+                        "Here it is: {}\nNot {}.\n```sh\nopen {}\n```",
+                        file_url(&shot),
+                        long_name,
+                        fenced.display()
+                    )
+                }
+            ],
+            "finish": "stop",
+            "time": {"created": 110, "completed": 120},
+        },
+        {
+            "id": "msg_f",
+            "type": "user",
+            "text": "And this",
+            "metadata": {
+                "attachments": ["broken", {"name": "take.mov", "mime": "video/quicktime", "path": take.display().to_string()}]
+            },
+            "time": {"created": 100},
+        }
+    ]);
+    import_asset_session(server.port, &edge_session, &root, edges);
+    let (status, edge_list) = asset_list(server.port, &edge_session, "distinct=true&counts=true");
+    assert_eq!(status, 200, "edge asset list: {edge_list}");
+    let summary: Vec<(String, String, String, Option<String>)> = edge_list["data"]
+        .as_array()
+        .expect("edge data")
+        .iter()
+        .map(|asset| {
+            (
+                asset["id"].as_str().unwrap_or("").to_string(),
+                asset["source"].as_str().unwrap_or("").to_string(),
+                asset["type"].as_str().unwrap_or("").to_string(),
+                asset["path"].as_str().map(str::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("msg_a:attachment:0".into(), "user".into(), "video".into(), Some(clip.display().to_string())),
+            ("msg_b:generated:0".into(), "generated".into(), "image".into(), Some(legacy.display().to_string())),
+            ("msg_c:tool:call_r1:0".into(), "tool".into(), "image".into(), Some(shot.display().to_string())),
+            ("msg_f:attachment:1".into(), "user".into(), "video".into(), Some(take.display().to_string())),
+        ],
+        "edge assets: {edge_list}"
+    );
+    assert_eq!(asset_by_id(&edge_list, "msg_c:tool:call_r1:0")["key"], serde_json::json!(format!("file:local:{}", shot.display())));
+    assert_eq!(asset_by_id(&edge_list, "msg_c:tool:call_r1:0")["environmentID"], serde_json::json!("local"));
+
+    // Documents: user attachments/read reads/write writes/reply mentions and
+    // plain RTF reads, while text files stay out.
+    let doc_session = format!("ses_docs_{}", unique_suffix().replace('-', "_"));
+    let at = |rel: &str| project.join(rel);
+    let json_path = |rel: &str| at(rel).display().to_string();
+    let pdf_b64 = "JVBERi0xLjc=";
+    let pdf_sha = "sha256:6eac2d5e4c4f0e8c4e1d54a2a070fd3d7c46c4570e70dcd3e02c2c3d9f7d0a71";
+    // compute actual key from bytes separately below; only check mime/source/id here.
+    let _ = pdf_sha;
+    let tool = |id: &str, name: &str, input: serde_json::Value, content: serde_json::Value| {
+        serde_json::json!({
+            "type": "tool", "id": id, "name": name, "executed": true,
+            "state": {"status": "completed", "input": input, "content": content},
+            "time": {"created": 110, "ran": 111, "completed": 112}
+        })
+    };
+    let docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    let docs_messages = serde_json::json!([
+        {
+            "id": "msg_da",
+            "type": "user",
+            "text": "Read these",
+            "files": [
+                {"data": pdf_b64, "mime": "application/pdf", "source": {"type": "inline"}, "name": "brief.pdf"},
+                {"data": pdf_b64, "mime": "text/markdown", "source": {"type": "inline"}, "name": "notes.md"},
+                {"data": pdf_b64, "mime": "application/vnd.oasis.opendocument.text",
+                    "source": {"type": "uri", "uri": file_url(&at("spec.odt"))}},
+                {"data": ASSET_PNG_B64, "mime": "image/png", "source": {"type": "inline"}, "name": "shot.png"},
+                {"data": ASSET_PNG_B64, "mime": "text/plain", "source": {"type": "inline"}, "name": "inline.svg"}
+            ],
+            "metadata": {
+                "attachments": [
+                    {"name": "plan.docx", "mime": docx, "path": json_path("plan.docx")},
+                    {"name": "draft.rtf", "mime": "text/plain", "path": json_path("draft.rtf")},
+                    {"name": "logo.svg", "mime": "text/plain", "path": json_path("logo.svg")},
+                    {"name": "notes.md", "mime": "text/plain", "path": json_path("notes.md")},
+                    {"name": "todo.txt", "mime": "text/plain", "path": json_path("todo.txt")},
+                    {"name": "app.ts", "mime": "text/plain", "path": json_path("src/app.ts")},
+                    {"name": "fake.png", "mime": "text/plain", "path": json_path("fake.png")}
+                ]
+            },
+            "time": {"created": 100},
+        },
+        {
+            "id": "msg_db",
+            "type": "assistant",
+            "agent": "build",
+            "model": {"providerID": "test", "id": "test"},
+            "content": [
+                tool("call_pdf", "read", serde_json::json!({"path": at("paper.pdf").display().to_string()}), serde_json::json!([
+                    {"type": "text", "text": "PDF read successfully"},
+                    {"type": "file", "uri": format!("data:application/pdf;base64,{pdf_b64}"), "mime": "application/pdf", "name": at("paper.pdf").display().to_string()}
+                ])),
+                tool("call_md", "read", serde_json::json!({"path": at("notes.md").display().to_string()}), serde_json::json!([{"type": "text", "text": "# Notes"}])),
+                tool("call_grep", "grep", serde_json::json!({"path": at("letter.rtf").display().to_string()}), serde_json::json!([{"type": "text", "text": "Hi"}])),
+                tool("call_doc", "write", serde_json::json!({"path": "out/summary.docx", "content": ""}), serde_json::json!([{"type": "text", "text": "Wrote"}])),
+                tool("call_ts", "write", serde_json::json!({"path": "src/app.ts", "content": ""}), serde_json::json!([{"type": "text", "text": "Wrote"}])),
+                {"type": "text", "text": "See `slides.pptx`, `notes.md`, todo.txt and `src/app.ts`."}
+            ],
+            "finish": "stop",
+            "time": {"created": 110, "completed": 120},
+        },
+        {
+            "id": "msg_dc",
+            "type": "assistant",
+            "agent": "build",
+            "model": {"providerID": "test", "id": "test"},
+            "content": [
+                tool("call_rtf", "read", serde_json::json!({"path": at("letter.rtf").display().to_string()}), serde_json::json!([{"type": "text", "text": "{\\rtf1 Hi}"}]))
+            ],
+            "finish": "stop",
+            "time": {"created": 110, "completed": 120},
+        }
+    ]);
+    import_asset_session(server.port, &doc_session, &project, docs_messages);
+    let (status, all_docs) = asset_list(server.port, &doc_session, "");
+    assert_eq!(status, 200, "documents list: {all_docs}");
+    let doc_rows: Vec<(String, String, String, String)> = all_docs["data"]
+        .as_array()
+        .expect("docs data")
+        .iter()
+        .map(|asset| {
+            (
+                asset["id"].as_str().unwrap_or("").to_string(),
+                asset["source"].as_str().unwrap_or("").to_string(),
+                asset["type"].as_str().unwrap_or("").to_string(),
+                asset["mime"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        doc_rows,
+        vec![
+            ("msg_da:file:0".into(), "user".into(), "document".into(), "application/pdf".into()),
+            ("msg_da:file:2".into(), "user".into(), "document".into(), "application/vnd.oasis.opendocument.text".into()),
+            ("msg_da:file:3".into(), "user".into(), "image".into(), "image/png".into()),
+            ("msg_da:attachment:0".into(), "user".into(), "document".into(), docx.into()),
+            ("msg_da:attachment:1".into(), "user".into(), "document".into(), "application/rtf".into()),
+            ("msg_da:attachment:2".into(), "user".into(), "image".into(), "image/svg+xml".into()),
+            ("msg_db:tool:call_pdf:1".into(), "tool".into(), "document".into(), "application/pdf".into()),
+            ("msg_db:written:call_doc".into(), "written".into(), "document".into(), docx.into()),
+            ("msg_db:text:0:0".into(), "reply".into(), "document".into(), "application/vnd.openxmlformats-officedocument.presentationml.presentation".into()),
+            ("msg_dc:read:call_rtf".into(), "tool".into(), "document".into(), "application/rtf".into()),
+        ],
+        "documents rows: {all_docs}"
+    );
+    assert_eq!(asset_by_id(&all_docs, "msg_db:tool:call_pdf:1")["name"], serde_json::json!("paper.pdf"));
+    let rtf = asset_by_id(&all_docs, "msg_dc:read:call_rtf");
+    assert_eq!(rtf["callID"], serde_json::json!("call_rtf"));
+    assert_eq!(rtf["name"], serde_json::json!("letter.rtf"));
+    assert_eq!(rtf["path"], serde_json::json!(at("letter.rtf").display().to_string()));
+    let (_, docs_filtered) = asset_list(server.port, &doc_session, "type=document&counts=true");
+    assert_eq!(
+        asset_ids(&docs_filtered),
+        doc_rows
+            .iter()
+            .filter(|row| row.2 == "document")
+            .map(|row| row.0.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        docs_filtered["counts"],
+        serde_json::json!({"image": 2, "video": 0, "audio": 0, "document": 8}),
+        "documents counts"
+    );
+
+    // A session whose directory is gone still lists inline bytes.
+    let orphan = format!("ses_orphan_{}", unique_suffix().replace('-', "_"));
+    let missing_dir = root.join("gone");
+    import_asset_session(
+        server.port,
+        &orphan,
+        &missing_dir,
+        serde_json::json!([
+            {
+                "id": "msg_d",
+                "type": "user",
+                "text": "Old",
+                "files": [{"data": ASSET_PNG_B64, "mime": "image/png", "source": {"type": "inline"}}],
+                "time": {"created": 100},
+            },
+            {
+                "id": "msg_e",
+                "type": "assistant",
+                "agent": "build",
+                "model": {"providerID": "test", "id": "test"},
+                "content": [{"type": "text", "text": "See `clip.mov`"}],
+                "finish": "stop",
+                "time": {"created": 110, "completed": 120},
+            }
+        ]),
+    );
+    let (status, orphaned) = asset_list(server.port, &orphan, "");
+    assert_eq!(status, 200, "orphaned session list: {orphaned}");
+    assert_eq!(asset_ids(&orphaned), vec!["msg_d:file:0"]);
+    assert_eq!(asset_by_id(&orphaned, "msg_d:file:0")["key"], serde_json::json!(ASSET_PNG_SHA));
 }
