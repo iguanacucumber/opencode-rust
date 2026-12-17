@@ -31,6 +31,11 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      # Code actions spawn `bun -e` (routes_misc/automation.rs); ubuntu
+      # runners don't preinstall Bun.
+      - name: Install Bun (code actions)
+        uses: oven-sh/setup-bun@v2
+
       - name: Run official suites and update README pass rate
         id: run
         continue-on-error: true
