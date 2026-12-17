@@ -398,7 +398,131 @@ fn voice_entry(
     })
 }
 
-async fn voice_models(State(s): State<crate::AppState>) -> impl IntoResponse {
+fn voice_provider_connection(provider: &str) -> bool {
+    match provider {
+        "opencode" => voice_connection("opencode", &["OPENCODE_API_KEY"], true),
+        "openai" => voice_connection("openai", &["OPENAI_API_KEY"], false),
+        "xai" => voice_connection("xai", &["XAI_API_KEY"], false),
+        "google" | "google-vertex" => voice_connection(
+            provider,
+            &["GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"],
+            false,
+        ),
+        other => voice_connection(other, &[], false),
+    }
+}
+
+fn config_str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str).filter(|text| !text.is_empty())
+}
+
+/// Configured realtime models (`realtime.protocol` on a provider model) from
+/// the request location's merged config, mirroring upstream `Voice.offered`
+/// custom entries. Returns `(engine index, entry JSON, available)`.
+fn config_realtime_voice_entries(cfg: &Value) -> Vec<(usize, Value, bool)> {
+    let mut out: Vec<(usize, Value, bool)> = Vec::new();
+    for section in ["providers", "provider"] {
+        let Some(providers) = cfg.get(section).and_then(Value::as_object) else {
+            continue;
+        };
+        for (provider_id, provider) in providers {
+            if provider_id.is_empty() || !provider.is_object() {
+                continue;
+            }
+            let Some(raw_models) = provider.get("models") else {
+                continue;
+            };
+            let entries: Vec<(Option<&str>, &Value)> = match raw_models {
+                Value::Object(map) => map.iter().map(|(key, model)| (Some(key.as_str()), model)).collect(),
+                Value::Array(items) => items.iter().map(|model| (None, model)).collect(),
+                _ => continue,
+            };
+            for (key, raw) in entries {
+                if !raw.is_object() {
+                    continue;
+                }
+                let Some(realtime) = raw.get("realtime").filter(|value| value.is_object()) else {
+                    continue;
+                };
+                let Some(protocol) = config_str_field(realtime, "protocol") else {
+                    continue;
+                };
+                let Some(engine_index) = VOICE_ENGINES.iter().position(|engine| engine.id == protocol) else {
+                    continue;
+                };
+                let engine = &VOICE_ENGINES[engine_index];
+                let transports: Vec<String> = realtime
+                    .get("transports")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter(|transport| engine.transports.contains(transport))
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_else(|| engine.transports.iter().map(|value| (*value).to_owned()).collect());
+                if transports.is_empty() {
+                    continue;
+                }
+                let Some(id) = raw
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| raw.get("modelID").and_then(Value::as_str).filter(|value| !value.is_empty()))
+                    .or_else(|| key.filter(|value| !value.is_empty()))
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                let name = config_str_field(raw, "name").unwrap_or(&id).to_owned();
+                let model_settings = raw.get("settings").filter(|value| value.is_object());
+                let provider_settings = provider.get("settings").filter(|value| value.is_object());
+                let base_url = model_settings
+                    .and_then(|settings| config_str_field(settings, "baseURL").or_else(|| config_str_field(settings, "base_url")))
+                    .or_else(|| config_str_field(raw, "baseURL").or_else(|| config_str_field(raw, "base_url")))
+                    .or_else(|| {
+                        provider_settings.and_then(|settings| {
+                            config_str_field(settings, "baseURL").or_else(|| config_str_field(settings, "base_url"))
+                        })
+                    })
+                    .or_else(|| config_str_field(provider, "baseURL").or_else(|| config_str_field(provider, "base_url")));
+                let configured_key = model_settings
+                    .and_then(|settings| config_str_field(settings, "apiKey").or_else(|| config_str_field(settings, "api_key")))
+                    .or_else(|| config_str_field(raw, "apiKey").or_else(|| config_str_field(raw, "api_key")))
+                    .or_else(|| {
+                        provider_settings.and_then(|settings| {
+                            config_str_field(settings, "apiKey").or_else(|| config_str_field(settings, "api_key"))
+                        })
+                    })
+                    .or_else(|| config_str_field(provider, "apiKey").or_else(|| config_str_field(provider, "api_key")));
+                let auth = config_str_field(realtime, "auth").unwrap_or("ephemeral");
+                let has_endpoint = provider_id == engine.provider || base_url.is_some();
+                let has_credential = auth == "none"
+                    || configured_key.is_some()
+                    || (voice_provider_connection(provider_id) && auth != "direct");
+                let available = has_endpoint && has_credential;
+                let entry = json!({
+                    "model": format!("{provider_id}/{id}"),
+                    "name": name,
+                    "engine": engine.id,
+                    "provider": provider_id,
+                    "transports": transports,
+                    "available": available,
+                });
+                out.push((engine_index, entry, available));
+            }
+        }
+    }
+    out
+}
+
+async fn voice_models(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     // Fake-service seam (`voice.test.ts`): protocol success for this route
     // is bare `{data}` with no location sibling (exact-body assertion
     // upstream), unlike the native located envelope below.
@@ -413,18 +537,28 @@ async fn voice_models(State(s): State<crate::AppState>) -> impl IntoResponse {
             return Json(json!({"data": models})).into_response();
         }
     }
+    // Voice discovery resolves in the request's workspace location (v2.6):
+    // query `location[directory]` / `x-opencode-directory` selects the
+    // config merged into the offered realtime models, and errors map to
+    // LocationNotFound before provider discovery.
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let dir = crate::request_dir(&s, &pairs, &headers);
+    if let Some(gate) = crate::loc_gate(&dir) {
+        return gate;
+    }
     // Upstream core `voice.ts` `source()`/`offered()`/`models()`:
     // each engine's voices come from the models.dev snapshot, filtered to
     // the API that engine speaks (`live`, `realtime`,
     // `bidi-generate-content`). Without a provider connection they list
     // unavailable sorted by `releaseDate` newest first; with a connection
     // they list the enabled realtime models the model service offers,
-    // newest first (config models override snapshot entries). An engine
-    // is available when its provider has a connection (active stored
-    // credential first, then a non-empty env var); `openai-live`
-    // additionally falls back to the hosted OpenCode Console connection
-    // (key or OAuth sign-in), which also becomes the entry's provider.
-    // `default` is the first available model, omitted when none is.
+    // newest first (config models override snapshot entries). Custom
+    // realtime models (`realtime.protocol`) come first when available and
+    // last when not. An engine is available when its provider has a
+    // connection (active stored credential first, then a non-empty env var);
+    // `openai-live` additionally falls back to the hosted OpenCode Console
+    // connection (key or OAuth sign-in), which also becomes the entry's
+    // provider. `default` is the first available model, omitted when none is.
     let openai_conn = voice_connection("openai", &["OPENAI_API_KEY"], false);
     let hosted_conn = voice_connection("opencode", &["OPENCODE_API_KEY"], true);
     let xai_conn = voice_connection("xai", &["XAI_API_KEY"], false);
@@ -434,10 +568,15 @@ async fn voice_models(State(s): State<crate::AppState>) -> impl IntoResponse {
         false,
     );
     let catalog = crate::catalog::voices_snapshot();
-    let registry_guard = s.registry.models.read().ok();
-    let registry_models: &[crate::types::ModelInfo] = registry_guard
-        .as_deref()
-        .map_or(&[], |models| models.as_slice());
+    let location_config = crate::config::load(&dir).raw;
+    let custom = config_realtime_voice_entries(&location_config);
+    let location_models = crate::catalog::config_models(&location_config);
+    let registry_models_owned = if location_models.is_empty() {
+        s.registry.models_snapshot()
+    } else {
+        crate::catalog::merge_models(s.registry.models_snapshot(), location_models)
+    };
+    let registry_models: &[crate::types::ModelInfo] = &registry_models_owned;
 
     struct VoiceOffer {
         voice_id: String,
@@ -447,7 +586,11 @@ async fn voice_models(State(s): State<crate::AppState>) -> impl IntoResponse {
         enabled: bool,
     }
 
-    let mut entries: Vec<Value> = Vec::new();
+    let mut entries: Vec<Value> = custom
+        .iter()
+        .filter(|(_, _, available)| *available)
+        .map(|(_, entry, _)| entry.clone())
+        .collect();
     for engine in &VOICE_ENGINES {
         let (found, provider) = match engine.id {
             "openai-live" => {
@@ -486,7 +629,7 @@ async fn voice_models(State(s): State<crate::AppState>) -> impl IntoResponse {
                 enabled: true,
             })
             .collect();
-        // Config models merged into the registry override snapshot
+        // Config models merged for this location override snapshot
         // entries (including enabled:false hiding a voice while connected),
         // but only models whose modelID is a models.dev voice qualify.
         for model in registry_models {
@@ -524,6 +667,12 @@ async fn voice_models(State(s): State<crate::AppState>) -> impl IntoResponse {
             ));
         }
     }
+    entries.extend(
+        custom
+            .iter()
+            .filter(|(_, _, available)| !*available)
+            .map(|(_, entry, _)| entry.clone()),
+    );
     let default = entries
         .iter()
         .find(|entry| entry.get("available").and_then(Value::as_bool) == Some(true))
@@ -535,7 +684,7 @@ async fn voice_models(State(s): State<crate::AppState>) -> impl IntoResponse {
     {
         object.insert("default".to_owned(), json!(default));
     }
-    Json(located(&s.directory, data)).into_response()
+    Json(located(&dir, data)).into_response()
 }
 /// Active stored credential entry for an integration (used by websearch
 /// providers to resolve keys and account-scoped `integration.use` policy).
@@ -1738,6 +1887,7 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/generate/video", post(generate_video_create))
         .route("/api/experimental/generate/video/{id}", get(generate_video_get))
         .route("/api/experimental/generate/decisions", post(generate_decisions_handler))
+        .route("/api/experimental/location/scratch", post(location_scratch))
         .route("/api/experimental/config", patch(config_patch))
         .route(
             "/api/experimental/blob",

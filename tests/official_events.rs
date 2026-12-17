@@ -4258,3 +4258,37 @@ fn event_ignores_directory_and_session_query_params() {
         "event in another directory/session still delivered (params ignored)",
     );
 }
+
+/// v2.6 voice discovery in the request's workspace location: a realtime
+/// model configured only in the header-selected workspace's
+/// `.opencode/opencode.json` appears when the hosted provider is connected,
+/// and the response location echoes that workspace directory.
+#[test]
+fn voice_models_discover_realtime_models_in_request_location() {
+    let server = start_server_with_env(&[("OPENCODE_API_KEY", "test-opencode-key")]);
+    let workspace = std::env::temp_dir().join(format!("opencode-rust-voice-location-{}", unique_suffix()));
+    std::fs::create_dir_all(workspace.join(".opencode")).expect("create workspace config dir");
+    std::fs::write(
+        workspace.join(".opencode/opencode.json"),
+        r#"{"providers":{"opencode":{"models":{"jeff-live":{"name":"Jeff Live","type":"realtime","family":"gpt-live","realtime":{"protocol":"openai-live","transports":["webrtc"]},"settings":{"baseURL":"https://opencode.ai/inference/openai/v1"},"capabilities":{"tools":true,"input":["text","audio"],"output":["text","audio"]}}}}}}"#,
+    )
+    .expect("write workspace config");
+    let workspace_str = workspace.display().to_string();
+    let resp = http_request_with_headers(
+        server.port,
+        "GET",
+        "/api/experimental/voice/models",
+        None,
+        &[("x-opencode-directory", &workspace_str)],
+    );
+    let _ = std::fs::remove_dir_all(&workspace);
+    assert_eq!(resp.status, 200, "voice location models body: {}", resp.body);
+    assert_contains(&resp.body, "\"model\":\"opencode/jeff-live\"", "workspace realtime model offered");
+    assert_contains(&resp.body, "\"default\":\"opencode/jeff-live\"", "workspace realtime model default");
+    assert_contains(&resp.body, "\"name\":\"Jeff Live\"", "workspace realtime model name");
+    assert_contains(
+        &resp.body,
+        &format!("\"location\":{{\"directory\":\"{workspace_str}\"}}"),
+        "voice models location echoes request workspace",
+    );
+}

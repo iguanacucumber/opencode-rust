@@ -1570,6 +1570,18 @@ pub struct Db {
     path: Option<PathBuf>,
 }
 
+/// Result of [`Db::delete_catalog_if_unreferenced`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteCatalogOutcome {
+    /// No catalog row named `id` (HTTP 404).
+    NotFound,
+    /// A session still references the blob (by catalog id or bare content
+    /// hash); nothing was changed (HTTP 409).
+    InUse,
+    /// Row removed; contains the hash when its shared bytes were released.
+    Deleted(Option<String>),
+}
+
 impl Db {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
@@ -2929,6 +2941,49 @@ impl Db {
     /// row is dropped in the same transaction. Returns `Some(hash)` iff the
     /// row existed and its bytes were unreferenced/dropped; `None` for a
     /// missing id or when bytes are retained. Missing id -> `None`.
+    /// Delete catalog row `id` only when no session references it, in one
+    /// transaction (upstream `BlobStore.remove`: reference check before delete;
+    /// `BlobRefTable.blob_id = id`). Rust also keys media refs by bare content
+    /// hash, so a hash-keyed reference to the same bytes blocks deletion too.
+    pub fn delete_catalog_if_unreferenced(&self, id: &str) -> anyhow::Result<DeleteCatalogOutcome> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let hash: Option<String> = tx
+            .query_row("SELECT hash FROM blob_catalog WHERE id = ?1", [id], |row| row.get(0))
+            .optional()?;
+        let Some(hash) = hash else {
+            return Ok(DeleteCatalogOutcome::NotFound);
+        };
+        let referenced: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM blob_refs WHERE blob_id = ?1 OR blob_id = ?2 LIMIT 1",
+                rusqlite::params![id, hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if referenced.is_some() {
+            return Ok(DeleteCatalogOutcome::InUse);
+        }
+        tx.execute("DELETE FROM blob_catalog WHERE id = ?1", [id])?;
+        let remaining_catalog: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM blob_catalog WHERE hash = ?1",
+            [&hash],
+            |row| row.get(0),
+        )?;
+        let remaining_refs: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM blob_refs \
+             WHERE blob_id = ?1 OR blob_id IN (SELECT id FROM blob_catalog WHERE hash = ?1)",
+            [&hash],
+            |row| row.get(0),
+        )?;
+        let unreferenced = remaining_catalog == 0 && remaining_refs == 0;
+        if unreferenced {
+            tx.execute("DELETE FROM blobs WHERE hash = ?1", [&hash])?;
+        }
+        tx.commit()?;
+        Ok(DeleteCatalogOutcome::Deleted(unreferenced.then_some(hash)))
+    }
+
     pub fn delete_catalog(&self, id: &str) -> anyhow::Result<Option<String>> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;

@@ -186,6 +186,27 @@ pub fn gen_id(prefix: &str) -> String {
     format!("{prefix}_{}", String::from_utf8_lossy(&s))
 }
 
+/// Lowercase RFC 4122 version 4 UUID (upstream `crypto.randomUUID`): scratch
+/// project directories use one as the folder name and project id suffix.
+pub(crate) fn gen_uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    if !read_urandom(&mut bytes) {
+        let seed = (now_ms() as u128) ^ ((std::process::id() as u128) << 32);
+        bytes = seed.to_le_bytes();
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
 /// Bare upstream error body: `{_tag, message, ...extra}` (never wrapped in `{data}`).
 ///
 /// Every `*ErrorEncoded` schema is `additionalProperties: false`, so `extra`
