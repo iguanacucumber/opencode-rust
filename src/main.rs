@@ -945,7 +945,12 @@ async fn session_move(State(s): State<AppState>, Path(id): Path<String>, Json(bo
     else {
         return (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request("missing directory"))).into_response();
     };
-    match s.engine.move_session(&id, directory) {
+    let workspace_id = body
+        .get("workspaceID")
+        .and_then(|v| v.as_str())
+        .filter(|workspace_id| !workspace_id.is_empty())
+        .map(str::to_owned);
+    match s.engine.move_session_with_workspace(&id, directory, workspace_id) {
         Ok(_) => {
             routes_misc::purge_session_interactions(&id);
             StatusCode::NO_CONTENT.into_response()

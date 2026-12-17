@@ -1345,6 +1345,225 @@ fn automation_shell_running_timeout_and_code_timeout() {
     assert!(!body.contains("\"running\":true"), "code run finishes before response: {body}");
 }
 
+/// Upstream automation 2.6 lifecycle gates: workspace-confined sessions
+/// cannot create or update automations and pause running shell/code actions;
+/// closed Code Mode worker targets fail without admitting a prompt (and stay
+/// active/uncounted); targets moved to another project and vanished
+/// directories pause with the exact upstream reasons.
+#[test]
+fn automation_workspace_closed_worker_and_missing_directory_gates() {
+    let server = start_server();
+    let dir = server.directory.display().to_string();
+    write_dir_config(&server, "{\"automations\":true}");
+    let create_session = |body: &str| -> String {
+        let (status, response) = http_request("POST", server.port, "/api/session", Some(body));
+        assert_eq!(status, 200, "session create body: {response}");
+        json_id_with_prefix(&response, "ses_")
+    };
+    let create_automation = |payload: &str| -> (u16, String) {
+        http_request("POST", server.port, "/api/experimental/automation", Some(payload))
+    };
+    let run_automation = |id: &str| -> (u16, String) {
+        http_request(
+            "POST",
+            server.port,
+            &format!("/api/experimental/automation/{id}/run"),
+            Some(""),
+        )
+    };
+
+    // Every action type is refused when the owning session is confined to a
+    // workspace environment.
+    let workspace_session = create_session(&format!(
+        "{{\"location\":{{\"directory\":\"{dir}\",\"workspaceID\":\"wrk_automation_create\"}}}}"
+    ));
+    for action in [
+        r#"{"type":"prompt","prompt":"ping"}"#.to_string(),
+        r#"{"type":"shell","command":"echo x"}"#.to_string(),
+        r#"{"type":"code","code":"return"}"#.to_string(),
+    ] {
+        let (status, body) = create_automation(&format!(
+            "{{\"sessionID\":\"{workspace_session}\",\"name\":\"sandboxed\",\"trigger\":{{\"type\":\"every\",\"every\":\"1 hour\"}},\"action\":{action}}}"
+        ));
+        assert_eq!(status, 400, "workspace create refused: {body}");
+        assert_contains(
+            &body,
+            "Create or update an automation from a local session, not one in a workspace environment",
+            "workspace create message",
+        );
+    }
+    let (status, list) = http_request("GET", server.port, "/api/experimental/automation", None);
+    assert_eq!(status, 200, "automation list body: {list}");
+    assert_contains(&list, "\"data\":[]", "no workspace automation stored");
+
+    // An existing local automation cannot be updated after its owner moves
+    // into a workspace environment.
+    let updating_session = create_session("{}");
+    let (status, body) = create_automation(&format!(
+        "{{\"sessionID\":\"{updating_session}\",\"name\":\"mobile\",\"trigger\":{{\"type\":\"every\",\"every\":\"1 hour\"}},\"action\":{{\"type\":\"prompt\",\"prompt\":\"ping\"}}}}"
+    ));
+    assert_eq!(status, 200, "mobile automation create body: {body}");
+    let mobile_id = json_id_with_prefix(&body, "aut_");
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        &format!("/api/session/{updating_session}/move"),
+        Some(&format!(
+            "{{\"directory\":\"{dir}\",\"workspaceID\":\"wrk_automation_update\"}}"
+        )),
+    );
+    assert_eq!(status, 204, "move owner into workspace body: {body}");
+    let (status, body) = http_request(
+        "PATCH",
+        server.port,
+        &format!("/api/experimental/automation/{mobile_id}"),
+        Some(r#"{"name":"renamed"}"#),
+    );
+    assert_eq!(status, 400, "workspace update refused: {body}");
+    assert_contains(
+        &body,
+        "Create or update an automation from a local session, not one in a workspace environment",
+        "workspace update message",
+    );
+
+    // Shell action paused once its session becomes workspace-confined.
+    let shell_session = create_session("{}");
+    let (status, body) = create_automation(&format!(
+        "{{\"sessionID\":\"{shell_session}\",\"name\":\"confined\",\"trigger\":{{\"type\":\"every\",\"every\":\"1 hour\"}},\"action\":{{\"type\":\"shell\",\"command\":\"echo should-not-run\"}}}}"
+    ));
+    assert_eq!(status, 200, "confined shell create body: {body}");
+    let confined_shell_id = json_id_with_prefix(&body, "aut_");
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        &format!("/api/session/{shell_session}/move"),
+        Some(&format!(
+            "{{\"directory\":\"{dir}\",\"workspaceID\":\"wrk_automation_shell\"}}"
+        )),
+    );
+    assert_eq!(status, 204, "move shell owner into workspace body: {body}");
+    let (status, body) = run_automation(&confined_shell_id);
+    assert_eq!(status, 200, "confined shell run body: {body}");
+    assert_contains(&body, "\"status\":\"paused\"", "confined shell paused");
+    assert_contains(&body, "\"runCount\":0", "confined shell run count");
+    assert_contains(
+        &body,
+        "\"lastOutput\":\"The session that authorized this command runs in a workspace environment\"",
+        "confined shell reason",
+    );
+
+    // Code action paused once its session becomes workspace-confined.
+    let code_session = create_session("{}");
+    let (status, body) = create_automation(&format!(
+        "{{\"sessionID\":\"{code_session}\",\"name\":\"read\",\"trigger\":{{\"type\":\"every\",\"every\":\"1 hour\"}},\"action\":{{\"type\":\"code\",\"code\":\"return\"}}}}"
+    ));
+    assert_eq!(status, 200, "confined code create body: {body}");
+    let confined_code_id = json_id_with_prefix(&body, "aut_");
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        &format!("/api/session/{code_session}/move"),
+        Some(&format!(
+            "{{\"directory\":\"{dir}\",\"workspaceID\":\"wrk_automation_run\"}}"
+        )),
+    );
+    assert_eq!(status, 204, "move code owner into workspace body: {body}");
+    let (status, body) = run_automation(&confined_code_id);
+    assert_eq!(status, 200, "confined code run body: {body}");
+    assert_contains(&body, "\"status\":\"paused\"", "confined code paused");
+    assert_contains(&body, "\"runCount\":0", "confined code run count");
+    assert_contains(
+        &body,
+        "\"lastOutput\":\"The session that authorized this automation's tools runs in a workspace environment\"",
+        "confined code reason",
+    );
+
+    // A closed Code Mode worker target is not admitted: active, uncounted,
+    // no inbox or wake, lastOutput carries the closed/read-only message.
+    let closed_session = create_session("{}");
+    let (status, body) = http_request(
+        "PATCH",
+        server.port,
+        &format!("/api/session/{closed_session}"),
+        Some(&format!(
+            "{{\"metadata\":{{\"codemodeAgent\":{{\"childID\":\"{closed_session}\",\"structured\":false,\"closed\":true}}}}}}"
+        )),
+    );
+    assert_eq!(status, 204, "close worker patch body: {body}");
+    let (status, body) = create_automation(&format!(
+        "{{\"sessionID\":\"{closed_session}\",\"name\":\"check\",\"trigger\":{{\"type\":\"every\",\"every\":\"1 hour\"}},\"action\":{{\"type\":\"prompt\",\"prompt\":\"check\"}}}}"
+    ));
+    assert_eq!(status, 200, "closed target automation create body: {body}");
+    let closed_automation_id = json_id_with_prefix(&body, "aut_");
+    let (status, body) = run_automation(&closed_automation_id);
+    assert_eq!(status, 200, "closed target run body: {body}");
+    assert_contains(&body, "\"status\":\"active\"", "closed target stays active");
+    assert_contains(&body, "\"runCount\":0", "closed target run not counted");
+    assert_contains(&body, "\"lastOutcome\":\"failed\"", "closed target failed outcome");
+    assert_contains(
+        &body,
+        &format!("\"lastOutput\":\"Session is closed and read-only: {closed_session}\""),
+        "closed target message",
+    );
+    let (status, inbox) = http_request(
+        "GET",
+        server.port,
+        &format!("/api/session/{closed_session}/inbox"),
+        None,
+    );
+    assert_eq!(status, 200, "closed target inbox body: {inbox}");
+    assert_contains(&inbox, "\"data\":[]", "closed target admitted no prompt");
+
+    // A target session moved to another project pauses the automation.
+    let owner_session = create_session("{}");
+    let target_session = create_session("{}");
+    let (status, body) = create_automation(&format!(
+        "{{\"sessionID\":\"{owner_session}\",\"name\":\"nudge\",\"trigger\":{{\"type\":\"every\",\"every\":\"1 hour\"}},\"action\":{{\"type\":\"prompt\",\"prompt\":\"go\",\"to\":{{\"session\":\"{target_session}\"}}}}}}"
+    ));
+    assert_eq!(status, 200, "targeted automation create body: {body}");
+    let targeted_id = json_id_with_prefix(&body, "aut_");
+    let other_project = server.directory.join("other-project");
+    std::fs::create_dir_all(&other_project).expect("create other project dir");
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        &format!("/api/session/{target_session}/move"),
+        Some(&format!("{{\"directory\":\"{}\"}}", other_project.display())),
+    );
+    assert_eq!(status, 204, "move target to another project body: {body}");
+    let (status, body) = run_automation(&targeted_id);
+    assert_eq!(status, 200, "moved target run body: {body}");
+    assert_contains(&body, "\"status\":\"paused\"", "moved target paused");
+    assert_contains(
+        &body,
+        &format!("\"lastOutput\":\"Target session {target_session} moved to another project\""),
+        "moved target reason",
+    );
+
+    // A vanished automation directory pauses the run with the saved path.
+    let ephemeral = server.directory.join("ephemeral-automation-dir");
+    std::fs::create_dir_all(&ephemeral).expect("create ephemeral dir");
+    let ephemeral_string = ephemeral.display().to_string();
+    let ephemeral_session = create_session(&format!(
+        "{{\"location\":{{\"directory\":\"{ephemeral_string}\"}}}}"
+    ));
+    let (status, body) = create_automation(&format!(
+        "{{\"sessionID\":\"{ephemeral_session}\",\"name\":\"poll\",\"trigger\":{{\"type\":\"every\",\"every\":\"1 hour\"}},\"action\":{{\"type\":\"prompt\",\"prompt\":\"poll\"}}}}"
+    ));
+    assert_eq!(status, 200, "ephemeral automation create body: {body}");
+    let ephemeral_id = json_id_with_prefix(&body, "aut_");
+    std::fs::remove_dir_all(&ephemeral).expect("remove ephemeral dir");
+    let (status, body) = run_automation(&ephemeral_id);
+    assert_eq!(status, 200, "vanished directory run body: {body}");
+    assert_contains(&body, "\"status\":\"paused\"", "vanished directory paused");
+    assert_contains(
+        &body,
+        &format!("\"lastOutput\":\"Directory no longer exists: {ephemeral_string}\""),
+        "vanished directory reason",
+    );
+    let _ = std::fs::remove_dir_all(&other_project);
+}
+
 /// C (+WS/SSE): `browser-tunnel.test.ts:1-21,72-200` — waits for the
 /// `opencode.browser` plugin, RPC `Browser.Definition`, ticket-gated
 /// WS upgrade, `StreamWire` tunnel frames, SSE attach events.

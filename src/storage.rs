@@ -805,9 +805,9 @@ fn sanitize_export(data: &mut Value) {
 
 fn session_upsert_on(conn: &Connection, s: &Value) -> rusqlite::Result<usize> {
     conn.execute(
-        "INSERT INTO sessions(id,project_id,directory,agent,model_json,title,cost,tokens_json,time_created,time_updated,parent_id,location_json,metadata_json,permissions_json,time_archived,revert_json)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
-         ON CONFLICT(id) DO UPDATE SET directory=COALESCE(excluded.directory, sessions.directory), agent=excluded.agent, model_json=excluded.model_json, title=excluded.title, tokens_json=excluded.tokens_json, time_updated=excluded.time_updated, parent_id=excluded.parent_id, location_json=excluded.location_json, metadata_json=excluded.metadata_json, permissions_json=excluded.permissions_json, time_archived=excluded.time_archived, revert_json=COALESCE(excluded.revert_json, sessions.revert_json)",
+        "INSERT INTO sessions(id,project_id,directory,agent,model_json,title,cost,tokens_json,time_created,time_updated,parent_id,location_json,metadata_json,permissions_json,time_archived,revert_json,workspace_id)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+         ON CONFLICT(id) DO UPDATE SET directory=COALESCE(excluded.directory, sessions.directory), agent=excluded.agent, model_json=excluded.model_json, title=excluded.title, tokens_json=excluded.tokens_json, time_updated=excluded.time_updated, parent_id=excluded.parent_id, location_json=excluded.location_json, metadata_json=excluded.metadata_json, permissions_json=excluded.permissions_json, time_archived=excluded.time_archived, revert_json=COALESCE(excluded.revert_json, sessions.revert_json), workspace_id=excluded.workspace_id",
         rusqlite::params![
             s.get("id").and_then(|v| v.as_str()),
             s.get("projectID").and_then(|v| v.as_str()),
@@ -827,6 +827,7 @@ fn session_upsert_on(conn: &Connection, s: &Value) -> rusqlite::Result<usize> {
             // Absent/null `revert` leaves any stored revert state intact
             // (COALESCE above); clearing is `Db::set_revert(None)`.
             s.get("revert").filter(|v| !v.is_null()).map(|v| v.to_string()),
+            s.pointer("/location/workspaceID").and_then(|v| v.as_str()),
         ],
     )
 }
