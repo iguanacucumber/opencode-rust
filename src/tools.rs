@@ -273,9 +273,29 @@ It is important to remember:
                     "name": {"type": "string"},
                     "trigger": {"type": "object"},
                     "action": {"type": "object"},
-                    "expires": {"type": "string"}
+                    "expires": {"type": "string"},
+                    "timeout": {"type": "string"},
+                    "state": {}
                 },
                 "required": ["name", "trigger", "action"]
+            }),
+            freeform: None,
+        },
+        ToolDef {
+            name: "automation_update".into(),
+            description: "Update an automation in place; omitted fields stay unchanged.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "trigger": {"type": "object"},
+                    "action": {"type": "object"},
+                    "expires": {"anyOf": [{"type": "string"}, {"enum": [false]}]},
+                    "timeout": {"anyOf": [{"type": "string"}, {"enum": [false]}]},
+                    "state": {}
+                },
+                "required": ["id"]
             }),
             freeform: None,
         },
@@ -2456,7 +2476,7 @@ pub fn is_machine_tool(name: &str) -> bool {
 pub fn is_automation_tool(name: &str) -> bool {
     matches!(
         name,
-        "automation_create" | "automation_list" | "automation_pause" | "automation_resume" | "automation_delete"
+        "automation_create" | "automation_update" | "automation_list" | "automation_pause" | "automation_resume" | "automation_delete"
     )
 }
 

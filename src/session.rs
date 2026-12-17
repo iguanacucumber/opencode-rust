@@ -5310,6 +5310,10 @@ async fn execute_automation_or_events_tool(
                 .map_err(|error| error.message())?;
             Ok(crate::routes_misc::automation_info(&entry).to_string())
         }
+        "automation_update" => {
+            let value = crate::routes_misc::automation_tool_update(engine, &invocation.session_id, args).await?;
+            Ok(value.to_string())
+        }
         "automation_list" => {
             let value = crate::routes_misc::automation_tool_list(engine, &invocation.session_id)?;
             Ok(value.to_string())

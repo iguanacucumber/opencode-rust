@@ -247,10 +247,27 @@ pub(crate) fn automation_id_invalid(id: &str) -> Option<axum::response::Response
 
 pub(crate) fn automation_info(entry: &Value) -> Value {
     let mut out = entry.clone();
+    let running = out.get("id").and_then(Value::as_str).is_some_and(automation_is_running);
     if let Some(obj) = out.as_object_mut() {
         obj.retain(|k, _| !k.starts_with('_'));
+        // `state: null` is internal (code input default) and omitted upstream.
+        if obj.get("state").is_some_and(Value::is_null) {
+            obj.remove("state");
+        }
+        obj.remove("running");
+        if running {
+            obj.insert("running".to_string(), json!(true));
+        }
     }
     out
+}
+
+pub(crate) fn automation_is_running(id: &str) -> bool {
+    AUTOMATIONS_RUNNING
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .any(|running| running == id)
 }
 
 pub(crate) fn dir_config_raw(dir: &str) -> Value {
@@ -555,24 +572,29 @@ pub(crate) fn automation_advance(entry: &Value, now: i64, manual: bool, force_do
 
 pub(crate) fn automation_apply_advance(id: &str, snapshot: &Value, now: i64, manual: bool, force_done: bool) {
     let (status, next, has_next) = automation_advance(snapshot, now, manual, force_done);
+    let snapshot_trigger = snapshot.get("trigger").cloned().unwrap_or(Value::Null);
     automation_store_update(id, |obj| {
-        if let Some(st) = status {
-            obj.insert("status".to_string(), json!(st));
-        }
-        if has_next {
-            if let Some(n) = next {
-                obj.insert("nextDueAt".to_string(), json!(n));
+        // An edit that replaced the trigger while this run was in flight owns
+        // the schedule; still record time but leave its new trigger/slot.
+        let trigger_matches = obj.get("trigger").cloned().unwrap_or(Value::Null) == snapshot_trigger;
+        if trigger_matches {
+            if let Some(st) = status {
+                obj.insert("status".to_string(), json!(st));
             }
-        } else {
-            obj.remove("nextDueAt");
+            if has_next {
+                if let Some(n) = next {
+                    obj.insert("nextDueAt".to_string(), json!(n));
+                }
+            } else {
+                obj.remove("nextDueAt");
+            }
         }
-        obj.insert(
-            "time".to_string(),
-            json!({
-                "created": snapshot.pointer("/time/created").cloned().unwrap_or_else(|| json!(now)),
-                "updated": now,
-            }),
-        );
+        let created = obj
+            .get("time")
+            .and_then(|time| time.get("created"))
+            .cloned()
+            .unwrap_or_else(|| snapshot.pointer("/time/created").cloned().unwrap_or_else(|| json!(now)));
+        obj.insert("time".to_string(), json!({"created": created, "updated": now}));
     });
 }
 
@@ -584,7 +606,16 @@ pub(crate) fn automation_apply_advance(id: &str, snapshot: &Value, now: i64, man
 // CAPTURE_CAP_BYTES per stream, bounding memory while a command runs.
 pub(crate) const CAPTURE_CAP_BYTES: usize = 100 * 1024;
 pub(crate) const DEFAULT_SHELL_TIMEOUT_MS: u64 = 120_000;
-pub(crate) const CODE_ACTION_TIMEOUT_MS: u64 = 30_000;
+
+/// Configured automation timeout for code/shell actions (`None` = no limit).
+pub(crate) fn automation_timeout_ms(entry: &Value) -> Option<u64> {
+    entry
+        .get("timeout")
+        .and_then(Value::as_str)
+        .and_then(parse_duration_ms)
+        .filter(|ms| *ms > 0)
+        .and_then(|ms| u64::try_from(ms).ok())
+}
 
 pub(crate) fn cap_output_bytes(s: &str, max: usize) -> String {
     if s.len() <= max {
@@ -645,14 +676,19 @@ pub(crate) fn run_command_capped_blocking(
     timeout_ms: u64,
     on_pid: impl FnOnce(u32),
 ) -> CapturedCommand {
-    let mut child = match std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    command
         .args(args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
             return CapturedCommand {
@@ -684,8 +720,7 @@ pub(crate) fn run_command_capped_blocking(
         };
         let _ = tx.send(result);
     });
-    // `timeout_ms == 0` means wait until the command exits (tools.rs semantics);
-    // callers here always pass a positive deadline.
+    // `timeout_ms == 0` means wait until the command exits (tools.rs semantics).
     let outcome = if timeout_ms == 0 {
         match rx.recv() {
             Ok(v) => Ok(v),
@@ -715,6 +750,18 @@ pub(crate) fn run_command_capped_blocking(
         },
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             if let Ok(mut guard) = child.lock() {
+                #[cfg(unix)]
+                {
+                    // Kill the whole process group (child spawned with process_group(0))
+                    // so descendants such as `sleep` stop too and release pipes.
+                    let pgid = guard.id();
+                    let _ = std::process::Command::new("kill")
+                        .args(["-KILL", &format!("-{pgid}")])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
                 let _ = guard.kill();
                 let _ = guard.wait();
             }
@@ -778,13 +825,16 @@ pub(crate) async fn execute_code_action(s: &crate::AppState, entry: &Value, code
         "const input = {{ state: {state_json}, now: {}, runs: {runs}, args: {args_json}{event_part} }};\n",
         crate::types::now_ms()
     ));
+    script.push_str("const { state, now, runs, args, event } = input;\n");
     script.push_str("(async () => { const __r = await (async () => {\n");
     script.push_str(code);
     script.push_str("\n})(); console.log('__AUTOMATION_RESULT__' + JSON.stringify(__r === undefined ? null : __r)); })().catch((e) => { console.error(e && e.stack ? e.stack : String(e)); process.exit(3); });\n");
     let directory = entry.get("directory").and_then(|v| v.as_str()).unwrap_or(&s.directory).to_owned();
+    let timeout_string = entry.get("timeout").and_then(Value::as_str).map(str::to_owned);
+    let timeout_ms = automation_timeout_ms(entry).unwrap_or(0);
     let bun_args = vec!["-e".to_string(), script];
     let joined = tokio::task::spawn_blocking(move || {
-        run_command_capped_blocking("bun", &bun_args, std::path::Path::new(&directory), CODE_ACTION_TIMEOUT_MS, |_| {})
+        run_command_capped_blocking("bun", &bun_args, std::path::Path::new(&directory), timeout_ms, |_| {})
     })
     .await;
     let failure = |output: String| CodeActionOutcome {
@@ -802,13 +852,8 @@ pub(crate) async fn execute_code_action(s: &crate::AppState, entry: &Value, code
         return failure(format!("failed to run code action: {e}"));
     }
     if captured.timed_out {
-        let text = captured_combined_text(&captured);
-        let text = if text.is_empty() {
-            format!("(timeout after {CODE_ACTION_TIMEOUT_MS}ms, killed)")
-        } else {
-            format!("{text}\n(timeout after {CODE_ACTION_TIMEOUT_MS}ms, killed)")
-        };
-        return failure(text);
+        let timeout = timeout_string.unwrap_or_else(|| format!("{timeout_ms}ms"));
+        return failure(format!("Timed out after {timeout}"));
     }
     if captured.code == Some(0) {
         let stdout = String::from_utf8_lossy(&captured.stdout).into_owned();
@@ -913,8 +958,15 @@ pub(crate) fn automation_apply_event_advance(id: &str, snapshot: &Value, now: i6
     });
 }
 
-/// Caller must hold an [`AutomationRunGuard`] for `snapshot["id"]`.
-pub(crate) async fn execute_automation(s: &crate::AppState, snapshot: &Value, manual: bool, event: Option<&Value>) {
+/// Consumes the run's [`AutomationRunGuard`]; shell launches move it to
+/// the detached waiter so callers return at launch while `running` stays set.
+pub(crate) async fn execute_automation(
+    s: &crate::AppState,
+    snapshot: &Value,
+    manual: bool,
+    event: Option<&Value>,
+    run_guard: AutomationRunGuard,
+) {
     let id = snapshot.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
     if id.is_empty() {
         return;
@@ -1046,54 +1098,72 @@ pub(crate) async fn execute_automation(s: &crate::AppState, snapshot: &Value, ma
                 .unwrap_or(&s.directory)
                 .to_owned();
             let shell_args = vec!["-c".to_string(), command];
-            let joined = tokio::task::spawn_blocking(move || {
-                run_command_capped_blocking(
-                    "/bin/bash",
-                    &shell_args,
-                    std::path::Path::new(&directory),
-                    DEFAULT_SHELL_TIMEOUT_MS,
-                    |_| {},
-                )
-            })
-            .await;
-            let (text, ok) = match joined {
-                Ok(cap) => {
-                    if let Some(e) = &cap.spawn_error {
-                        (format!("failed to run shell command: {e}"), false)
-                    } else if cap.timed_out {
-                        let t = captured_combined_text(&cap);
-                        let t = if t.is_empty() {
-                            format!("(timeout after {DEFAULT_SHELL_TIMEOUT_MS}ms, killed)")
-                        } else {
-                            format!("{t}\n(timeout after {DEFAULT_SHELL_TIMEOUT_MS}ms, killed)")
-                        };
-                        (format!("Exit code: unknown\n{t}"), false)
-                    } else {
-                        let code = cap.code;
-                        let t = captured_combined_text(&cap);
-                        (
-                            format!(
-                                "Exit code: {}\n{t}",
-                                code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into())
-                            ),
-                            code == Some(0),
-                        )
-                    }
-                }
-                Err(e) => (format!("failed to run shell command: {e}"), false),
-            };
+            let timeout_string = snapshot.get("timeout").and_then(Value::as_str).map(str::to_owned);
+            let timeout_ms = automation_timeout_ms(snapshot).unwrap_or(0);
             let runs = snapshot.get("runCount").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
-            let bounded: String = text.chars().take(32 * 1024).collect();
+            // Settle the run at launch (runCount + schedule advance), before
+            // the command exits, so the next slot can start promptly. The
+            // outcome/output note is applied by the detached waiter.
             automation_store_update(&id, move |obj| {
                 obj.insert("runCount".to_string(), json!(runs));
                 obj.insert("lastRunAt".to_string(), json!(now));
-                obj.insert(
-                    "lastOutcome".to_string(),
-                    json!(if ok { if late { "late" } else { "fired" } } else { "failed" }),
-                );
-                obj.insert("lastOutput".to_string(), json!(bounded));
             });
             apply_advance(false);
+            let bg_state = s.clone();
+            let bg_id = id.clone();
+            let created_at = snapshot.pointer("/time/created").cloned().unwrap_or_else(|| json!(now));
+            tokio::spawn(async move {
+                let _run_guard = run_guard;
+                let joined = tokio::task::spawn_blocking(move || {
+                    run_command_capped_blocking("/bin/bash", &shell_args, std::path::Path::new(&directory), timeout_ms, |_| {})
+                })
+                .await;
+                let (text, ok) = match joined {
+                    Ok(cap) => {
+                        if let Some(e) = &cap.spawn_error {
+                            (format!("failed to run shell command: {e}"), false)
+                        } else if cap.timed_out {
+                            let reason = timeout_string
+                                .as_deref()
+                                .map(|timeout| format!("Timed out after {timeout}"))
+                                .unwrap_or_else(|| "Timed out".to_string());
+                            (reason, false)
+                        } else {
+                            let code = cap.code;
+                            let t = captured_combined_text(&cap);
+                            (
+                                format!(
+                                    "Exit code: {}\n{t}",
+                                    code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into())
+                                ),
+                                code == Some(0),
+                            )
+                        }
+                    }
+                    Err(e) => (format!("failed to run shell command: {e}"), false),
+                };
+                let bounded = cap_output_bytes(&text, 32 * 1024);
+                let ended = crate::types::now_ms();
+                automation_store_update(&bg_id, move |obj| {
+                    // A late completion must not replace a newer run's result
+                    // or a pause reason.
+                    if obj.get("runCount").and_then(Value::as_i64) != Some(runs)
+                        || obj.get("status").and_then(Value::as_str) == Some("paused")
+                    {
+                        return;
+                    }
+                    obj.insert("lastOutcome".to_string(), json!(if ok { "fired" } else { "failed" }));
+                    obj.insert("lastOutput".to_string(), json!(bounded));
+                    let created = obj
+                        .get("time")
+                        .and_then(|time| time.get("created"))
+                        .cloned()
+                        .unwrap_or_else(|| created_at.clone());
+                    obj.insert("time".to_string(), json!({"created": created, "updated": ended}));
+                });
+                persist_automation_by_id(&bg_state.engine.db, &bg_id);
+            });
+            return;
         }
         "code" => {
             let Some(owner) = snapshot.get("sessionID").and_then(|v| v.as_str()).map(str::to_owned) else {
@@ -1106,12 +1176,11 @@ pub(crate) async fn execute_automation(s: &crate::AppState, snapshot: &Value, ma
             }
             let code = action.get("code").and_then(|v| v.as_str()).unwrap_or("").to_owned();
             let outcome = execute_code_action(s, snapshot, &code, event_input.as_ref()).await;
-            let bounded: String = outcome.output.chars().take(32 * 1024).collect();
+            let bounded = cap_output_bytes(&outcome.output, 32 * 1024);
             if !outcome.ok {
                 let failures = snapshot.get("_failures").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
                 automation_store_update(&id, move |obj| {
                     obj.insert("_failures".to_string(), json!(failures));
-                    obj.insert("lastRunAt".to_string(), json!(now));
                     obj.insert("lastOutcome".to_string(), json!("failed"));
                     obj.insert("lastOutput".to_string(), json!(bounded));
                 });
@@ -1126,7 +1195,6 @@ pub(crate) async fn execute_automation(s: &crate::AppState, snapshot: &Value, ma
                     let failures = snapshot.get("_failures").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
                     automation_store_update(&id, move |obj| {
                         obj.insert("_failures".to_string(), json!(failures));
-                        obj.insert("lastRunAt".to_string(), json!(now));
                         obj.insert("lastOutcome".to_string(), json!("failed"));
                         obj.insert("lastOutput".to_string(), json!("send.prompt must not be empty"));
                     });
@@ -1138,7 +1206,6 @@ pub(crate) async fn execute_automation(s: &crate::AppState, snapshot: &Value, ma
                         let failures = snapshot.get("_failures").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
                         automation_store_update(&id, move |obj| {
                             obj.insert("_failures".to_string(), json!(failures));
-                            obj.insert("lastRunAt".to_string(), json!(now));
                             obj.insert("lastOutcome".to_string(), json!("failed"));
                             obj.insert("lastOutput".to_string(), json!("send.to must name a subagent"));
                         });
@@ -1206,6 +1273,7 @@ pub(crate) async fn execute_automation(s: &crate::AppState, snapshot: &Value, ma
             }
             let state = outcome.state.clone();
             let done = outcome.done;
+            let snapshot_state = snapshot.get("state").cloned().unwrap_or(Value::Null);
             let runs = snapshot.get("runCount").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
             let mut summary = delivery.map(|(_, summary)| summary).unwrap_or_default();
             if !bounded.is_empty() {
@@ -1219,11 +1287,17 @@ pub(crate) async fn execute_automation(s: &crate::AppState, snapshot: &Value, ma
                 obj.insert("runCount".to_string(), json!(runs));
                 obj.insert("lastRunAt".to_string(), json!(now));
                 obj.insert("lastOutcome".to_string(), json!(if late { "late" } else { "fired" }));
-                if !summary.is_empty() {
+                if summary.is_empty() {
+                    obj.remove("lastOutput");
+                } else {
                     obj.insert("lastOutput".to_string(), json!(summary));
                 }
                 if let Some(st) = state {
-                    obj.insert("state".to_string(), st);
+                    // An edit that changed state while the program ran wins.
+                    let current = obj.get("state").cloned().unwrap_or(Value::Null);
+                    if current == snapshot_state {
+                        obj.insert("state".to_string(), st);
+                    }
                 }
                 obj.insert("_failures".to_string(), json!(0));
             });
@@ -1467,7 +1541,7 @@ async fn automation_event_watch_loop(state: crate::AppState, id: String) {
                             }
                             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                         }
-                        let Some(_guard) = claimed else {
+                        let Some(run_guard) = claimed else {
                             continue;
                         };
                         let mut next_seen = seen;
@@ -1483,7 +1557,7 @@ async fn automation_event_watch_loop(state: crate::AppState, id: String) {
                             "cursor": cursor,
                             "seen": next_seen,
                         });
-                        execute_automation(&state, &current, false, Some(&event_value)).await;
+                        execute_automation(&state, &current, false, Some(&event_value), run_guard).await;
                         persist_automation_by_id(&state.engine.db, &id);
                         let Some(after) = find_automation(&id) else {
                             return;
@@ -1779,8 +1853,7 @@ pub(crate) async fn tick_automations(s: &crate::AppState) {
     for (run_guard, entry) in claimed {
         let state = s.clone();
         tokio::spawn(async move {
-            let _run_guard = run_guard;
-            execute_automation(&state, &entry, false, None).await;
+            execute_automation(&state, &entry, false, None, run_guard).await;
             let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or("");
             if !id.is_empty() {
                 persist_automation_by_id(&state.engine.db, id);
@@ -2249,6 +2322,35 @@ pub(crate) async fn create_automation_internal(
             ));
         }
     }
+    let timeout: Option<String> = match parsed.get("timeout") {
+        None => None,
+        Some(value) => {
+            if atype == "prompt" {
+                return Err(AutomationCreateError::Invalid(
+                    "timeout is only allowed for code and shell actions".to_string(),
+                ));
+            }
+            let display = match value {
+                Value::String(timeout) => timeout.clone(),
+                other => other.to_string(),
+            };
+            match value {
+                Value::String(timeout) => match parse_duration_ms(timeout) {
+                    Some(ms) if ms > 0 => Some(timeout.clone()),
+                    _ => {
+                        return Err(AutomationCreateError::Invalid(format!(
+                            "Invalid timeout: {display}. Use a positive duration like \"10 minutes\", or omit for no limit."
+                        )));
+                    }
+                },
+                _ => {
+                    return Err(AutomationCreateError::Invalid(format!(
+                        "Invalid timeout: {display}. Use a positive duration like \"10 minutes\", or omit for no limit."
+                    )));
+                }
+            }
+        }
+    };
 
     // Resolve + authorize the action.
     let stored_action: Value = match atype.as_str() {
@@ -2343,8 +2445,9 @@ pub(crate) async fn create_automation_internal(
             }
             let code_text = action_json.get("code").and_then(|v| v.as_str()).unwrap_or("");
             let tools = scan_code_tools(code_text);
-            const FORBIDDEN_TOOLS: [&str; 5] = [
+            const FORBIDDEN_TOOLS: [&str; 6] = [
                 "automation.create",
+                "automation.update",
                 "automation.pause",
                 "automation.resume",
                 "automation.delete",
@@ -2407,6 +2510,7 @@ pub(crate) async fn create_automation_internal(
         "action": stored_action,
         "status": "active",
         "runCount": 0,
+        "state": parsed.get("state").cloned().unwrap_or(Value::Null),
         "time": {"created": now, "updated": now},
     });
     if let Some(sid) = &session_id {
@@ -2417,6 +2521,11 @@ pub(crate) async fn create_automation_internal(
     if let Some(exp) = expires_ms {
         if let Some(obj) = entry.as_object_mut() {
             obj.insert("expires".to_string(), json!(exp));
+        }
+    }
+    if let Some(timeout) = timeout {
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("timeout".to_string(), json!(timeout));
         }
     }
     if let Some(due) = next_due {
@@ -2586,8 +2695,9 @@ async fn resolve_updated_action(
             }
             let code_text = action_obj.get("code").and_then(Value::as_str).unwrap_or("");
             let tools = scan_code_tools(code_text);
-            const FORBIDDEN_TOOLS: [&str; 5] = [
+            const FORBIDDEN_TOOLS: [&str; 6] = [
                 "automation.create",
+                "automation.update",
                 "automation.pause",
                 "automation.resume",
                 "automation.delete",
@@ -2627,28 +2737,26 @@ async fn resolve_updated_action(
     Ok((atype, stored))
 }
 
-pub(crate) async fn automation_update(
-    State(s): State<crate::AppState>,
-    Path(id): Path<String>,
-    body: axum::body::Bytes,
-) -> impl IntoResponse {
-    let parsed: Value = match serde_json::from_slice::<Value>(&body) {
-        Ok(value) if value.is_object() => value,
-        Ok(_) => return automation_invalid("request body must be a JSON object"),
-        Err(_) => return automation_invalid("request body is not valid JSON"),
-    };
-    let existing = match automation_find_visible(&id) {
-        Ok(entry) => entry,
-        Err(resp) => return resp,
-    };
+async fn update_automation_internal(
+    engine: &crate::session::Engine,
+    default_directory: &str,
+    id: &str,
+    parsed: Value,
+) -> Result<Value, axum::response::Response> {
+    let id = id.to_owned();
+    let existing = automation_find_visible(&id)?;
     let now = crate::types::now_ms();
-    let directory = existing.get("directory").and_then(Value::as_str).unwrap_or(&s.directory).to_owned();
+    let directory = existing
+        .get("directory")
+        .and_then(Value::as_str)
+        .unwrap_or(default_directory)
+        .to_owned();
     let session_id = existing.get("sessionID").and_then(Value::as_str).map(str::to_owned);
-    let owner_info = session_id.as_deref().and_then(|sid| session_lookup(&s.engine, sid));
+    let owner_info = session_id.as_deref().and_then(|sid| session_lookup(engine, sid));
     let name = match parsed.get("name") {
         None => existing.get("name").and_then(Value::as_str).unwrap_or("").to_owned(),
         Some(Value::String(name)) if !name.is_empty() => name.clone(),
-        Some(_) => return automation_invalid("name is required and must be a non-empty string"),
+        Some(_) => return Err(automation_invalid("name is required and must be a non-empty string")),
     };
     let current_trigger = existing.get("trigger").cloned().unwrap_or_else(|| json!({}));
     let current_action = existing.get("action").cloned().unwrap_or_else(|| json!({}));
@@ -2660,11 +2768,13 @@ pub(crate) async fn automation_update(
             // Updating an existing event watch's action still needs the
             // authorizing tool invocation upstream.
             if current_ttype == "event" && action_input != &current_action {
-                return automation_invalid("Create or update an event automation from a tool call in a local session");
+                return Err(automation_invalid(
+                    "Create or update an event automation from a tool call in a local session",
+                ));
             }
-            match resolve_updated_action(&s.engine, owner_info.as_ref(), &directory, session_id.as_deref(), action_input).await {
+            match resolve_updated_action(engine, owner_info.as_ref(), &directory, session_id.as_deref(), action_input).await {
                 Ok(value) => value,
-                Err(error) => return error.into_response(),
+                Err(error) => return Err(error.into_response()),
             }
         }
         None => (current_atype.clone(), current_action.clone()),
@@ -2675,22 +2785,24 @@ pub(crate) async fn automation_update(
     let trigger = match parsed.get("trigger") {
         Some(trigger_input) => {
             let Some(trigger_obj) = trigger_input.as_object() else {
-                return automation_invalid("trigger is required and must be an object");
+                return Err(automation_invalid("trigger is required and must be an object"));
             };
             let Some(ttype) = trigger_obj.get("type").and_then(Value::as_str) else {
-                return automation_invalid("trigger.type is required");
+                return Err(automation_invalid("trigger.type is required"));
             };
             if !matches!(ttype, "at" | "every" | "cron" | "event") {
-                return automation_invalid(&format!("Unknown trigger type: {ttype}"));
+                return Err(automation_invalid(&format!("Unknown trigger type: {ttype}")));
             }
             trigger_changed = trigger_input != &current_trigger;
             if ttype == "event" {
                 if trigger_obj.get("server").and_then(Value::as_str).is_none() || trigger_obj.get("event").and_then(Value::as_str).is_none()
                 {
-                    return automation_invalid("event trigger requires server and event");
+                    return Err(automation_invalid("event trigger requires server and event"));
                 }
                 if trigger_changed || current_ttype != "event" {
-                    return automation_invalid("Create or update an event automation from a tool call in a local session");
+                    return Err(automation_invalid(
+                        "Create or update an event automation from a tool call in a local session",
+                    ));
                 }
                 trigger_input.clone()
             } else {
@@ -2698,28 +2810,28 @@ pub(crate) async fn automation_update(
                     "at" => {
                         let at = trigger_obj.get("at").and_then(Value::as_str).unwrap_or("");
                         let Some(ts) = parse_time_ms(at, now) else {
-                            return automation_invalid(&format!("Invalid time: {at}"));
+                            return Err(automation_invalid(&format!("Invalid time: {at}")));
                         };
                         if ts <= now {
-                            return automation_invalid(&format!("Time is in the past: {at}"));
+                            return Err(automation_invalid(&format!("Time is in the past: {at}")));
                         }
                         Some(ts)
                     }
                     "every" => {
                         let every = trigger_obj.get("every").and_then(Value::as_str).unwrap_or("");
                         let Some(ms) = parse_duration_ms(every) else {
-                            return automation_invalid(&format!("Invalid duration: {every}"));
+                            return Err(automation_invalid(&format!("Invalid duration: {every}")));
                         };
                         if ms <= 0 {
-                            return automation_invalid(&format!("Duration must be positive: {every}"));
+                            return Err(automation_invalid(&format!("Duration must be positive: {every}")));
                         }
                         let minimum = if atype == "code" { 15_000 } else { 60_000 };
                         if ms < minimum {
-                            return automation_invalid(if atype == "code" {
+                            return Err(automation_invalid(if atype == "code" {
                                 "every must be at least 15 seconds"
                             } else {
                                 "every must be at least 1 minute"
-                            });
+                            }));
                         }
                         Some(now + ms)
                     }
@@ -2727,7 +2839,7 @@ pub(crate) async fn automation_update(
                         let cron = trigger_obj.get("cron").and_then(Value::as_str).unwrap_or("");
                         match cron_next(cron, now) {
                             Some(ts) => Some(ts),
-                            None => return automation_invalid("Invalid cron expression"),
+                            None => return Err(automation_invalid("Invalid cron expression")),
                         }
                     }
                     _ => None,
@@ -2747,9 +2859,9 @@ pub(crate) async fn automation_update(
         Some(Value::Bool(false)) => expires_change = Some(None),
         Some(Value::String(expires)) => match parse_time_ms(&expires, now) {
             Some(ts) => expires_change = Some(Some(ts)),
-            None => return automation_invalid(&format!("Invalid time: {expires}")),
+            None => return Err(automation_invalid(&format!("Invalid time: {expires}"))),
         },
-        Some(_) => return automation_invalid("expires must be a string or false"),
+        Some(_) => return Err(automation_invalid("expires must be a string or false")),
     }
     let effective_expires = match expires_change {
         Some(value) => value,
@@ -2762,28 +2874,37 @@ pub(crate) async fn automation_update(
             existing.get("nextDueAt").and_then(Value::as_i64).or(next_due)
         };
         if first.unwrap_or(now) > expires_at {
-            return automation_invalid("The automation expires before it first runs");
+            return Err(automation_invalid("The automation expires before it first runs"));
         }
     }
+    let existing_timeout = existing.get("timeout").and_then(Value::as_str).map(str::to_owned);
     let mut timeout_change: Option<Option<String>> = None;
     match parsed.get("timeout") {
-        None => {}
+        None => {
+            if atype == "prompt" && existing_timeout.is_some() {
+                return Err(automation_invalid(
+                    "timeout is only allowed for code and shell actions; pass timeout: false when switching to prompt",
+                ));
+            }
+        }
         Some(Value::Bool(false)) => timeout_change = Some(None),
         Some(Value::String(timeout)) => {
             if atype == "prompt" {
-                return automation_invalid("timeout is only allowed for code and shell actions");
+                return Err(automation_invalid("timeout is only allowed for code and shell actions"));
             }
-            match parse_duration_ms(&timeout) {
+            match parse_duration_ms(timeout) {
                 Some(ms) if ms > 0 => timeout_change = Some(Some(timeout.clone())),
                 _ => {
-                    return automation_invalid(&format!(
+                    return Err(automation_invalid(&format!(
                         "Invalid timeout: {timeout}. Use a positive duration like \"10 minutes\", or omit for no limit."
-                    ));
+                    )));
                 }
             }
         }
-        Some(_) => {
-            return automation_invalid("Invalid timeout. Use a positive duration like \"10 minutes\", or omit for no limit.");
+        Some(other) => {
+            return Err(automation_invalid(&format!(
+                "Invalid timeout: {other}. Use a positive duration like \"10 minutes\", or omit for no limit."
+            )));
         }
     }
     let state_change = parsed.get("state").cloned();
@@ -2847,10 +2968,28 @@ pub(crate) async fn automation_update(
             .unwrap_or_else(|| json!(now));
         obj.insert("time".to_string(), json!({"created": created, "updated": now}));
     });
-    persist_automation_by_id(&s.engine.db, &id);
-    reconcile_automation_event_watches(&s).await;
+    persist_automation_by_id(&engine.db, &id);
     let updated = find_automation(&id).unwrap_or(existing);
-    Json(json!({"data": automation_info(&updated)})).into_response()
+    Ok(updated)
+}
+
+pub(crate) async fn automation_update(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let parsed: Value = match serde_json::from_slice::<Value>(&body) {
+        Ok(value) if value.is_object() => value,
+        Ok(_) => return automation_invalid("request body must be a JSON object"),
+        Err(_) => return automation_invalid("request body is not valid JSON"),
+    };
+    match update_automation_internal(&s.engine, &s.directory, &id, parsed).await {
+        Ok(updated) => {
+            reconcile_automation_event_watches(&s).await;
+            Json(json!({"data": automation_info(&updated)})).into_response()
+        }
+        Err(resp) => resp,
+    }
 }
 
 pub(crate) async fn automation_create(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
@@ -3030,7 +3169,7 @@ pub(crate) async fn automation_run(State(s): State<crate::AppState>, Path(id): P
             if entry.pointer("/trigger/type").and_then(|v| v.as_str()) == Some("event") {
                 return automation_invalid("An event automation runs only when its event arrives").into_response();
             }
-            let Some(_run_guard) = automation_claim(&id) else {
+            let Some(run_guard) = automation_claim(&id) else {
                 return automation_invalid("Automation is already running").into_response();
             };
             // Re-read after claiming so a scheduler run that just finished is reflected.
@@ -3042,7 +3181,7 @@ pub(crate) async fn automation_run(State(s): State<crate::AppState>, Path(id): P
             if fresh.get("status").and_then(|v| v.as_str()) != Some("active") {
                 return automation_invalid("Resume the automation before running it").into_response();
             }
-            execute_automation(&s, &fresh, true, None).await;
+            execute_automation(&s, &fresh, true, None, run_guard).await;
             persist_automation_by_id(&s.engine.db, &id);
             let updated = lock_automations()
                 .iter()
@@ -3070,6 +3209,39 @@ pub(crate) async fn automation_delete(State(s): State<crate::AppState>, Path(id)
 fn automation_tool_directory(engine: &crate::session::Engine, session_id: &str) -> Result<String, String> {
     let info = session_lookup(engine, session_id).ok_or_else(|| format!("Session not found: {session_id}"))?;
     Ok(session_directory(&info).unwrap_or_else(|| engine.directory.clone()))
+}
+
+pub(crate) async fn automation_tool_update(engine: &crate::session::Engine, session_id: &str, args: &Value) -> Result<Value, String> {
+    let directory = automation_tool_directory(engine, session_id)?;
+    if !automations_enabled(&directory) {
+        return Err(AUTOMATIONS_DISABLED_MSG.to_string());
+    }
+    let Some(id) = args.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+        return Err("Expected a string starting with \"aut_\"".to_string());
+    };
+    if !id.starts_with("aut_") {
+        return Err("Expected a string starting with \"aut_\"".to_string());
+    }
+    let Some(entry) = find_automation(id) else {
+        return Err(format!("Automation not found: {id}"));
+    };
+    if entry.get("directory").and_then(Value::as_str) != Some(directory.as_str()) {
+        return Err(format!("Automation not found: {id}"));
+    }
+    let mut parsed = args.as_object().cloned().unwrap_or_default();
+    parsed.remove("id");
+    match update_automation_internal(engine, &directory, id, Value::Object(parsed)).await {
+        Ok(updated) => Ok(automation_info(&updated)),
+        Err(resp) => {
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap_or_default();
+            let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            Err(value
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| "Automation update failed".to_string()))
+        }
+    }
 }
 
 pub(crate) fn automation_tool_list(engine: &crate::session::Engine, session_id: &str) -> Result<Value, String> {

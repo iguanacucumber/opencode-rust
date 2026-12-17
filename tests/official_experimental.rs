@@ -66,7 +66,12 @@ fn spawn_server_child(directory: &std::path::Path, db_path: &std::path::Path, pa
     spawn_server_child_env(directory, db_path, password, &[])
 }
 
-fn spawn_server_child_env(directory: &std::path::Path, db_path: &std::path::Path, password: Option<&str>, extra_envs: &[(&str, &str)]) -> Child {
+fn spawn_server_child_env(
+    directory: &std::path::Path,
+    db_path: &std::path::Path,
+    password: Option<&str>,
+    extra_envs: &[(&str, &str)],
+) -> Child {
     let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-rust"));
     command
         .env("OPENCODE_RUST_PORT", PORT.to_string())
@@ -107,10 +112,7 @@ fn start_server_with_password(password: &str) -> Server {
 fn start_server_workerd_profile() -> Server {
     start_server_inner_env(
         Some("secret"),
-        &[
-            ("OPENCODE_RUST_PROFILE", "workerd"),
-            ("OPENCODE_RUST_VERSION", "workerd-test"),
-        ],
+        &[("OPENCODE_RUST_PROFILE", "workerd"), ("OPENCODE_RUST_VERSION", "workerd-test")],
     )
 }
 
@@ -909,7 +911,6 @@ fn automation_create_run() {
     assert_eq!(status, 400, "automation update invalid trigger body: {body}");
     assert_contains(&body, "\"InvalidRequestError\"", "automation update invalid trigger tag");
 
-
     let (status, body) = http_request(
         "POST",
         server.port,
@@ -1040,7 +1041,9 @@ fn automation_create_run() {
     let due_body = loop {
         let (status, body) = http_request("GET", server.port, &format!("/api/experimental/automation/{due_id}"), None);
         assert_eq!(status, 200, "automation due poll body: {body}");
-        if body.contains("\"status\":\"done\"") {
+        // Shell actions advance to done at launch; wait for the command's
+        // recorded outcome as well.
+        if body.contains("\"status\":\"done\"") && body.contains("\"lastOutcome\":\"fired\"") && !body.contains("\"running\":true") {
             break body;
         }
         assert!(
@@ -1092,6 +1095,254 @@ fn automation_create_run() {
     );
     assert_eq!(status, 403, "automation code ask body: {body}");
     assert_contains(&body, "\"ForbiddenError\"", "automation code ask tag");
+}
+
+/// Upstream `automation.test.ts` create/update timeout + JSON state rules and
+/// code action state/done persistence through manual `runNow`.
+#[test]
+fn automation_timeout_state_validation_and_code_runs() {
+    let server = start_server();
+    write_dir_config(&server, "{\"automations\":true}");
+    let (status, body) = http_request("POST", server.port, "/api/session", Some("{}"));
+    assert_eq!(status, 200, "automation state session create body: {body}");
+    let session_id = json_id_with_prefix(&body, "ses_");
+    let post = |payload: &str| {
+        let payload = payload.replace("SESSION_ID", &session_id);
+        http_request("POST", server.port, "/api/experimental/automation", Some(&payload))
+    };
+    let patch = |id: &str, payload: &str| http_request("PATCH", server.port, &format!("/api/experimental/automation/{id}"), Some(payload));
+
+    let (status, body) = post(
+        r#"{"sessionID":"SESSION_ID","name":"prompt-timeout","trigger":{"type":"every","every":"1 hour"},"action":{"type":"prompt","prompt":"ping"},"timeout":"5 minutes"}"#,
+    );
+    assert_eq!(status, 400, "prompt timeout create body: {body}");
+    assert_contains(&body, "timeout is only allowed for code and shell actions", "prompt timeout create");
+
+    for (payload, expected) in [
+        (
+            r#"{"sessionID":"SESSION_ID","name":"bad-timeout","trigger":{"type":"every","every":"1 hour"},"action":{"type":"code","code":"return"},"timeout":"soon"}"#,
+            r#"Invalid timeout: soon. Use a positive duration like \"10 minutes\", or omit for no limit."#,
+        ),
+        (
+            r#"{"sessionID":"SESSION_ID","name":"zero-timeout","trigger":{"type":"every","every":"1 hour"},"action":{"type":"code","code":"return"},"timeout":"0 seconds"}"#,
+            r#"Invalid timeout: 0 seconds. Use a positive duration like \"10 minutes\", or omit for no limit."#,
+        ),
+        (
+            r#"{"sessionID":"SESSION_ID","name":"false-timeout","trigger":{"type":"every","every":"1 hour"},"action":{"type":"code","code":"return"},"timeout":false}"#,
+            r#"Invalid timeout: false. Use a positive duration like \"10 minutes\", or omit for no limit."#,
+        ),
+    ] {
+        let (status, body) = post(payload);
+        assert_eq!(status, 400, "invalid timeout create body: {body}");
+        assert_contains(&body, expected, "invalid timeout create message");
+    }
+
+    let (status, body) = post(
+        r#"{"sessionID":"SESSION_ID","name":"nested-update","trigger":{"type":"every","every":"1 hour"},"action":{"type":"code","code":"return await tools.automation.update({})"}}"#,
+    );
+    assert_eq!(status, 400, "forbidden automation.update create body: {body}");
+    assert_contains(
+        &body,
+        "Tool automation.update cannot be used inside an automation",
+        "forbidden nested update tool",
+    );
+
+    let (status, body) = post(
+        r#"{"sessionID":"SESSION_ID","name":"plain","trigger":{"type":"every","every":"1 hour"},"action":{"type":"prompt","prompt":"ping"}}"#,
+    );
+    assert_eq!(status, 200, "plain automation create body: {body}");
+    assert!(!body.contains("\"state\""), "null default state must be omitted: {body}");
+    assert!(!body.contains("\"timeout\""), "unset timeout must be omitted: {body}");
+    assert!(!body.contains("\"running\""), "idle automation omits running: {body}");
+
+    let (status, body) = post(
+        r#"{"sessionID":"SESSION_ID","name":"counter","trigger":{"type":"every","every":"1 hour"},"action":{"type":"code","code":"return { state: state === null ? { count: 1 } : { count: state.count + 1 } }"},"state":{"count":5},"timeout":"5 minutes"}"#,
+    );
+    assert_eq!(status, 200, "stateful automation create body: {body}");
+    let counter_id = json_id_with_prefix(&body, "aut_");
+    assert_contains(&body, "\"timeout\":\"5 minutes\"", "create timeout field");
+    assert_contains(&body, "\"state\":{\"count\":5}", "create state field");
+    assert!(!body.contains("\"running\""), "created automation not running yet: {body}");
+
+    for (runs, count) in [(1, 6), (2, 7)] {
+        let (status, body) = http_request(
+            "POST",
+            server.port,
+            &format!("/api/experimental/automation/{counter_id}/run"),
+            Some(""),
+        );
+        assert_eq!(status, 200, "stateful code run {runs} body: {body}");
+        assert_contains(&body, &format!("\"runCount\":{runs}"), "stateful code run count");
+        assert_contains(&body, &format!("\"state\":{{\"count\":{count}}}"), "state carried across code runs");
+        assert_contains(&body, "\"lastOutcome\":\"fired\"", "stateful code run outcome");
+        assert!(!body.contains("\"running\""), "code run finishes before response: {body}");
+    }
+
+    let (status, body) = patch(&counter_id, r#"{"action":{"type":"code","code":"return { done: true }"}}"#);
+    assert_eq!(status, 200, "done action update body: {body}");
+    assert_contains(&body, "\"timeout\":\"5 minutes\"", "action update keeps timeout");
+    assert_contains(&body, "\"state\":{\"count\":7}", "action update keeps state");
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        &format!("/api/experimental/automation/{counter_id}/run"),
+        Some(""),
+    );
+    assert_eq!(status, 200, "done code run body: {body}");
+    assert_contains(&body, "\"status\":\"done\"", "done code stops automation");
+    assert_contains(&body, "\"runCount\":3", "done code run count");
+    assert_contains(&body, "\"state\":{\"count\":7}", "done without state preserves state");
+    assert!(!body.contains("\"lastOutput\""), "quiet run clears lastOutput: {body}");
+
+    let (status, body) = patch(&counter_id, r#"{"action":{"type":"prompt","prompt":"check"}}"#);
+    assert_eq!(status, 400, "prompt switch with kept timeout body: {body}");
+    assert_contains(
+        &body,
+        "timeout is only allowed for code and shell actions; pass timeout: false when switching to prompt",
+        "prompt switch timeout message",
+    );
+    let (status, body) = patch(&counter_id, r#"{"action":{"type":"prompt","prompt":"check"},"timeout":false}"#);
+    assert_eq!(status, 200, "prompt switch explicit timeout removal body: {body}");
+    assert_contains(&body, "\"type\":\"prompt\"", "action switched to prompt");
+    assert!(!body.contains("\"timeout\""), "timeout false removes timeout: {body}");
+
+    let (status, body) = patch(&counter_id, r#"{"state":null}"#);
+    assert_eq!(status, 200, "state null update body: {body}");
+    assert!(!body.contains("\"state\""), "state null removes state: {body}");
+}
+
+/// Upstream `automation-shell.test.ts` launch/running/timeout semantics plus
+/// code action timeout cancellation.
+#[test]
+fn automation_shell_running_timeout_and_code_timeout() {
+    let server = start_server();
+    write_dir_config(&server, "{\"automations\":true}");
+    let (status, body) = http_request("POST", server.port, "/api/session", Some("{}"));
+    assert_eq!(status, 200, "automation shell session create body: {body}");
+    let session_id = json_id_with_prefix(&body, "ses_");
+    let post = |payload: &str| {
+        let payload = payload.replace("SESSION_ID", &session_id);
+        http_request("POST", server.port, "/api/experimental/automation", Some(&payload))
+    };
+
+    let (status, body) = post(
+        r#"{"sessionID":"SESSION_ID","name":"slow","trigger":{"type":"every","every":"1 hour"},"action":{"type":"shell","command":"sleep 2; echo slow-done"}}"#,
+    );
+    assert_eq!(status, 200, "slow shell create body: {body}");
+    let slow_id = json_id_with_prefix(&body, "aut_");
+    assert!(!body.contains("\"running\""), "created shell not running: {body}");
+
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        &format!("/api/experimental/automation/{slow_id}/run"),
+        Some(""),
+    );
+    assert_eq!(status, 200, "slow shell runNow body: {body}");
+    assert_contains(&body, "\"runCount\":1", "shell run counted at launch");
+    assert_contains(&body, "\"running\":true", "shell runNow returns while command runs");
+    let (status, list) = http_request("GET", server.port, "/api/experimental/automation", None);
+    assert_eq!(status, 200, "list running shell body: {list}");
+    assert!(
+        list.contains(&slow_id) && list.contains("\"running\":true"),
+        "list exposes running shell: {list}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let finished = loop {
+        let (status, body) = http_request("GET", server.port, &format!("/api/experimental/automation/{slow_id}"), None);
+        assert_eq!(status, 200, "slow shell poll body: {body}");
+        if body.contains("\"lastOutcome\":\"fired\"") && body.contains("slow-done") && !body.contains("\"running\":true") {
+            break body;
+        }
+        assert!(Instant::now() < deadline, "slow shell did not finish: {body}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_contains(&finished, "Exit code: 0", "slow shell output");
+
+    let (status, body) = post(
+        r#"{"sessionID":"SESSION_ID","name":"limited","trigger":{"type":"every","every":"1 hour"},"action":{"type":"shell","command":"sleep 30; echo late"},"timeout":"1 second"}"#,
+    );
+    assert_eq!(status, 200, "limited shell create body: {body}");
+    let limited_id = json_id_with_prefix(&body, "aut_");
+    assert_contains(&body, "\"timeout\":\"1 second\"", "shell timeout stored");
+
+    let started = Instant::now();
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        &format!("/api/experimental/automation/{limited_id}/run"),
+        Some(""),
+    );
+    assert_eq!(status, 200, "limited shell first run body: {body}");
+    assert_contains(&body, "\"runCount\":1", "limited shell first run count");
+    assert_contains(&body, "\"running\":true", "limited shell first run running");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let stopped = loop {
+        let (status, body) = http_request("GET", server.port, &format!("/api/experimental/automation/{limited_id}"), None);
+        assert_eq!(status, 200, "limited shell poll body: {body}");
+        if body.contains("\"lastOutcome\":\"failed\"")
+            && body.contains("\"lastOutput\":\"Timed out after 1 second\"")
+            && !body.contains("\"running\":true")
+        {
+            break body;
+        }
+        assert!(Instant::now() < deadline, "limited shell did not time out: {body}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "shell timeout did not stop the command promptly: {:?}",
+        started.elapsed()
+    );
+    assert_contains(&stopped, "\"status\":\"active\"", "timed out shell stays active");
+    assert_contains(&stopped, "\"runCount\":1", "timed out shell run count");
+
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        &format!("/api/experimental/automation/{limited_id}/run"),
+        Some(""),
+    );
+    assert_eq!(status, 200, "limited shell second run body: {body}");
+    assert_contains(&body, "\"runCount\":2", "next run still allowed after timeout");
+    assert_contains(&body, "\"running\":true", "limited shell second run running");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, body) = http_request("GET", server.port, &format!("/api/experimental/automation/{limited_id}"), None);
+        assert_eq!(status, 200, "limited shell second poll body: {body}");
+        if body.contains("\"runCount\":2") && body.contains("\"lastOutcome\":\"failed\"") && !body.contains("\"running\":true") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "limited shell second run did not finish: {body}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let (status, body) = post(
+        r#"{"sessionID":"SESSION_ID","name":"code-timeout","trigger":{"type":"every","every":"1 hour"},"action":{"type":"code","code":"await new Promise((resolve) => setTimeout(resolve, 5000)); return { state: { late: true } }"},"state":{"keep":1},"timeout":"1 second"}"#,
+    );
+    assert_eq!(status, 200, "code timeout create body: {body}");
+    let code_id = json_id_with_prefix(&body, "aut_");
+    let started = Instant::now();
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        &format!("/api/experimental/automation/{code_id}/run"),
+        Some(""),
+    );
+    assert_eq!(status, 200, "code timeout run body: {body}");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "timed out code action was not stopped: {:?}",
+        started.elapsed()
+    );
+    assert_contains(&body, "\"status\":\"active\"", "timed out code stays active");
+    assert_contains(&body, "\"runCount\":0", "failed code run is not counted");
+    assert_contains(&body, "\"lastOutcome\":\"failed\"", "timed out code failed outcome");
+    assert_contains(&body, "\"lastOutput\":\"Timed out after 1 second\"", "timed out code message");
+    assert_contains(&body, "\"state\":{\"keep\":1}", "timed out code does not commit state");
+    assert!(!body.contains("\"late\""), "timed out code state not written: {body}");
+    assert!(!body.contains("\"running\":true"), "code run finishes before response: {body}");
 }
 
 /// C (+WS/SSE): `browser-tunnel.test.ts:1-21,72-200` — waits for the
@@ -1753,7 +2004,11 @@ fn options_schema() {
             panic!("opencode-rust with OPENCODE_RUST_PORT={bad_port} did not exit within 5s")
         });
         assert!(!status.success(), "invalid port {bad_port} must exit nonzero, got {status}");
-        assert_eq!(status.code(), Some(2), "invalid port {bad_port} exits with usage code 2, got {status}");
+        assert_eq!(
+            status.code(),
+            Some(2),
+            "invalid port {bad_port} exits with usage code 2, got {status}"
+        );
         let _ = std::fs::remove_dir_all(&directory);
     }
 }
@@ -3265,7 +3520,11 @@ fn space_restart_resumes_revisions_and_sync_leg() {
     assert_eq!(resumed.epoch, epoch, "space restart resumed epoch survives restart");
     assert_eq!(resumed.revision, 3, "space restart resumed revision");
     assert_eq!(resumed.cursor, format!("{epoch}.3"), "space restart resumed cursor");
-    assert_eq!(resumed.entries, vec![("c".to_string(), "3".to_string())], "space restart resumed entries");
+    assert_eq!(
+        resumed.entries,
+        vec![("c".to_string(), "3".to_string())],
+        "space restart resumed entries"
+    );
     assert!(resumed.deleted.is_empty(), "space restart resumed deleted");
 
     // Revision numbering continues across the restart.
@@ -3274,7 +3533,11 @@ fn space_restart_resumes_revisions_and_sync_leg() {
         "{\"changes\":[{\"space\":\"big\",\"key\":\"d\",\"value\":\"4\"}]}",
         "space restart post-restart write",
     );
-    assert_eq!(json_i64_after(&after, "\"revision\":"), 4, "space restart post-restart revision: {after}");
+    assert_eq!(
+        json_i64_after(&after, "\"revision\":"),
+        4,
+        "space restart post-restart revision: {after}"
+    );
     assert_contains(&after, &format!("\"cursor\":\"{epoch}.4\""), "space restart post-restart cursor");
 
     // Full sync after restart yields the whole surviving state.
@@ -3331,18 +3594,32 @@ fn space_sync_several_spaces_one_request_leg() {
     let payload = format!("{{\"spaces\":[{{\"space\":\"alpha\"}},{{\"space\":\"beta\",\"cursor\":\"{beta_cursor}\"}}]}}");
     let (status, body) = http_request_auth("POST", server.port, "/api/experimental/space/sync", Some(&payload), Some(AUTH));
     assert_eq!(status, 200, "space multi sync body: {body}");
-    assert_eq!(body.matches("\"type\":\"snapshot\"").count(), 1, "space multi: exactly one snapshot page: {body}");
-    assert_eq!(body.matches("\"type\":\"delta\"").count(), 1, "space multi: exactly one delta page: {body}");
+    assert_eq!(
+        body.matches("\"type\":\"snapshot\"").count(),
+        1,
+        "space multi: exactly one snapshot page: {body}"
+    );
+    assert_eq!(
+        body.matches("\"type\":\"delta\"").count(),
+        1,
+        "space multi: exactly one delta page: {body}"
+    );
     let alpha_at = body.find("\"space\":\"alpha\"").expect("alpha page present");
     let beta_at = body.find("\"space\":\"beta\"").expect("beta page present");
-    assert!(alpha_at < beta_at, "space multi: pages in request order (alpha before beta): {body}");
+    assert!(
+        alpha_at < beta_at,
+        "space multi: pages in request order (alpha before beta): {body}"
+    );
     // Keys are space-unique in this fixture, so presence/absence
     // assertions are page-exact without word-level segmentation
     // (page fields serialize alphabetically).
     assert_contains(&body, "\"key\":\"a1\"", "space multi alpha snapshot carries a1");
     assert_contains(&body, "\"key\":\"a2\"", "space multi alpha snapshot carries a2");
     assert_contains(&body, "\"key\":\"b2\"", "space multi beta delta carries the intervening write");
-    assert!(!body.contains("\"key\":\"b1\""), "space multi beta delta does not replay b1: {body}");
+    assert!(
+        !body.contains("\"key\":\"b1\""),
+        "space multi beta delta does not replay b1: {body}"
+    );
 
     // Request order reversed -> page order reversed.
     let payload = "{\"spaces\":[{\"space\":\"beta\"},{\"space\":\"alpha\"}]}";
@@ -4430,7 +4707,9 @@ fn machine_link_nonupgrade_404_shape_matrix() {
         raw_status_line(
             "GET",
             link,
-            &format!("Connection: keep-alive, UPGRADE\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: {AUTH}\r\n")
+            &format!(
+                "Connection: keep-alive, UPGRADE\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: {AUTH}\r\n"
+            )
         ),
         "HTTP/1.1 101 Switching Protocols",
         "Connection: keep-alive, UPGRADE must upgrade"
@@ -5141,7 +5420,10 @@ fn machine_link_oversized_first_message_too_big_leg() {
     let started = Instant::now();
     match ws.recv_frame() {
         Some((8, payload)) => {
-            assert!(payload.len() >= 2, "machine_link_bb oversized: close payload carries a code: {payload:?}");
+            assert!(
+                payload.len() >= 2,
+                "machine_link_bb oversized: close payload carries a code: {payload:?}"
+            );
             let code = u16::from_be_bytes([payload[0], payload[1]]);
             assert!(
                 code == 1009 || code == 1006,
