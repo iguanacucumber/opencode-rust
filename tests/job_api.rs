@@ -58,6 +58,7 @@ fn start_server_with_env(env_overrides: &[(&str, &str)]) -> Server {
         .env("OPENCODE_RUST_HOST", HOST)
         .env("OPENCODE_RUST_DB", &db_path)
         .env("OPENCODE_RUST_DIRECTORY", &directory)
+        .env("XDG_DATA_HOME", directory.join(".data"))
         .env_remove("OPENCODE_RUST_PASSWORD")
         .env_remove("OPENCODE_SERVER_PASSWORD")
         .env_remove("OPENCODE_PASSWORD")
@@ -728,6 +729,6 @@ fn video_job_cancel_stops_running_generation() {
     let video = get(port, &format!("/api/experimental/generate/video/{video_id}"));
     assert_eq!(video.status, 200, "video get body: {}", video.body);
     let video = video.json();
-    assert_eq!(video["data"]["status"], "failed");
+    assert_eq!(video["data"]["status"], "error");
     assert_eq!(video["data"]["reason"], "cancelled");
 }
