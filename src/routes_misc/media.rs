@@ -733,26 +733,226 @@ pub(crate) fn video_status_error(status: &Value) -> String {
         .to_owned()
 }
 
-pub(crate) fn finish_video_job_failed(state: &crate::AppState, id: &str, reason: &str, error: &str) {
-    {
+fn update_video_job<F: FnOnce(&mut Value)>(
+    state: &crate::AppState,
+    id: &str,
+    update: F,
+) -> Option<Value> {
+    let updated = {
         let mut jobs = lock_video_jobs();
-        if let Some(job) = jobs.iter_mut().find(|job| job.get("id").and_then(Value::as_str) == Some(id)) {
-            job["status"] = json!("failed");
-            job["error"] = json!(error);
-            job["reason"] = json!(reason);
+        let job = jobs
+            .iter_mut()
+            .find(|job| job.get("id").and_then(Value::as_str) == Some(id))?;
+        update(job);
+        job.clone()
+    };
+    if let Err(error) = state.engine.db.put_video_job(&updated) {
+        tracing::warn!(video_id = id, %error, "failed to persist video job update");
+    }
+    Some(updated)
+}
+
+/// Where the job's `index`th video is saved: the path itself for the first,
+/// then `cat-1.mp4`, `cat-2.mp4`, … (upstream `VideoGeneration.videoPath`).
+pub(crate) fn video_output_path(file: &str, index: usize) -> String {
+    if index == 0 {
+        return file.to_owned();
+    }
+    let path = std::path::Path::new(file);
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| format!(".{ext}"))
+        .unwrap_or_default();
+    let stem = &file[..file.len().saturating_sub(extension.len())];
+    format!("{stem}-{index}{extension}")
+}
+
+fn resolved_video_output_path(state: &crate::AppState, job: &Value) -> Option<std::path::PathBuf> {
+    let path = job.get("path").and_then(Value::as_str).filter(|path| !path.is_empty())?;
+    let requested = std::path::Path::new(path);
+    if requested.is_absolute() {
+        return Some(requested.to_path_buf());
+    }
+    let base = job
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .and_then(|session_id| state.engine.get(session_id))
+        .and_then(|info| session_directory(&info))
+        .unwrap_or_else(|| state.directory.clone());
+    Some(std::path::Path::new(&base).join(requested))
+}
+
+fn ensure_video_notification_id(state: &crate::AppState, id: &str) -> String {
+    if let Some(existing) = video_job(id)
+        .and_then(|job| job.get("notificationID").and_then(Value::as_str).map(str::to_owned))
+    {
+        return existing;
+    }
+    let notification_id = crate::types::gen_id("msg");
+    update_video_job(state, id, |job| {
+        job["notificationID"] = json!(notification_id);
+    });
+    notification_id
+}
+
+fn send_video_notice(
+    state: &crate::AppState,
+    session_id: &str,
+    job_id: &str,
+    path: &str,
+    notice_state: &str,
+    body: &str,
+    notification_id: &str,
+) -> bool {
+    if !state.engine.exists(session_id) {
+        // Upstream acknowledges a recovered notice whose owner was deleted.
+        return true;
+    }
+    let text = format!(
+        "<background-result kind=\"video\" id=\"{job_id}\" state=\"{notice_state}\">\n{body}\n</background-result>"
+    );
+    let metadata = json!({
+        "source": "generate_video",
+        "jobID": job_id,
+        "state": notice_state,
+        "path": path,
+    });
+    if let Err(error) = state.engine.add_synthetic_full(
+        Some(notification_id),
+        session_id,
+        text.clone(),
+        Some("Video generation"),
+        Some(metadata.clone()),
+    ) {
+        tracing::warn!(video_id = job_id, session_id, %error, "video result notice failed");
+        return false;
+    }
+    let payload = json!({"text": text, "description": "Video generation", "metadata": metadata});
+    if let Err(error) = state
+        .engine
+        .enqueue_with_id_checked(session_id, notification_id, "synthetic", payload, "steer")
+    {
+        tracing::warn!(video_id = job_id, session_id, %error, "video result notice inbox admission failed");
+        return false;
+    }
+    true
+}
+
+fn mark_video_delivered(state: &crate::AppState, id: &str) {
+    update_video_job(state, id, |job| {
+        job["delivered"] = json!(true);
+    });
+}
+
+/// Save a completed job's blobs into the requested output path and deliver
+/// the synthetic `<background-result kind="video">` notice to its session.
+/// Runs synchronously so a restart can recover an unsaved result at boot.
+fn deliver_completed_video_output(state: &crate::AppState, job: &Value) {
+    if job.get("delivered").and_then(Value::as_bool) == Some(true) {
+        return;
+    }
+    let id = job.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let Some(session_id) = job.get("sessionID").and_then(Value::as_str).map(str::to_owned) else {
+        return;
+    };
+    let Some(path) = job.get("path").and_then(Value::as_str).map(str::to_owned) else {
+        return;
+    };
+    let Some(output_base) = resolved_video_output_path(state, job) else {
+        return;
+    };
+    let notification_id = ensure_video_notification_id(state, &id);
+    let mut written = Vec::new();
+    if let Some(blobs) = job.get("blobs").and_then(Value::as_array) {
+        for (index, blob) in blobs.iter().enumerate() {
+            let Some(blob_id) = blob.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some((_, bytes)) = state.engine.db.get_catalog_content_wire(blob_id).ok().flatten() else {
+                let error = format!("missing video blob {blob_id}");
+                let body = format!("Video request failed for {path}: {error}");
+                if send_video_notice(state, &session_id, &id, &path, "error", &body, &notification_id) {
+                    mark_video_delivered(state, &id);
+                }
+                return;
+            };
+            let output = video_output_path(&output_base.to_string_lossy(), index);
+            let write_result = (|| -> std::io::Result<()> {
+                if let Some(parent) = std::path::Path::new(&output).parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&output, &bytes)
+            })();
+            if let Err(error) = write_result {
+                let body = format!("Video request failed for {path}: {error}");
+                if send_video_notice(state, &session_id, &id, &path, "error", &body, &notification_id) {
+                    mark_video_delivered(state, &id);
+                }
+                return;
+            }
+            written.push(output);
         }
+    }
+    let body = match written.len() {
+        0 => format!("Video request finished. Saved video: {path}."),
+        1 => format!("Video request finished. Saved video: {}.", written[0]),
+        count => format!("Video request finished. Saved {count} videos: {}.", written.join(", ")),
+    };
+    if send_video_notice(state, &session_id, &id, &path, "completed", &body, &notification_id) {
+        mark_video_delivered(state, &id);
+    }
+}
+
+fn deliver_video_failure_notice(state: &crate::AppState, job: &Value) {
+    if job.get("delivered").and_then(Value::as_bool) == Some(true) {
+        return;
+    }
+    let id = job.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let Some(session_id) = job.get("sessionID").and_then(Value::as_str).map(str::to_owned) else {
+        return;
+    };
+    let Some(path) = job.get("path").and_then(Value::as_str).map(str::to_owned) else {
+        return;
+    };
+    let reason = job.get("reason").and_then(Value::as_str).unwrap_or("failed");
+    let error = job
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("video generation failed");
+    let notification_id = ensure_video_notification_id(state, &id);
+    let (notice_state, body) = if reason == "cancelled" {
+        ("cancelled", format!("Video request for {path} was cancelled."))
+    } else {
+        ("error", format!("Video request failed for {path}: {error}"))
+    };
+    if send_video_notice(state, &session_id, &id, &path, notice_state, &body, &notification_id) {
+        mark_video_delivered(state, &id);
+    }
+}
+
+pub(crate) fn finish_video_job_failed(state: &crate::AppState, id: &str, reason: &str, error: &str) {
+    let updated = update_video_job(state, id, |job| {
+        job["status"] = json!("failed");
+        job["error"] = json!(error);
+        job["reason"] = json!(reason);
+    });
+    if let Some(job) = updated {
+        deliver_video_failure_notice(state, &job);
     }
     if let Some(done) = state.jobs.finish(id, crate::job::JobStatus::Error) {
         crate::job::publish_updated(&state.bus, &done);
     }
 }
 
-pub(crate) fn finish_video_job_cancelled(id: &str) {
-    let mut jobs = lock_video_jobs();
-    if let Some(job) = jobs.iter_mut().find(|job| job.get("id").and_then(Value::as_str) == Some(id)) {
+pub(crate) fn finish_video_job_cancelled(state: &crate::AppState, id: &str) {
+    let updated = update_video_job(state, id, |job| {
         job["status"] = json!("failed");
         job["error"] = json!("The video generation was cancelled");
         job["reason"] = json!("cancelled");
+    });
+    if let Some(job) = updated {
+        deliver_video_failure_notice(state, &job);
     }
 }
 
@@ -767,12 +967,12 @@ pub(crate) fn store_video_output(state: &crate::AppState, id: &str, bytes: &[u8]
         .db
         .put_catalog2_with_blob(&blob_id, &hash, bytes, mime, None, None, Some("video"), None)
         .map_err(|e| format!("blob storage unavailable: {e}"))?;
-    {
-        let mut jobs = lock_video_jobs();
-        if let Some(job) = jobs.iter_mut().find(|job| job.get("id").and_then(Value::as_str) == Some(id)) {
-            job["status"] = json!("completed");
-            job["blobs"] = json!([{"id": blob_id, "mime": mime, "bytes": bytes.len()}]);
-        }
+    let updated = update_video_job(state, id, |job| {
+        job["status"] = json!("completed");
+        job["blobs"] = json!([{"id": blob_id, "mime": mime, "bytes": bytes.len()}]);
+    });
+    if let Some(job) = updated {
+        deliver_completed_video_output(state, &job);
     }
     if let Some(done) = state.jobs.finish(id, crate::job::JobStatus::Completed) {
         crate::job::publish_updated(&state.bus, &done);
@@ -903,16 +1103,32 @@ pub(crate) async fn start_video_job_with_owner(
         .filter(|url| !url.is_empty())
         .ok_or_else(|| video_provider_failure(&model.provider_id, "video provider returned no polling_url"))?
         .to_owned();
+    let base_url = provider.base_url.clone();
     let id = make_video_id();
-    lock_video_jobs().push(json!({
+    let output_path = path.clone();
+    let job_path = path.unwrap_or_else(|| format!("{id}.mp4"));
+    let notification_id = crate::types::gen_id("msg");
+    let mut record = json!({
         "id": id.clone(),
         "status": "running",
         "pollingURL": polling_url.clone(),
         "providerID": model.provider_id.clone(),
         "model": model.model_id.clone(),
         "prompt": prompt,
-    }));
-    let path = path.unwrap_or_else(|| format!("{id}.mp4"));
+        "baseURL": base_url,
+        "notificationID": notification_id,
+        "created": crate::types::now_ms(),
+    });
+    if let Some(session_id) = &session_id {
+        record["sessionID"] = json!(session_id);
+    }
+    if let Some(path) = &output_path {
+        record["path"] = json!(path);
+    }
+    lock_video_jobs().push(record.clone());
+    if let Err(error) = s.engine.db.put_video_job(&record) {
+        tracing::warn!(video_id = id, %error, "failed to persist running video job");
+    }
     let poll_handle = tokio::spawn(poll_video_job(
         s.clone(),
         id.clone(),
@@ -923,19 +1139,106 @@ pub(crate) async fn start_video_job_with_owner(
     ));
     let abort = poll_handle.abort_handle();
     let cancel_id = id.clone();
+    let cancel_state = s.clone();
     let job = s.jobs.start(crate::job::JobStart {
         id: id.clone(),
         session_id: session_id.unwrap_or_else(|| crate::job::GLOBAL_SESSION_ID.to_owned()),
-        title: Some(path.clone()),
-        spec: crate::job::JobSpec::Video { path },
+        title: Some(job_path.clone()),
+        spec: crate::job::JobSpec::Video { path: job_path },
         background: true,
         cancel: Some(Box::new(move || {
             abort.abort();
-            finish_video_job_cancelled(&cancel_id);
+            finish_video_job_cancelled(&cancel_state, &cancel_id);
         })),
     });
     crate::job::publish_updated(&s.bus, &job);
     Ok(json!({"id": id, "status": "running"}))
+}
+
+/// Resume persisted video jobs after a server restart: running jobs resume
+/// polling with their stored provider/base URL, completed jobs save any
+/// missing output and notice, and failed jobs deliver their failure notice.
+pub(crate) fn resume_video_jobs(state: &crate::AppState) {
+    let Ok(rows) = state.engine.db.list_video_jobs() else {
+        return;
+    };
+    for row in rows {
+        let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        let status = row.get("status").and_then(Value::as_str).unwrap_or("").to_owned();
+        let already_loaded = {
+            let mut jobs = lock_video_jobs();
+            if jobs
+                .iter()
+                .any(|job| job.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            {
+                true
+            } else {
+                jobs.push(row.clone());
+                false
+            }
+        };
+        if already_loaded {
+            continue;
+        }
+        match status.as_str() {
+            "running" if row.get("fakeProvider").and_then(Value::as_bool) != Some(true) => {
+                let Some(polling_url) = row
+                    .get("pollingURL")
+                    .and_then(Value::as_str)
+                    .filter(|url| !url.is_empty())
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                let provider_id = row.get("providerID").and_then(Value::as_str).unwrap_or("openrouter");
+                let model_id = row.get("model").and_then(Value::as_str).unwrap_or_default();
+                let mut model = openrouter_video_model(model_id);
+                model.provider_id = provider_id.to_owned();
+                let mut provider = openrouter_provider_for(&model);
+                if let Some(base) = row.get("baseURL").and_then(Value::as_str).filter(|base| !base.is_empty()) {
+                    provider.base_url = base.to_owned();
+                }
+                let poll_handle = tokio::spawn(poll_video_job(
+                    state.clone(),
+                    id.clone(),
+                    polling_url,
+                    provider,
+                    VIDEO_POLL_INTERVAL,
+                    VIDEO_POLL_TIMEOUT,
+                ));
+                let abort = poll_handle.abort_handle();
+                let cancel_state = state.clone();
+                let cancel_id = id.clone();
+                let path = row
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{id}.mp4"));
+                let session_id = row
+                    .get("sessionID")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| crate::job::GLOBAL_SESSION_ID.to_owned());
+                let job = state.jobs.start(crate::job::JobStart {
+                    id: id.clone(),
+                    session_id,
+                    title: Some(path.clone()),
+                    spec: crate::job::JobSpec::Video { path },
+                    background: true,
+                    cancel: Some(Box::new(move || {
+                        abort.abort();
+                        finish_video_job_cancelled(&cancel_state, &cancel_id);
+                    })),
+                });
+                crate::job::publish_updated(&state.bus, &job);
+            }
+            "completed" => deliver_completed_video_output(state, &row),
+            "failed" => deliver_video_failure_notice(state, &row),
+            _ => {}
+        }
+    }
 }
 
 pub(crate) fn video_job_wire(s: &crate::AppState, job: &Value) -> Value {
@@ -1032,9 +1335,6 @@ pub(crate) fn complete_fake_video_job(s: &crate::AppState, job: &Value) -> Value
 /// Load a persisted fake-provider job (restart leg), if any.
 pub(crate) fn load_persisted_video_job(s: &crate::AppState, id: &str) -> Option<Value> {
     let job = s.engine.db.get_video_job(id).ok().flatten()?;
-    if job.get("fakeProvider").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
     let mut jobs = lock_video_jobs();
     if let Some(entry) = jobs.iter_mut().find(|entry| entry.get("id").and_then(Value::as_str) == Some(id)) {
         *entry = job.clone();

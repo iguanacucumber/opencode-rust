@@ -3492,6 +3492,9 @@ async fn main() -> anyhow::Result<()> {
         jobs,
         machine_store: machine::global(),
     };
+    if state.workerd.is_none() {
+        routes_misc::resume_video_jobs(&state);
+    }
 
     // Background catalog refresh loop: listener binds immediately with the
     // fallback catalog; live models.dev data swaps in when ready (config

@@ -3625,6 +3625,21 @@ impl Db {
         Ok(())
     }
 
+    /// All persisted video-generation job records, oldest first.
+    pub fn list_video_jobs(&self) -> anyhow::Result<Vec<Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT data_json FROM video_jobs ORDER BY time_created ASC, rowid ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut jobs = Vec::new();
+        for text in rows {
+            let text = text?;
+            if let Ok(job) = serde_json::from_str::<Value>(&text) {
+                jobs.push(job);
+            }
+        }
+        Ok(jobs)
+    }
+
     pub fn put_automation(&self, automation: &Value) -> anyhow::Result<()> {
         let id = automation
             .get("id")
