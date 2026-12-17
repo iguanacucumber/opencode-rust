@@ -27,6 +27,7 @@ mod providers;
 mod pty_ws;
 mod reference;
 mod routes_misc;
+mod server_info;
 mod service_status;
 mod session;
 mod session_asset;
@@ -72,6 +73,8 @@ pub struct AppState {
     pub engine: Arc<Engine>,
     pub bus: EventBus,
     pub directory: String,
+    /// Configured listen hostname, for wildcard `/api/info` connection URLs.
+    pub listen_host: String,
     /// Serialized full model list (prebuilt; a `Bytes` handle clone serves
     /// the response without copying the body per request).
     pub models_json: Arc<std::sync::RwLock<bytes::Bytes>>,
@@ -228,11 +231,18 @@ async fn info(State(s): State<AppState>) -> impl IntoResponse {
         .unwrap_or_else(|| std::env::var("OPENCODE_RUST_PORT").unwrap_or_else(|_| "4096".into()));
     let snap = s.service_status.snapshot();
     let status = service_status::info_status_for(snap.state);
+    let host = &s.listen_host;
+    let bound = if host.contains(':') && !host.starts_with('[') {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    };
+    let urls = server_info::connection_urls(&bound, Some(host));
     let mut resp = Json(json!({
         "version": std::env::var("OPENCODE_RUST_VERSION").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
         "pid": std::process::id(),
         "hostname": hostname(),
-        "urls": [format!("http://127.0.0.1:{port}")],
+        "urls": urls,
         "paths": {"tmp": "/tmp/opencode"},
         "capabilities": {"persistentPty": s.workerd.is_none()}
     }))
@@ -3466,6 +3476,7 @@ async fn main() -> anyhow::Result<()> {
         engine,
         bus,
         directory,
+        listen_host: host.clone(),
         models_json,
         pty_hub: Arc::new(pty_ws::PtyHub::default()),
         pty_tickets: Arc::new(pty_ws::TicketStore::default()),
@@ -3935,6 +3946,7 @@ mod tests {
                 engine,
                 bus,
                 directory,
+                listen_host: "127.0.0.1".to_string(),
                 models_json: Arc::new(std::sync::RwLock::new(bytes::Bytes::new())),
                 pty_hub: Arc::new(crate::pty_ws::PtyHub::default()),
                 pty_tickets: Arc::new(crate::pty_ws::TicketStore::default()),
