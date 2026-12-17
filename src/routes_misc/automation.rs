@@ -15,6 +15,9 @@ pub(crate) static AUTOMATION_TICK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mu
 /// Background scheduler poll cadence. Short due `at` triggers (`in N millis`)
 /// must fire promptly; idle ticks only scan the in-memory store.
 pub(crate) const AUTOMATION_SCHEDULER_INTERVAL_MS: u64 = 150;
+/// Upstream FAILED_RETRY: a timer whose prompt admission fails unexpectedly is
+/// retried after five minutes instead of on every tick.
+const AUTOMATION_FAILED_RETRY_MS: i64 = 5 * 60_000;
 
 pub(crate) fn automation_invalid(message: &str) -> axum::response::Response {
     err_status(
@@ -75,6 +78,66 @@ pub(crate) struct AutomationInvocation {
 
 pub(crate) fn session_lookup(engine: &crate::session::Engine, id: &str) -> Option<Value> {
     engine.get(id).or_else(|| engine.db.get_session(id).ok().flatten())
+}
+
+fn session_has_staged_revert(engine: &crate::session::Engine, id: &str) -> bool {
+    session_lookup(engine, id)
+        .and_then(|info| info.get("revert").cloned())
+        .is_some_and(|revert| !revert.is_null())
+}
+
+fn spawn_automation_wake(s: &crate::AppState, target_id: &str) {
+    let engine = s.engine.clone();
+    let jobs = s.jobs.clone();
+    let bus = s.bus.clone();
+    let target = target_id.to_owned();
+    tokio::spawn(async move {
+        let result = engine.run_prompt_wake_supervised(&target).await;
+        crate::job::finish_subagent(&engine, &jobs, &bus, &target, result.is_ok());
+    });
+}
+
+/// Durable synthetic pause notice sent to the automation's creating session
+/// (upstream `Automation.pauseWith` → `sessions.synthetic`). A staged revert
+/// keeps the notice pending without waking the session; admission failures
+/// never undo or block the pause itself.
+fn admit_automation_pause_notice(
+    s: &crate::AppState,
+    session_id: &str,
+    automation_id: &str,
+    name: &str,
+    reason: &str,
+) {
+    let suffix = if reason.is_empty() {
+        String::new()
+    } else {
+        format!(": {reason}")
+    };
+    let text = format!("Automation \"{name}\" ({automation_id}) paused{suffix}");
+    let description = format!("Automation \"{name}\" paused");
+    let metadata = json!({"automation": {"id": automation_id, "name": name}});
+    let message_id = crate::types::gen_id("msg");
+    if let Err(error) = s.engine.add_synthetic_full(
+        Some(&message_id),
+        session_id,
+        text.clone(),
+        Some(&description),
+        Some(metadata.clone()),
+    ) {
+        tracing::warn!(automation_id, session_id, %error, "automation pause notice failed");
+        return;
+    }
+    let payload = json!({"text": text, "description": description, "metadata": metadata});
+    if let Err(error) = s
+        .engine
+        .enqueue_with_id_checked(session_id, &message_id, "synthetic", payload, "steer")
+    {
+        tracing::warn!(automation_id, session_id, %error, "automation pause notice inbox admission failed");
+        return;
+    }
+    if !session_has_staged_revert(&s.engine, session_id) {
+        spawn_automation_wake(s, session_id);
+    }
 }
 
 fn apply_permission_rules(effect: &mut Option<String>, rules: Option<&Value>, action: &str, resource: &str) {
@@ -583,6 +646,8 @@ fn automation_advance_with_expires(
 pub(crate) fn automation_apply_advance(id: &str, snapshot: &Value, now: i64, manual: bool, force_done: bool) {
     let snapshot_trigger = snapshot.get("trigger").cloned().unwrap_or(Value::Null);
     automation_store_update(id, |obj| {
+        obj.remove("_retryAt");
+        obj.remove("_eventRetryAt");
         // An edit that replaced the trigger while this run was in flight owns
         // the schedule; still record time but leave its new trigger/slot.
         let trigger_matches = obj.get("trigger").cloned().unwrap_or(Value::Null) == snapshot_trigger;
@@ -1060,14 +1125,55 @@ fn admit_automation_handoff(
     s.engine
         .enqueue_with_id_checked(target_id, message_id, "synthetic", payload, "steer")
         .map_err(|error| error.to_string())?;
-    let engine = s.engine.clone();
-    let jobs = s.jobs.clone();
-    let target = target_id.to_owned();
-    tokio::spawn(async move {
-        let result = engine.run_prompt_wake_supervised(&target).await;
-        crate::job::finish_subagent(&engine, &jobs, &engine.bus, &target, result.is_ok());
-    });
+    if !session_has_staged_revert(&s.engine, target_id) {
+        spawn_automation_wake(s, target_id);
+    }
     Ok(())
+}
+
+/// Defer a failed timer run until `retry_delay_ms` from `now` without moving
+/// its due slot, or (when `retry_delay_ms` is None) only record the failure for
+/// a manual run. Stale results from an older run are dropped.
+fn automation_note_failure(
+    id: &str,
+    snapshot_run_count: i64,
+    now: i64,
+    output: &str,
+    retry_delay_ms: Option<i64>,
+) {
+    let output = cap_output_bytes(output, 32 * 1024);
+    let retry_at = retry_delay_ms.map(|delay| now + delay);
+    automation_store_update(id, move |obj| {
+        if obj.get("status").and_then(Value::as_str) != Some("active")
+            || obj.get("runCount").and_then(Value::as_i64).unwrap_or(0) != snapshot_run_count
+        {
+            return;
+        }
+        obj.insert("lastOutcome".to_string(), json!("failed"));
+        obj.insert("lastOutput".to_string(), json!(output));
+        if let Some(retry_at) = retry_at {
+            if obj.get("trigger").and_then(|value| value.get("type")).and_then(Value::as_str) == Some("event")
+                && let Some(position) = obj.get_mut("_eventPosition").and_then(Value::as_object_mut)
+            {
+                position.insert("cursor".to_string(), Value::Null);
+            }
+            obj.insert("_retryAt".to_string(), json!(retry_at));
+        }
+        let created = obj
+            .get("time")
+            .and_then(|time| time.get("created"))
+            .cloned()
+            .unwrap_or_else(|| json!(now));
+        obj.insert("time".to_string(), json!({"created": created, "updated": now}));
+    });
+}
+
+fn automation_retry_ready(entry: &Value, now: i64) -> bool {
+    entry
+        .get("_retryAt")
+        .or_else(|| entry.get("_eventRetryAt"))
+        .and_then(Value::as_i64)
+        .is_none_or(|retry| retry <= now)
 }
 
 pub(crate) fn automation_apply_event_advance(id: &str, snapshot: &Value, now: i64, done: bool, event: &Value) {
@@ -1075,6 +1181,8 @@ pub(crate) fn automation_apply_event_advance(id: &str, snapshot: &Value, now: i6
     let seen = event.get("seen").cloned().unwrap_or_else(|| json!([]));
     let agent = snapshot.pointer("/_eventPosition/agent").cloned().unwrap_or(Value::Null);
     automation_store_update(id, move |obj| {
+        obj.remove("_retryAt");
+        obj.remove("_eventRetryAt");
         obj.insert(
             "_eventPosition".to_string(),
             json!({"agent": agent, "cursor": cursor, "seen": seen}),
@@ -1112,17 +1220,38 @@ pub(crate) async fn execute_automation(
     let action = snapshot.get("action").cloned().unwrap_or(json!({}));
     let atype = action.get("type").and_then(|v| v.as_str()).unwrap_or("").to_owned();
     let event_input = event.map(automation_event_input);
+    let snapshot_run_count = snapshot.get("runCount").and_then(Value::as_i64).unwrap_or(0);
     let pause_with = |reason: &str| {
         let reason = reason.to_owned();
-        automation_store_update(&id.clone(), move |obj| {
+        let mut notify = false;
+        automation_store_update(&id, |obj| {
+            if obj.get("status").and_then(Value::as_str) == Some("done")
+                || obj.get("runCount").and_then(Value::as_i64).unwrap_or(0) != snapshot_run_count
+            {
+                return;
+            }
+            notify = obj.get("status").and_then(Value::as_str) == Some("active");
             obj.insert("status".to_string(), json!("paused"));
             obj.insert("lastOutcome".to_string(), json!("failed"));
-            obj.insert("lastOutput".to_string(), json!(reason));
-            obj.insert(
-                "time".to_string(),
-                json!({"created": snapshot.pointer("/time/created").cloned().unwrap_or_else(|| json!(now)), "updated": now}),
-            );
+            obj.insert("lastOutput".to_string(), json!(reason.clone()));
+            obj.remove("_retryAt");
+            obj.remove("_eventRetryAt");
+            let created = obj
+                .get("time")
+                .and_then(|time| time.get("created"))
+                .cloned()
+                .or_else(|| snapshot.pointer("/time/created").cloned())
+                .unwrap_or_else(|| json!(now));
+            obj.insert("time".to_string(), json!({"created": created, "updated": now}));
         });
+        if notify {
+            if let Some(current) = find_automation(&id) {
+                let name = current.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+                if let Some(session_id) = current.get("sessionID").and_then(Value::as_str) {
+                    admit_automation_pause_notice(s, session_id, &id, &name, &reason);
+                }
+            }
+        }
     };
     let apply_advance = |done: bool| {
         if let Some(event) = event {
@@ -1213,8 +1342,60 @@ pub(crate) async fn execute_automation(
                 pause_with("Prompt action has no target");
                 return;
             };
+            // An unchanged direct prompt whose previous handoff is still sitting
+            // in the inbox is skipped (not counted) to avoid piling up prompts.
+            if event.is_none()
+                && to.get("session").and_then(Value::as_str).is_some()
+                && let Some(last) = snapshot.get("_lastMessageID").and_then(Value::as_str)
+                && s.engine.db.inbox_pending(last).unwrap_or(false)
+            {
+                if !session_has_staged_revert(&s.engine, &target_id) {
+                    spawn_automation_wake(s, &target_id);
+                }
+                let mut settled = false;
+                automation_store_update(&id, |obj| {
+                    if obj.get("status").and_then(Value::as_str) == Some("done")
+                        || obj.get("runCount").and_then(Value::as_i64).unwrap_or(0) != snapshot_run_count
+                    {
+                        return;
+                    }
+                    obj.insert("lastOutcome".to_string(), json!("skipped"));
+                    settled = true;
+                });
+                if settled {
+                    apply_advance(false);
+                }
+                return;
+            }
             if let Err(error) = admit_automation_handoff(s, &target_id, &message_id, &prompt, &description, &metadata) {
-                pause_with(&format!("Failed to admit automation prompt: {error}"));
+                let reason = format!("Failed to admit automation prompt: {error}");
+                if event.is_some() {
+                    let reason = cap_output_bytes(&reason, 32 * 1024);
+                    let mut settled = false;
+                    automation_store_update(&id, |obj| {
+                        if obj.get("status").and_then(Value::as_str) == Some("done")
+                            || obj.get("runCount").and_then(Value::as_i64).unwrap_or(0) != snapshot_run_count
+                        {
+                            return;
+                        }
+                        obj.insert("lastOutcome".to_string(), json!("failed"));
+                        obj.insert("lastOutput".to_string(), json!(reason.clone()));
+                        settled = true;
+                    });
+                    if settled {
+                        apply_advance(false);
+                    }
+                } else if manual {
+                    automation_note_failure(&id, snapshot_run_count, now, &reason, None);
+                } else {
+                    automation_note_failure(
+                        &id,
+                        snapshot_run_count,
+                        now,
+                        &reason,
+                        Some(AUTOMATION_FAILED_RETRY_MS),
+                    );
+                }
                 return;
             }
             if let Some((owner, info)) = subagent_job {
@@ -1225,6 +1406,7 @@ pub(crate) async fn execute_automation(
                 obj.insert("lastRunAt".to_string(), json!(now));
                 obj.insert("lastOutcome".to_string(), json!(if late { "late" } else { "fired" }));
                 obj.insert("lastOutput".to_string(), json!(summary));
+                obj.insert("_lastMessageID".to_string(), json!(message_id));
             });
             apply_advance(false);
         }
@@ -1446,6 +1628,7 @@ pub(crate) async fn execute_automation(
             }
             let state = outcome.state.clone();
             let done = outcome.done;
+            let handoff = delivery.is_some();
             let snapshot_state = snapshot.get("state").cloned().unwrap_or(Value::Null);
             let mut summary = delivery.map(|(_, summary)| summary).unwrap_or_default();
             if !bounded.is_empty() {
@@ -1463,6 +1646,9 @@ pub(crate) async fn execute_automation(
                     obj.remove("lastOutput");
                 } else {
                     obj.insert("lastOutput".to_string(), json!(summary));
+                }
+                if handoff {
+                    obj.insert("_lastMessageID".to_string(), json!(send_message_id));
                 }
                 if let Some(st) = state {
                     // An edit that changed state while the program ran wins.
@@ -1507,6 +1693,8 @@ fn event_watch_position_update(id: &str, snapshot: &Value, cursor: Option<String
     let agent = snapshot.pointer("/_eventPosition/agent").cloned().unwrap_or(Value::Null);
     let now = crate::types::now_ms();
     automation_store_update(id, move |obj| {
+        obj.remove("_retryAt");
+        obj.remove("_eventRetryAt");
         obj.insert(
             "_eventPosition".to_string(),
             json!({"agent": agent, "cursor": cursor, "seen": seen}),
@@ -1521,17 +1709,36 @@ fn event_watch_position_update(id: &str, snapshot: &Value, cursor: Option<String
     });
 }
 
-fn pause_watch_with(id: &str, now: i64, reason: &str) {
+fn pause_watch_with(state: Option<&crate::AppState>, id: &str, now: i64, reason: &str) {
     let reason: String = reason.chars().take(1024).collect();
-    let created = find_automation(id)
-        .and_then(|entry| entry.pointer("/time/created").cloned())
-        .unwrap_or_else(|| json!(now));
-    automation_store_update(id, move |obj| {
+    let mut notify = false;
+    let mut name = String::new();
+    let mut session_id: Option<String> = None;
+    automation_store_update(id, |obj| {
+        if obj.get("status").and_then(Value::as_str) != Some("active") {
+            return;
+        }
+        notify = true;
+        name = obj.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+        session_id = obj.get("sessionID").and_then(Value::as_str).map(str::to_owned);
         obj.insert("status".to_string(), json!("paused"));
         obj.insert("lastOutcome".to_string(), json!("failed"));
-        obj.insert("lastOutput".to_string(), json!(reason));
+        obj.insert("lastOutput".to_string(), json!(reason.clone()));
+        obj.remove("_retryAt");
+        obj.remove("_eventRetryAt");
+        let created = obj
+            .get("time")
+            .and_then(|time| time.get("created"))
+            .cloned()
+            .unwrap_or_else(|| json!(now));
         obj.insert("time".to_string(), json!({"created": created, "updated": now}));
     });
+    if notify
+        && let Some(state) = state
+        && let Some(session_id) = session_id.as_deref()
+    {
+        admit_automation_pause_notice(state, session_id, id, &name, &reason);
+    }
 }
 
 fn expire_watch(id: &str, now: i64) {
@@ -1541,6 +1748,8 @@ fn expire_watch(id: &str, now: i64) {
     automation_store_update(id, move |obj| {
         obj.insert("status".to_string(), json!("done"));
         obj.insert("lastOutcome".to_string(), json!("expired"));
+        obj.remove("_retryAt");
+        obj.remove("_eventRetryAt");
         obj.insert("time".to_string(), json!({"created": created, "updated": now}));
     });
 }
@@ -1554,7 +1763,8 @@ fn disable_watch(id: &str, now: i64) {
         if let Some(position) = obj.get_mut("_eventPosition").and_then(Value::as_object_mut) {
             position.insert("cursor".to_string(), Value::Null);
         }
-        obj.insert("_eventRetryAt".to_string(), json!(now + 5_000));
+        obj.remove("_eventRetryAt");
+        obj.insert("_retryAt".to_string(), json!(now + 5_000));
         obj.insert("time".to_string(), json!({"created": created, "updated": now}));
     });
 }
@@ -1622,7 +1832,7 @@ fn event_watch_fresh_state(state: &crate::AppState, id: &str, server: &str, dire
         return Err("stopped");
     }
     if let Some(reason) = event_watch_authorization_error(state, &entry, server) {
-        pause_watch_with(id, now, &reason);
+        pause_watch_with(Some(state), id, now, &reason);
         persist_automation_by_id(&state.engine.db, id);
         return Err("stopped");
     }
@@ -1654,7 +1864,7 @@ async fn automation_event_watch_loop(state: crate::AppState, id: String) {
                 if let Some(current) = find_automation(&id)
                     && current.get("status").and_then(Value::as_str) == Some("active")
                 {
-                    pause_watch_with(&id, now, &error);
+                    pause_watch_with(Some(&state), &id, now, &error);
                     persist_automation_by_id(&state.engine.db, &id);
                 }
                 return;
@@ -1749,7 +1959,7 @@ async fn automation_event_watch_loop(state: crate::AppState, id: String) {
                         if let Some(current) = find_automation(&id)
                             && current.get("status").and_then(Value::as_str) == Some("active")
                         {
-                            pause_watch_with(&id, now, &message);
+                            pause_watch_with(Some(&state), &id, now, &message);
                             persist_automation_by_id(&state.engine.db, &id);
                         }
                         return;
@@ -1759,7 +1969,7 @@ async fn automation_event_watch_loop(state: crate::AppState, id: String) {
                         if let Some(current) = find_automation(&id)
                             && current.get("status").and_then(Value::as_str) == Some("active")
                         {
-                            pause_watch_with(&id, now, &message);
+                            pause_watch_with(Some(&state), &id, now, &message);
                             persist_automation_by_id(&state.engine.db, &id);
                         }
                         return;
@@ -1798,7 +2008,7 @@ pub(crate) async fn reconcile_automation_event_watches(state: &crate::AppState) 
             {
                 continue;
             }
-            if entry.get("_eventRetryAt").and_then(Value::as_i64).is_some_and(|retry| retry > now) {
+            if !automation_retry_ready(entry, now) {
                 continue;
             }
             candidates.push(id);
@@ -1927,6 +2137,16 @@ fn watch_reconcile_due(state: &crate::AppState, now: i64) -> bool {
     true
 }
 
+/// Make the next background tick reconcile event watches immediately (tool
+/// create/update has no AppState to call the reconciler itself).
+fn force_watch_reconcile(db: &crate::storage::Db) {
+    let key = db_cache_key(db);
+    WATCH_RECONCILES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|(k, _)| *k != key);
+}
+
 /// Reload automation rows from shared storage (follower reads while another
 /// process owns the scheduler lease).
 fn sync_automations_from_db(db: &crate::storage::Db) {
@@ -1961,6 +2181,7 @@ pub(crate) async fn tick_automations(s: &crate::AppState) {
             .filter(|e| {
                 e.get("status").and_then(|v| v.as_str()) == Some("active")
                     && e.get("nextDueAt").and_then(|v| v.as_i64()).is_some_and(|d| d <= now)
+                    && automation_retry_ready(e, now)
             })
             .filter_map(|e| e.get("id").and_then(|v| v.as_str()).map(str::to_owned))
             .collect();
@@ -1984,7 +2205,7 @@ pub(crate) async fn tick_automations(s: &crate::AppState) {
             let Some(due_at) = entry.get("nextDueAt").and_then(|v| v.as_i64()) else {
                 continue;
             };
-            if due_at > now {
+            if due_at > now || !automation_retry_ready(&entry, now) {
                 continue;
             }
             // Event automations are driven by MCP watches, never by the timer.
@@ -1997,6 +2218,8 @@ pub(crate) async fn tick_automations(s: &crate::AppState) {
                     obj.insert("status".to_string(), json!("done"));
                     obj.insert("lastOutcome".to_string(), json!("expired"));
                     obj.remove("nextDueAt");
+                    obj.remove("_retryAt");
+                    obj.remove("_eventRetryAt");
                     obj.insert(
                         "time".to_string(),
                         json!({"created": entry.pointer("/time/created").cloned().unwrap_or_else(|| json!(now)), "updated": now}),
@@ -2176,6 +2399,144 @@ mod automation_trigger_tests {
     }
 
     #[test]
+    fn failed_scheduled_run_backs_off_five_minutes() {
+        let engine = crate::session::Engine::new(
+            std::sync::Arc::new(crate::providers::Registry {
+                providers: Vec::new(),
+                infos: Vec::new(),
+                models: std::sync::RwLock::new(Vec::new()),
+            }),
+            crate::events::EventBus::new(),
+            std::sync::Arc::new(crate::storage::Db::in_memory().expect("in-memory db")),
+            "/tmp".to_string(),
+        );
+        let id = unique_automation_id("backoff");
+        insert_automation_persisted(
+            &engine.db,
+            json!({
+                "id": id,
+                "name": "flaky",
+                "projectID": "global",
+                "directory": "/tmp",
+                "trigger": {"type": "every", "every": "1 hour"},
+                "tz": "UTC",
+                "action": {"type": "prompt", "prompt": "flaky", "to": {"session": "ses_fake"}},
+                "status": "active",
+                "runCount": 0,
+                "nextDueAt": 100_000,
+                "time": {"created": 100_000, "updated": 100_000},
+            }),
+        );
+        automation_note_failure(&id, 0, 100_000, "wake failed", Some(AUTOMATION_FAILED_RETRY_MS));
+        let failed = find_automation(&id).expect("stored automation");
+        assert_eq!(failed["status"], "active");
+        assert_eq!(failed["runCount"], 0, "failed run is not counted: {failed}");
+        assert_eq!(failed["nextDueAt"], 100_000, "due slot is kept: {failed}");
+        assert_eq!(failed["lastOutcome"], "failed");
+        assert_eq!(failed["lastOutput"], "wake failed");
+        assert_eq!(failed["_retryAt"], 100_000 + AUTOMATION_FAILED_RETRY_MS);
+        assert!(!automation_retry_ready(&failed, 100_000 + AUTOMATION_FAILED_RETRY_MS - 1));
+        assert!(automation_retry_ready(&failed, 100_000 + AUTOMATION_FAILED_RETRY_MS));
+        // A stale failure from an earlier run cannot overwrite a newer result.
+        automation_note_failure(&id, 1, 200_000, "stale", Some(AUTOMATION_FAILED_RETRY_MS));
+        assert_eq!(find_automation(&id).expect("stored automation")["lastOutput"], "wake failed");
+        delete_automation_persisted(&engine.db, &id);
+    }
+
+    #[test]
+    fn timer_tick_skips_slots_waiting_for_retry() {
+        let now = 1_000_000;
+        let mut entry = json!({
+            "id": "aut_retry",
+            "name": "retry",
+            "trigger": {"type": "every", "every": "1 minute"},
+            "status": "active",
+            "nextDueAt": now - 30_000,
+            "lastOutcome": "failed",
+            "lastOutput": "wake failed"
+        });
+        entry["_retryAt"] = json!(now + 5 * 60_000);
+        assert!(!automation_retry_ready(&entry, now));
+        assert!(automation_retry_ready(&entry, now + 5 * 60_000));
+        entry["_retryAt"] = Value::Null;
+        assert!(automation_retry_ready(&entry, now));
+    }
+
+    #[tokio::test]
+    async fn tool_update_kept_code_action_checks_current_agent() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("opencode-rust-automation-unit-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp automation dir");
+        std::fs::write(dir.join("opencode.json"), r#"{"automations":true}"#).expect("config");
+        let engine = crate::session::Engine::new(
+            std::sync::Arc::new(crate::providers::Registry {
+                providers: Vec::new(),
+                infos: Vec::new(),
+                models: std::sync::RwLock::new(Vec::new()),
+            }),
+            crate::events::EventBus::new(),
+            std::sync::Arc::new(crate::storage::Db::in_memory().expect("in-memory db")),
+            dir.display().to_string(),
+        );
+        let session_id = format!("ses_agent_test_{}_{nanos}", std::process::id());
+        engine
+            .create_session_with_id(
+                Some(session_id.clone()),
+                crate::session::CreateSessionInput {
+                    parent_id: None,
+                    location: None,
+                    agent: Some("build".to_string()),
+                    model: None,
+                    title: None,
+                    metadata: None,
+                    permissions: Some(json!([{"action": "*", "resource": "*", "effect": "allow"}])),
+                },
+            )
+            .expect("create test session");
+        let invocation = AutomationInvocation {
+            session_id: session_id.clone(),
+            agent: "build".to_string(),
+            message_id: "msg_test".to_string(),
+            tool_call_id: "call_test".to_string(),
+        };
+        let created = create_automation_internal(
+            &engine,
+            &dir.display().to_string(),
+            json!({
+                "sessionID": session_id,
+                "name": "code",
+                "trigger": {"type": "every", "every": "1 hour"},
+                "action": {"type": "code", "code": "return"}
+            }),
+            Some(invocation.clone()),
+        )
+        .await
+        .expect("create code automation");
+        let id = created["id"].as_str().expect("automation id").to_string();
+        engine.switch_agent(&session_id, json!("review")).expect("switch agent");
+
+        // The tool invocation still names the old agent; a kept code action update is rejected.
+        let error = update_automation_internal(&engine, &dir.display().to_string(), &id, json!({"state": {"step": 1}}), Some(&invocation))
+            .await
+            .expect_err("stale agent update must fail");
+        let bytes = axum::body::to_bytes(error.into_body(), 64 * 1024).await.expect("error body");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("Use the session's current agent for the automation"), "unexpected error: {text}");
+        assert_eq!(find_automation(&id).expect("stored automation")["state"], Value::Null);
+
+        // HTTP updates without an invocation still succeed against the new agent.
+        let updated = update_automation_internal(&engine, &dir.display().to_string(), &id, json!({"state": {"step": 2}}), None)
+            .await
+            .expect("direct update");
+        assert_eq!(updated["state"], json!({"step": 2}));
+        delete_automation_persisted(&engine.db, &id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn event_trigger_never_fires_from_timer_advance() {
         let entry = json!({
             "id": "aut_event",
@@ -2281,6 +2642,63 @@ mod automation_trigger_tests {
                 .all(|entry| entry.get("id").and_then(Value::as_str) != Some(id.as_str()))
         );
     }
+}
+
+/// Authorize an event watch trigger from a tool call: the caller must be the
+/// owning session with its current agent, the watch permission must be allowed
+/// (an ask never borrows approval here), and the MCP server/event/args must
+/// pass local `events/check`. Returns the authorizing agent id.
+async fn authorize_event_watch(
+    owner_info: Option<&Value>,
+    session_id: Option<&str>,
+    invocation: Option<&AutomationInvocation>,
+    directory: &str,
+    trigger: &Value,
+) -> Result<String, AutomationCreateError> {
+    let (Some(owner), Some(session_id), Some(invocation)) = (owner_info, session_id, invocation) else {
+        return Err(AutomationCreateError::Invalid(
+            "Create or update an event automation from a tool call in a local session".to_string(),
+        ));
+    };
+    let owner_agent = owner
+        .get("agent")
+        .and_then(Value::as_str)
+        .filter(|agent| !agent.is_empty())
+        .unwrap_or("build");
+    if invocation.session_id != session_id || invocation.agent != owner_agent {
+        return Err(AutomationCreateError::Invalid(
+            "Use the session's current agent for the watch".to_string(),
+        ));
+    }
+    let server = trigger.get("server").and_then(Value::as_str).unwrap_or("").to_owned();
+    let event = trigger.get("event").and_then(Value::as_str).unwrap_or("").to_owned();
+    if let Some(effect) = permission_effect_for_session(Some(owner), directory, "opencode_watch_mcp_event", &server)
+        && matches!(effect.as_str(), "deny" | "ask")
+    {
+        return Err(AutomationCreateError::PermissionDenied(
+            "Permission denied: opencode_watch_mcp_event".to_string(),
+        ));
+    }
+    if let Some(args) = trigger.get("args")
+        && !args.is_object()
+    {
+        return Err(AutomationCreateError::Invalid(format!(
+            "Arguments for {event} do not match its inputSchema"
+        )));
+    }
+    let check_dir = directory.to_owned();
+    let check_server = server;
+    let check_event = event;
+    let check_args = trigger.get("args").cloned().unwrap_or_else(|| json!({}));
+    let checked = tokio::task::spawn_blocking(move || {
+        crate::mcp_runtime::check_mcp_event_blocking(&check_dir, &check_server, &check_event, &check_args)
+    })
+    .await
+    .map_err(|error| AutomationCreateError::Invalid(format!("MCP event check task failed: {error}")))?;
+    if let Err(error) = checked {
+        return Err(AutomationCreateError::Invalid(error));
+    }
+    Ok(invocation.agent.clone())
 }
 
 pub(crate) async fn create_automation_internal(
@@ -2434,62 +2852,16 @@ pub(crate) async fn create_automation_internal(
     let now = crate::types::now_ms();
     let mut event_position: Option<Value> = None;
     if ttype == "event" {
-        let Some(invocation) = invocation.as_ref() else {
-            return Err(AutomationCreateError::Invalid(
-                "Create an event automation from a tool call in a local session".to_string(),
-            ));
-        };
-        let Some(sid) = session_id.as_ref() else {
-            return Err(AutomationCreateError::Invalid(
-                "Create an event automation from a tool call in a local session".to_string(),
-            ));
-        };
-        let Some(owner) = owner_info.as_ref() else {
-            return Err(AutomationCreateError::Invalid(
-                "Create an event automation from a tool call in a local session".to_string(),
-            ));
-        };
-        if sid != &invocation.session_id {
-            return Err(AutomationCreateError::Invalid(
-                "Create the watch with the session's current agent".to_string(),
-            ));
-        }
-        let owner_agent = owner.get("agent").and_then(Value::as_str).unwrap_or("build");
-        if owner_agent != invocation.agent {
-            return Err(AutomationCreateError::Invalid(
-                "Create the watch with the session's current agent".to_string(),
-            ));
-        }
-        let server = trigger_json.get("server").and_then(Value::as_str).unwrap_or("").to_owned();
-        let event = trigger_json.get("event").and_then(Value::as_str).unwrap_or("").to_owned();
-        if let Some(args) = trigger_json.get("args")
-            && !args.is_object()
-        {
-            return Err(AutomationCreateError::Invalid(format!(
-                "Arguments for {event} do not match its inputSchema"
-            )));
-        }
-        if let Some(effect) = permission_effect_for_session(Some(owner), &directory, "opencode_watch_mcp_event", &server)
-            && matches!(effect.as_str(), "deny" | "ask")
-        {
-            return Err(AutomationCreateError::PermissionDenied(
-                "Permission denied: opencode_watch_mcp_event".to_string(),
-            ));
-        }
-        let check_dir = directory.clone();
-        let check_server = server.clone();
-        let check_event = event.clone();
-        let check_args = trigger_json.get("args").cloned().unwrap_or_else(|| json!({}));
-        let checked = tokio::task::spawn_blocking(move || {
-            crate::mcp_runtime::check_mcp_event_blocking(&check_dir, &check_server, &check_event, &check_args)
-        })
-        .await
-        .map_err(|error| AutomationCreateError::Invalid(format!("MCP event check task failed: {error}")))?;
-        if let Err(error) = checked {
-            return Err(AutomationCreateError::Invalid(error));
-        }
+        let agent = authorize_event_watch(
+            owner_info.as_ref(),
+            session_id.as_deref(),
+            invocation.as_ref(),
+            &directory,
+            &trigger_json,
+        )
+        .await?;
         event_position = Some(json!({
-            "agent": invocation.agent,
+            "agent": agent,
             "cursor": null,
             "seen": [],
         }));
@@ -2770,6 +3142,9 @@ pub(crate) async fn create_automation_internal(
         }
     }
     insert_automation_persisted(&engine.db, entry.clone());
+    if ttype == "event" {
+        force_watch_reconcile(&engine.db);
+    }
     Ok(entry)
 }
 
@@ -2994,24 +3369,12 @@ async fn update_automation_internal(
     let current_action = existing.get("action").cloned().unwrap_or_else(|| json!({}));
     let current_ttype = current_trigger.get("type").and_then(Value::as_str).unwrap_or("").to_owned();
     let current_atype = current_action.get("type").and_then(Value::as_str).unwrap_or("").to_owned();
-
-    let (atype, action) = match parsed.get("action") {
-        Some(action_input) => {
-            // Updating an existing event watch's action still needs the
-            // authorizing tool invocation upstream.
-            if current_ttype == "event" && action_input != &current_action && invocation.is_none() {
-                return Err(automation_invalid(
-                    "Create or update an event automation from a tool call in a local session",
-                ));
-            }
-            match resolve_updated_action(engine, owner_info.as_ref(), &directory, session_id.as_deref(), action_input).await {
-                Ok(value) => value,
-                Err(error) => return Err(error.into_response()),
-            }
-        }
-        None => (current_atype.clone(), current_action.clone()),
-    };
-    let action_changed = parsed.get("action").is_some() && action != current_action;
+    let requested_atype = parsed
+        .get("action")
+        .and_then(|value| value.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or(&current_atype)
+        .to_owned();
 
     let mut trigger_changed = false;
     let mut trigger_next_due: Option<i64> = None;
@@ -3028,14 +3391,10 @@ async fn update_automation_internal(
             }
             trigger_changed = trigger_input != &current_trigger;
             if ttype == "event" {
-                if trigger_obj.get("server").and_then(Value::as_str).is_none() || trigger_obj.get("event").and_then(Value::as_str).is_none()
+                if trigger_obj.get("server").and_then(Value::as_str).is_none()
+                    || trigger_obj.get("event").and_then(Value::as_str).is_none()
                 {
                     return Err(automation_invalid("event trigger requires server and event"));
-                }
-                if trigger_changed || current_ttype != "event" {
-                    return Err(automation_invalid(
-                        "Create or update an event automation from a tool call in a local session",
-                    ));
                 }
                 trigger_input.clone()
             } else {
@@ -3058,9 +3417,9 @@ async fn update_automation_internal(
                         if ms <= 0 {
                             return Err(automation_invalid(&format!("Duration must be positive: {every}")));
                         }
-                        let minimum = if atype == "code" { 15_000 } else { 60_000 };
+                        let minimum = if requested_atype == "code" { 15_000 } else { 60_000 };
                         if ms < minimum {
-                            return Err(automation_invalid(if atype == "code" {
+                            return Err(automation_invalid(if requested_atype == "code" {
                                 "every must be at least 15 seconds"
                             } else {
                                 "every must be at least 1 minute"
@@ -3087,10 +3446,124 @@ async fn update_automation_internal(
     };
     let next_due = trigger_next_due;
     let trigger_type = trigger.get("type").and_then(Value::as_str).unwrap_or("").to_owned();
+
+    let action_supplied = parsed.get("action").is_some();
+    let (atype, action) = match parsed.get("action") {
+        Some(action_input) => {
+            // Updating an existing event watch's action still needs the
+            // authorizing tool invocation upstream.
+            if current_ttype == "event" && action_input != &current_action && invocation.is_none() {
+                return Err(automation_invalid(
+                    "Create or update an event automation from a tool call in a local session",
+                ));
+            }
+            match resolve_updated_action(
+                engine,
+                owner_info.as_ref(),
+                &directory,
+                session_id.as_deref(),
+                action_input,
+            )
+            .await
+            {
+                Ok(value) => value,
+                Err(error) => return Err(error.into_response()),
+            }
+        }
+        None => (current_atype.clone(), current_action.clone()),
+    };
+    let (atype, action) = if !action_supplied && trigger_changed {
+        // Replacing the trigger reauthorizes/validates the retained action.
+        match resolve_updated_action(
+            engine,
+            owner_info.as_ref(),
+            &directory,
+            session_id.as_deref(),
+            &current_action,
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(error) => return Err(error.into_response()),
+        }
+    } else {
+        (atype, action)
+    };
+    let action_changed = action_supplied && action != current_action;
+
+    // What create approves in the creating session is approved there again, so
+    // only that session can change it.
+    if let Some(invocation) = invocation
+        && let Some(owner_id) = session_id.as_deref()
+    {
+        let subagent_target = action.pointer("/to/subagent").is_some();
+        if invocation.session_id != owner_id
+            && (trigger_type == "event" || atype != "prompt" || subagent_target)
+        {
+            return Err(automation_invalid(&format!(
+                "Update this automation from its owning session ({owner_id}) to approve the action or trigger"
+            )));
+        }
+    }
+
+    // Event watches carry the authorizing agent; replacing the trigger or
+    // changing the action rechecks the watch permission and MCP schema.
+    let existing_watch_agent = existing
+        .pointer("/_eventPosition/agent")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut watch_agent = existing_watch_agent.clone();
+    if trigger_type == "event" {
+        let replaces_watch_plan = trigger_changed || current_ttype != "event" || action_changed;
+        if replaces_watch_plan {
+            match authorize_event_watch(
+                owner_info.as_ref(),
+                session_id.as_deref(),
+                invocation,
+                &directory,
+                &trigger,
+            )
+            .await
+            {
+                Ok(agent) => watch_agent = Some(agent),
+                Err(error) => return Err(error.into_response()),
+            }
+        } else if let Some(invocation) = invocation
+            && owner_info.is_some()
+            && session_id.is_some()
+        {
+            let owner_agent = owner_info
+                .as_ref()
+                .and_then(|info| info.get("agent"))
+                .and_then(Value::as_str)
+                .filter(|agent| !agent.is_empty())
+                .unwrap_or("build");
+            if invocation.session_id != session_id.as_deref().unwrap_or("")
+                || invocation.agent != owner_agent
+            {
+                return Err(automation_invalid("Use the session's current agent for the watch"));
+            }
+        }
+    } else if let Some(invocation) = invocation
+        && let (Some(owner_id), Some(owner)) = (session_id.as_deref(), owner_info.as_ref())
+    {
+        let needs_author = atype != "prompt" || action.pointer("/to/subagent").is_some();
+        if needs_author {
+            let owner_agent = owner
+                .get("agent")
+                .and_then(Value::as_str)
+                .filter(|agent| !agent.is_empty())
+                .unwrap_or("build");
+            if invocation.session_id != owner_id || invocation.agent != owner_agent {
+                return Err(automation_invalid("Use the session's current agent for the automation"));
+            }
+        }
+    }
+
     let status_before = existing.get("status").and_then(Value::as_str).unwrap_or("active").to_owned();
     let expires_explicit = parsed.get("expires").is_some();
     let mut reactivating = status_before == "done" && !trigger_changed && expires_explicit && trigger_type != "at";
-    let mut reactivated_next = if reactivating {
+    let reactivated_next = if reactivating {
         match trigger_type.as_str() {
             "every" => trigger
                 .get("every")
@@ -3112,38 +3585,6 @@ async fn update_automation_internal(
         reactivating = false;
     }
 
-    if let Some(invocation) = invocation
-        && let Some(owner_id) = session_id.as_deref()
-    {
-        let subagent_target = action.pointer("/to/subagent").is_some();
-        if invocation.session_id != owner_id
-            && (trigger_type == "event" || atype != "prompt" || subagent_target)
-        {
-            return Err(automation_invalid(&format!(
-                "Update this automation from its owning session ({owner_id}) to approve the action or trigger"
-            )));
-        }
-        let trigger_event = trigger_type == "event";
-        let unchanged = !trigger_changed && !action_changed;
-        let needs_author = (unchanged && (trigger_event || current_atype != "prompt"))
-            || (action_changed && atype != "prompt")
-            || (trigger_changed && trigger_event);
-        if needs_author {
-            let current_agent = owner_info
-                .as_ref()
-                .and_then(|info| info.get("agent"))
-                .and_then(Value::as_str)
-                .filter(|agent| !agent.is_empty())
-                .unwrap_or("build");
-            if current_agent != invocation.agent {
-                let what = if trigger_event { "watch" } else { "automation" };
-                return Err(automation_invalid(&format!(
-                    "Use the session's current agent for the {what}"
-                )));
-            }
-        }
-    }
-
     let mut expires_change: Option<Option<i64>> = None;
     match parsed.get("expires") {
         None => {}
@@ -3160,9 +3601,9 @@ async fn update_automation_internal(
     };
     if let Some(expires_at) = effective_expires {
         let first = if trigger_changed {
-            next_due.or_else(|| existing.get("nextDueAt").and_then(Value::as_i64))
+            if trigger_type == "event" { Some(now) } else { next_due }
         } else if reactivating {
-            reactivated_next
+            if trigger_type == "event" { Some(now) } else { reactivated_next }
         } else {
             existing.get("nextDueAt").and_then(Value::as_i64).or(next_due)
         };
@@ -3201,17 +3642,21 @@ async fn update_automation_internal(
         }
     }
     let state_change = parsed.get("state").cloned();
+
     if trigger_changed && current_ttype == "event" {
         abort_automation_watch(&id);
     }
-    let mut new_status = status_before;
+    let mut new_status = status_before.clone();
     if (trigger_changed || reactivating) && new_status == "done" {
         new_status = "active".to_owned();
     }
     let reset_schedule = trigger_changed || reactivating;
     let next_after_edit = if trigger_changed { next_due } else { reactivated_next };
-    let reset_watch_cursor = reactivating && current_ttype == "event";
-    let existing_agent = existing.pointer("/_eventPosition/agent").cloned().unwrap_or(Value::Null);
+    let watch_agent_for_action_change = if trigger_type == "event" && action_changed {
+        watch_agent.clone()
+    } else {
+        None
+    };
     automation_store_update(&id, |obj| {
         obj.insert("name".to_string(), json!(name));
         obj.insert("trigger".to_string(), trigger.clone());
@@ -3226,13 +3671,25 @@ async fn update_automation_internal(
                     obj.remove("nextDueAt");
                 }
             }
-            if trigger_changed && trigger.get("type").and_then(Value::as_str) != Some("event") {
-                obj.remove("_eventPosition");
-            }
-            if reset_watch_cursor {
+            if trigger.get("type").and_then(Value::as_str) == Some("event") {
+                let agent = watch_agent
+                    .clone()
+                    .or(existing_watch_agent.clone())
+                    .unwrap_or_else(|| "build".to_string());
                 obj.insert(
                     "_eventPosition".to_string(),
-                    json!({"agent": existing_agent, "cursor": null, "seen": []}),
+                    json!({"agent": agent, "cursor": null, "seen": []}),
+                );
+            } else {
+                obj.remove("_eventPosition");
+            }
+        } else if let Some(agent) = watch_agent_for_action_change {
+            if let Some(position) = obj.get_mut("_eventPosition").and_then(Value::as_object_mut) {
+                position.insert("agent".to_string(), json!(agent));
+            } else {
+                obj.insert(
+                    "_eventPosition".to_string(),
+                    json!({"agent": agent, "cursor": null, "seen": []}),
                 );
             }
         }
@@ -3264,6 +3721,8 @@ async fn update_automation_internal(
             None => {}
         }
         obj.remove("_failures");
+        obj.remove("_retryAt");
+        obj.remove("_eventRetryAt");
         let created = obj
             .get("time")
             .and_then(|time| time.get("created"))
@@ -3380,6 +3839,8 @@ pub(crate) async fn automation_pause(State(s): State<crate::AppState>, Path(id):
                 let created = entry.pointer("/time/created").cloned().unwrap_or_else(|| json!(now));
                 automation_store_update(&id, move |obj| {
                     obj.insert("status".to_string(), json!("paused"));
+                    obj.remove("_retryAt");
+                    obj.remove("_eventRetryAt");
                     obj.insert("time".to_string(), json!({"created": created, "updated": now}));
                 });
             }
@@ -3440,6 +3901,8 @@ pub(crate) async fn automation_resume(State(s): State<crate::AppState>, Path(id)
                             }
                         }
                         obj.insert("_failures".to_string(), json!(0));
+                        obj.remove("_retryAt");
+                        obj.remove("_eventRetryAt");
                         obj.insert(
                             "time".to_string(),
                             json!({
@@ -3539,7 +4002,10 @@ pub(crate) async fn automation_tool_update(
     let mut parsed = args.as_object().cloned().unwrap_or_default();
     parsed.remove("id");
     match update_automation_internal(engine, &directory, id, Value::Object(parsed), Some(invocation)).await {
-        Ok(updated) => Ok(automation_info(&updated)),
+        Ok(updated) => {
+            force_watch_reconcile(&engine.db);
+            Ok(automation_info(&updated))
+        }
         Err(resp) => {
             let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap_or_default();
             let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -3591,6 +4057,8 @@ pub(crate) fn automation_tool_set_paused(
             abort_automation_watch(id);
             automation_store_update(id, move |obj| {
                 obj.insert("status".to_string(), json!("paused"));
+                obj.remove("_retryAt");
+                obj.remove("_eventRetryAt");
                 obj.insert("time".to_string(), json!({"created": created, "updated": now}));
             });
         }
@@ -3630,6 +4098,8 @@ pub(crate) fn automation_tool_set_paused(
                         }
                     }
                     obj.insert("_failures".to_string(), json!(0));
+                    obj.remove("_retryAt");
+                    obj.remove("_eventRetryAt");
                     obj.insert("time".to_string(), json!({"created": created, "updated": now}));
                 });
             }
