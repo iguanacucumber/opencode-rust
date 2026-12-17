@@ -752,6 +752,234 @@ fn update_video_job<F: FnOnce(&mut Value)>(
     Some(updated)
 }
 
+fn video_location_directory(state: &crate::AppState, session_id: Option<&str>) -> String {
+    session_id
+        .and_then(|session_id| state.engine.get(session_id))
+        .and_then(|info| session_directory(&info))
+        .unwrap_or_else(|| state.directory.clone())
+}
+
+/// Upstream `Global.data/blobs`: where `blob_v2` content-addressed files live.
+fn upstream_blob_dir() -> std::path::PathBuf {
+    crate::session::global_data_root().join("blobs")
+}
+
+/// `BlobStore.Info` wire shape from a `blob_v2` row (`blob-store.ts:toInfo`).
+fn blob_v2_wire(row: &Value) -> Value {
+    let mime = row.get("mime").and_then(Value::as_str).unwrap_or("application/octet-stream");
+    let kind = if mime.starts_with("image/") {
+        "image"
+    } else if mime.starts_with("video/") {
+        "video"
+    } else if mime.starts_with("audio/") {
+        "audio"
+    } else {
+        "file"
+    };
+    let mut out = serde_json::Map::new();
+    out.insert("type".to_string(), json!(kind));
+    if let Some(id) = row.get("id") {
+        out.insert("id".to_string(), id.clone());
+    }
+    if let Some(session_id) = row.get("session_id").and_then(Value::as_str) {
+        out.insert("sessionID".to_string(), json!(session_id));
+    }
+    out.insert("mime".to_string(), json!(mime));
+    out.insert("bytes".to_string(), row.get("bytes").cloned().unwrap_or(json!(0)));
+    if let Some(name) = row.get("name").and_then(Value::as_str) {
+        out.insert("name".to_string(), json!(name));
+    }
+    if let Some(metadata) = row.get("metadata").filter(|value| !value.is_null()) {
+        out.insert("metadata".to_string(), metadata.clone());
+    }
+    let created = row.get("time_created").and_then(Value::as_i64).unwrap_or(0);
+    let updated = row.get("time_updated").and_then(Value::as_i64).unwrap_or(created);
+    out.insert("time".to_string(), json!({"created": created, "updated": updated}));
+    if matches!(kind, "image" | "video") {
+        if let (Some(width), Some(height)) = (
+            row.get("width").and_then(Value::as_i64),
+            row.get("height").and_then(Value::as_i64),
+        ) {
+            out.insert("size".to_string(), json!({"width": width, "height": height}));
+        }
+    }
+    if matches!(kind, "video" | "audio") {
+        if let Some(duration_ms) = row.get("duration_ms").and_then(Value::as_i64) {
+            out.insert("durationMs".to_string(), json!(duration_ms));
+        }
+    }
+    Value::Object(out)
+}
+
+fn blob_v2_content(state: &crate::AppState, id: &str) -> Option<(Value, Vec<u8>)> {
+    let row = state.engine.db.get_blob_v2(id).ok().flatten()?;
+    let hash = row.get("hash").and_then(Value::as_str)?;
+    let bytes = std::fs::read(upstream_blob_dir().join(hash)).ok()?;
+    if bytes.len() > VIDEO_MAX_BYTES {
+        return None;
+    }
+    Some((blob_v2_wire(&row), bytes))
+}
+
+/// Resolve a blob ID in either Rust's `blob_catalog`/`blobs` store or the
+/// upstream `blob_v2` + `<Global.data>/blobs/<hash>` store.
+fn video_blob_wire_and_bytes(state: &crate::AppState, id: &str) -> Option<(Value, Vec<u8>)> {
+    if let Ok(Some((wire, bytes))) = state.engine.db.get_catalog_content_wire(id) {
+        return Some((blob_wire_from_db(wire), bytes));
+    }
+    blob_v2_content(state, id)
+}
+
+fn video_blob_wire(state: &crate::AppState, id: &str) -> Option<Value> {
+    if let Ok(Some(wire)) = state.engine.db.get_catalog_wire(id) {
+        return Some(blob_wire_from_db(wire));
+    }
+    state.engine.db.get_blob_v2(id).ok().flatten().map(|row| blob_v2_wire(&row))
+}
+
+fn upstream_blob_name(job: &Value) -> Option<String> {
+    if let Some(name) = job.get("kvName").and_then(Value::as_str).filter(|name| !name.is_empty()) {
+        return Some(name.to_owned());
+    }
+    job.get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .and_then(|path| std::path::Path::new(path).file_name())
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+}
+
+/// Mirror a Rust-stored video blob into the upstream `blob_v2` table and
+/// shared hash file so a TypeScript server over the same database can read it.
+fn store_upstream_blob_v2(
+    state: &crate::AppState,
+    blob_id: &str,
+    hash: &str,
+    bytes: &[u8],
+    mime: &str,
+    session_id: Option<&str>,
+    name: Option<&str>,
+) {
+    let directory = upstream_blob_dir();
+    let path = directory.join(hash);
+    if !path.exists() {
+        if let Err(error) = std::fs::create_dir_all(&directory) {
+            tracing::warn!(%error, "failed to create upstream blob directory");
+            return;
+        }
+        if let Err(error) = std::fs::write(&path, bytes) {
+            tracing::warn!(%error, "failed to write upstream blob file");
+            return;
+        }
+    }
+    if let Err(error) = state.engine.db.put_blob_v2(
+        blob_id,
+        session_id,
+        hash,
+        mime,
+        bytes.len() as i64,
+        name,
+        None,
+        None,
+        None,
+        None,
+    ) {
+        tracing::warn!(%error, "failed to persist upstream blob_v2 row");
+    }
+}
+
+fn upstream_video_kv_parts(state: &crate::AppState, job: &Value) -> (Value, Value, i64) {
+    let provider_id = job.get("providerID").and_then(Value::as_str).unwrap_or("openrouter");
+    let model_id = job.get("model").and_then(Value::as_str).unwrap_or("");
+    let directory = job
+        .get("locationDirectory")
+        .and_then(Value::as_str)
+        .filter(|directory| !directory.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| video_location_directory(state, job.get("sessionID").and_then(Value::as_str)));
+    let created = job.get("created").and_then(Value::as_i64).unwrap_or_else(crate::types::now_ms);
+    (json!({"providerID": provider_id, "id": model_id}), json!({"directory": directory}), created)
+}
+
+fn insert_upstream_kv_optional(job: &Value, map: &mut serde_json::Map<String, Value>) {
+    if let Some(session_id) = job.get("sessionID").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+        map.insert("sessionID".to_string(), json!(session_id));
+    }
+    if let Some(name) = job.get("kvName").and_then(Value::as_str).filter(|name| !name.is_empty()) {
+        map.insert("name".to_string(), json!(name));
+    }
+}
+
+fn write_upstream_video_kv(state: &crate::AppState, job: &Value, value: Value) {
+    let Some(id) = job.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+        return;
+    };
+    if let Err(error) = state.engine.db.put_kv(&format!("video:{id}"), &value) {
+        tracing::warn!(video_id = id, %error, "failed to persist upstream video kv record");
+    }
+}
+
+fn write_upstream_video_kv_running(state: &crate::AppState, job: &Value, remote: &str) {
+    let (model, location, created) = upstream_video_kv_parts(state, job);
+    let mut map = serde_json::Map::new();
+    map.insert("status".to_string(), json!("running"));
+    map.insert("remote".to_string(), json!(remote));
+    map.insert("model".to_string(), model);
+    map.insert("location".to_string(), location);
+    map.insert("created".to_string(), json!(created));
+    insert_upstream_kv_optional(job, &mut map);
+    write_upstream_video_kv(state, job, Value::Object(map));
+}
+
+fn sync_upstream_video_kv_completed(state: &crate::AppState, job: &Value) {
+    if job.get("upstreamKv").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    let (model, location, created) = upstream_video_kv_parts(state, job);
+    let blobs: Vec<Value> = job
+        .get("blobs")
+        .and_then(Value::as_array)
+        .map(|blobs| {
+            blobs
+                .iter()
+                .filter_map(|blob| blob.get("id").and_then(Value::as_str).map(|id| json!(id)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut map = serde_json::Map::new();
+    map.insert("status".to_string(), json!("completed"));
+    map.insert("blobs".to_string(), Value::Array(blobs));
+    map.insert("finished".to_string(), json!(crate::types::now_ms()));
+    map.insert("model".to_string(), model);
+    map.insert("location".to_string(), location);
+    map.insert("created".to_string(), json!(created));
+    insert_upstream_kv_optional(job, &mut map);
+    write_upstream_video_kv(state, job, Value::Object(map));
+}
+
+fn sync_upstream_video_kv_error(state: &crate::AppState, job: &Value) {
+    if job.get("upstreamKv").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    let (model, location, created) = upstream_video_kv_parts(state, job);
+    let raw_reason = job.get("reason").and_then(Value::as_str).unwrap_or("unknown");
+    let reason = match raw_reason {
+        "failed" | "cancelled" | "expired" | "unknown" => raw_reason,
+        _ => "unknown",
+    };
+    let error = job.get("error").and_then(Value::as_str).unwrap_or("video generation failed");
+    let mut map = serde_json::Map::new();
+    map.insert("status".to_string(), json!("error"));
+    map.insert("reason".to_string(), json!(reason));
+    map.insert("error".to_string(), json!(error));
+    map.insert("finished".to_string(), json!(crate::types::now_ms()));
+    map.insert("model".to_string(), model);
+    map.insert("location".to_string(), location);
+    map.insert("created".to_string(), json!(created));
+    insert_upstream_kv_optional(job, &mut map);
+    write_upstream_video_kv(state, job, Value::Object(map));
+}
+
 /// Where the job's `index`th video is saved: the path itself for the first,
 /// then `cat-1.mp4`, `cat-2.mp4`, … (upstream `VideoGeneration.videoPath`).
 pub(crate) fn video_output_path(file: &str, index: usize) -> String {
@@ -840,9 +1068,19 @@ fn send_video_notice(
 }
 
 fn mark_video_delivered(state: &crate::AppState, id: &str) {
+    let upstream_job = video_job(id).and_then(|job| {
+        job.get("upstreamJobNotificationID")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
     update_video_job(state, id, |job| {
         job["delivered"] = json!(true);
     });
+    if let Some(notification_id) = upstream_job {
+        if let Err(error) = state.engine.db.delete_job_row(&notification_id) {
+            tracing::warn!(video_id = id, %error, "failed to acknowledge upstream video job row");
+        }
+    }
 }
 
 /// Save a completed job's blobs into the requested output path and deliver
@@ -869,7 +1107,7 @@ fn deliver_completed_video_output(state: &crate::AppState, job: &Value) {
             let Some(blob_id) = blob.get("id").and_then(Value::as_str) else {
                 continue;
             };
-            let Some((_, bytes)) = state.engine.db.get_catalog_content_wire(blob_id).ok().flatten() else {
+            let Some((_, bytes)) = video_blob_wire_and_bytes(state, blob_id) else {
                 let error = format!("missing video blob {blob_id}");
                 let body = format!("Video request failed for {path}: {error}");
                 if send_video_notice(state, &session_id, &id, &path, "error", &body, &notification_id) {
@@ -938,6 +1176,7 @@ pub(crate) fn finish_video_job_failed(state: &crate::AppState, id: &str, reason:
         job["reason"] = json!(reason);
     });
     if let Some(job) = updated {
+        sync_upstream_video_kv_error(state, &job);
         deliver_video_failure_notice(state, &job);
     }
     if let Some(done) = state.jobs.finish(id, crate::job::JobStatus::Error) {
@@ -952,6 +1191,7 @@ pub(crate) fn finish_video_job_cancelled(state: &crate::AppState, id: &str) {
         job["reason"] = json!("cancelled");
     });
     if let Some(job) = updated {
+        sync_upstream_video_kv_error(state, &job);
         deliver_video_failure_notice(state, &job);
     }
 }
@@ -972,6 +1212,17 @@ pub(crate) fn store_video_output(state: &crate::AppState, id: &str, bytes: &[u8]
         job["blobs"] = json!([{"id": blob_id, "mime": mime, "bytes": bytes.len()}]);
     });
     if let Some(job) = updated {
+        let name = upstream_blob_name(&job);
+        store_upstream_blob_v2(
+            state,
+            &blob_id,
+            &hash,
+            bytes,
+            mime,
+            job.get("sessionID").and_then(Value::as_str),
+            name.as_deref(),
+        );
+        sync_upstream_video_kv_completed(state, &job);
         deliver_completed_video_output(state, &job);
     }
     if let Some(done) = state.jobs.finish(id, crate::job::JobStatus::Completed) {
@@ -1103,11 +1354,18 @@ pub(crate) async fn start_video_job_with_owner(
         .filter(|url| !url.is_empty())
         .ok_or_else(|| video_provider_failure(&model.provider_id, "video provider returned no polling_url"))?
         .to_owned();
+    let remote = started
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| polling_url.clone());
     let base_url = provider.base_url.clone();
     let id = make_video_id();
     let output_path = path.clone();
     let job_path = path.unwrap_or_else(|| format!("{id}.mp4"));
     let notification_id = crate::types::gen_id("msg");
+    let location_directory = video_location_directory(s, session_id.as_deref());
     let mut record = json!({
         "id": id.clone(),
         "status": "running",
@@ -1118,6 +1376,8 @@ pub(crate) async fn start_video_job_with_owner(
         "baseURL": base_url,
         "notificationID": notification_id,
         "created": crate::types::now_ms(),
+        "upstreamKv": true,
+        "locationDirectory": location_directory,
     });
     if let Some(session_id) = &session_id {
         record["sessionID"] = json!(session_id);
@@ -1129,6 +1389,7 @@ pub(crate) async fn start_video_job_with_owner(
     if let Err(error) = s.engine.db.put_video_job(&record) {
         tracing::warn!(video_id = id, %error, "failed to persist running video job");
     }
+    write_upstream_video_kv_running(s, &record, &remote);
     let poll_handle = tokio::spawn(poll_video_job(
         s.clone(),
         id.clone(),
@@ -1159,6 +1420,7 @@ pub(crate) async fn start_video_job_with_owner(
 /// polling with their stored provider/base URL, completed jobs save any
 /// missing output and notice, and failed jobs deliver their failure notice.
 pub(crate) fn resume_video_jobs(state: &crate::AppState) {
+    let mut loaded_ids = std::collections::HashSet::new();
     let Ok(rows) = state.engine.db.list_video_jobs() else {
         return;
     };
@@ -1166,6 +1428,7 @@ pub(crate) fn resume_video_jobs(state: &crate::AppState) {
         let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_owned) else {
             continue;
         };
+        loaded_ids.insert(id.clone());
         let status = row.get("status").and_then(Value::as_str).unwrap_or("").to_owned();
         let already_loaded = {
             let mut jobs = lock_video_jobs();
@@ -1239,8 +1502,480 @@ pub(crate) fn resume_video_jobs(state: &crate::AppState) {
             _ => {}
         }
     }
+    resume_upstream_video_rows(state, &mut loaded_ids);
+    resume_upstream_video_kv(state, &loaded_ids);
 }
 
+fn parse_upstream_video_kv_key(key: &str) -> Option<String> {
+    let id = key.strip_prefix("video:")?;
+    valid_video_id(id).then(|| id.to_owned())
+}
+
+/// Upstream `VideoGeneration.expired`: a running record expires at its
+/// deadline (created + 2h), finished records 24h after `finished`.
+fn upstream_video_expired(record: &Value, now: i64) -> bool {
+    const DEADLINE_MS: i64 = 2 * 60 * 60 * 1000;
+    const RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
+    let created = record.get("created").and_then(Value::as_i64).unwrap_or(0);
+    let finished_at = match record.get("status").and_then(Value::as_str) {
+        Some("running") => created.saturating_add(DEADLINE_MS),
+        _ => record
+            .get("finished")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| created.saturating_add(DEADLINE_MS)),
+    };
+    finished_at.saturating_add(RETENTION_MS) <= now
+}
+
+fn register_loaded_video_record(state: &crate::AppState, record: Value) {
+    let Some(id) = record.get("id").and_then(Value::as_str).map(str::to_owned) else {
+        return;
+    };
+    {
+        let mut jobs = lock_video_jobs();
+        if let Some(entry) = jobs
+            .iter_mut()
+            .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str()))
+        {
+            *entry = record.clone();
+        } else {
+            jobs.push(record.clone());
+        }
+    }
+    if let Err(error) = state.engine.db.put_video_job(&record) {
+        tracing::warn!(video_id = id, %error, "failed to persist recovered video job");
+    }
+}
+
+fn upstream_openrouter_poll(
+    state: &crate::AppState,
+    provider_id: &str,
+    model_id: &str,
+    remote: &str,
+) -> Option<(
+    String,
+    String,
+    crate::providers::openrouter::OpenRouterProvider,
+)> {
+    if !provider_id.eq_ignore_ascii_case("openrouter") || remote.is_empty() {
+        return None;
+    }
+    let model = state
+        .registry
+        .model(provider_id, model_id)
+        .unwrap_or_else(|| openrouter_video_model(model_id));
+    let provider = openrouter_provider_for(&model);
+    let base_url = provider.base_url.clone();
+    let polling_url = format!("{}/videos/{}", base_url.trim_end_matches('/'), remote);
+    Some((polling_url, base_url, provider))
+}
+
+fn spawn_resumed_upstream_poll(
+    state: &crate::AppState,
+    record: &Value,
+    polling_url: String,
+    provider: crate::providers::openrouter::OpenRouterProvider,
+) {
+    let id = record
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let poll_handle = tokio::spawn(poll_video_job(
+        state.clone(),
+        id.clone(),
+        polling_url,
+        provider,
+        VIDEO_POLL_INTERVAL,
+        VIDEO_POLL_TIMEOUT,
+    ));
+    let abort = poll_handle.abort_handle();
+    let cancel_state = state.clone();
+    let cancel_id = id.clone();
+    let path = record
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{id}.mp4"));
+    let session_id = record
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .filter(|session_id| !session_id.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate::job::GLOBAL_SESSION_ID.to_owned());
+    let job = state.jobs.start(crate::job::JobStart {
+        id: id.clone(),
+        session_id,
+        title: Some(path.clone()),
+        spec: crate::job::JobSpec::Video { path },
+        background: true,
+        cancel: Some(Box::new(move || {
+            abort.abort();
+            finish_video_job_cancelled(&cancel_state, &cancel_id);
+        })),
+    });
+    crate::job::publish_updated(&state.bus, &job);
+}
+
+fn resume_upstream_video_rows(
+    state: &crate::AppState,
+    loaded_ids: &mut std::collections::HashSet<String>,
+) {
+    let Ok(rows) = state.engine.db.list_job_rows() else {
+        return;
+    };
+    let now = crate::types::now_ms();
+    for row in rows {
+        if row.recovery.get("kind").and_then(Value::as_str) != Some("video") {
+            continue;
+        }
+        let Some(video_id) = row
+            .recovery
+            .get("videoID")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if loaded_ids.contains(&video_id) {
+            continue;
+        }
+        let Some(session_id) = row
+            .recovery
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+        else {
+            let _ = state.engine.db.delete_job_row(&row.notification_id);
+            continue;
+        };
+        let Some(path) = row
+            .recovery
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        loaded_ids.insert(video_id.clone());
+        let job_id = if row.id.is_empty() {
+            video_id.clone()
+        } else {
+            row.id.clone()
+        };
+        if row.status != "running" {
+            let notice_state = match row.status.as_str() {
+                "completed" => "completed",
+                "error" => "error",
+                "cancelled" => "cancelled",
+                _ => continue,
+            };
+            let body = match row.status.as_str() {
+                "completed" => row
+                    .output
+                    .clone()
+                    .unwrap_or_else(|| format!("Video request finished. Saved video: {path}.")),
+                "error" => row
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| format!("Video request failed for {path}.")),
+                _ => format!("Video request for {path} was cancelled."),
+            };
+            if send_video_notice(
+                state,
+                &session_id,
+                &job_id,
+                &path,
+                notice_state,
+                &body,
+                &row.notification_id,
+            ) {
+                let _ = state.engine.db.delete_job_row(&row.notification_id);
+            }
+            continue;
+        }
+        if !state.engine.exists(&session_id) {
+            let body = format!(
+                "Video request for {path} couldn't be saved after the server restarted: its session no longer exists."
+            );
+            if send_video_notice(
+                state,
+                &session_id,
+                &job_id,
+                &path,
+                "cancelled",
+                &body,
+                &row.notification_id,
+            ) {
+                let _ = state.engine.db.delete_job_row(&row.notification_id);
+            }
+            continue;
+        }
+        let kv = state
+            .engine
+            .db
+            .get_kv(&format!("video:{video_id}"))
+            .ok()
+            .flatten();
+        let Some(kv) = kv else {
+            let body = format!("Video request failed for {path}: Video not found: {video_id}");
+            if send_video_notice(
+                state,
+                &session_id,
+                &job_id,
+                &path,
+                "error",
+                &body,
+                &row.notification_id,
+            ) {
+                let _ = state.engine.db.delete_job_row(&row.notification_id);
+            }
+            continue;
+        };
+        let kv_created = kv.get("created").cloned().unwrap_or(json!(now));
+        let location_directory = kv
+            .pointer("/location/directory")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| video_location_directory(state, Some(&session_id)));
+        let provider_id = kv
+            .pointer("/model/providerID")
+            .and_then(Value::as_str)
+            .unwrap_or("openrouter");
+        let model_id = kv
+            .pointer("/model/id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match kv.get("status").and_then(Value::as_str).unwrap_or("") {
+            "completed" => {
+                let mut blobs = Vec::new();
+                if let Some(ids) = kv.get("blobs").and_then(Value::as_array) {
+                    for blob_id in ids.iter().filter_map(Value::as_str) {
+                        if let Some((wire, _)) = video_blob_wire_and_bytes(state, blob_id) {
+                            blobs.push(json!({
+                                "id": blob_id,
+                                "mime": wire.get("mime").cloned().unwrap_or(json!("application/octet-stream")),
+                                "bytes": wire.get("bytes").cloned().unwrap_or(json!(0)),
+                            }));
+                        }
+                    }
+                }
+                if blobs.is_empty() {
+                    let body =
+                        format!("Video request failed for {path}: Video not found: {video_id}");
+                    if send_video_notice(
+                        state,
+                        &session_id,
+                        &job_id,
+                        &path,
+                        "error",
+                        &body,
+                        &row.notification_id,
+                    ) {
+                        let _ = state.engine.db.delete_job_row(&row.notification_id);
+                    }
+                    continue;
+                }
+                let record = json!({
+                    "id": video_id,
+                    "status": "completed",
+                    "blobs": blobs,
+                    "sessionID": session_id,
+                    "path": path,
+                    "notificationID": row.notification_id,
+                    "upstreamJobNotificationID": row.notification_id,
+                    "upstreamKv": true,
+                    "created": kv_created,
+                    "locationDirectory": location_directory,
+                    "providerID": provider_id,
+                    "model": model_id,
+                });
+                register_loaded_video_record(state, record.clone());
+                deliver_completed_video_output(state, &record);
+            }
+            "error" => {
+                let reason = kv.get("reason").and_then(Value::as_str).unwrap_or("failed");
+                let error = kv
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("video generation failed");
+                let record = json!({
+                    "id": video_id,
+                    "status": "failed",
+                    "reason": reason,
+                    "error": error,
+                    "sessionID": session_id,
+                    "path": path,
+                    "notificationID": row.notification_id,
+                    "upstreamJobNotificationID": row.notification_id,
+                    "upstreamKv": true,
+                    "created": kv_created,
+                    "locationDirectory": location_directory,
+                    "providerID": provider_id,
+                    "model": model_id,
+                });
+                register_loaded_video_record(state, record);
+                let body = format!("Video request failed for {path}: {error}");
+                if send_video_notice(
+                    state,
+                    &session_id,
+                    &job_id,
+                    &path,
+                    "error",
+                    &body,
+                    &row.notification_id,
+                ) {
+                    let _ = state.engine.db.delete_job_row(&row.notification_id);
+                }
+            }
+            "running" => {
+                let remote = kv.get("remote").and_then(Value::as_str).unwrap_or("");
+                let Some((polling_url, base_url, provider)) =
+                    upstream_openrouter_poll(state, provider_id, model_id, remote)
+                else {
+                    continue;
+                };
+                let mut record = json!({
+                    "id": video_id,
+                    "status": "running",
+                    "pollingURL": polling_url,
+                    "providerID": provider_id,
+                    "model": model_id,
+                    "baseURL": base_url,
+                    "notificationID": row.notification_id,
+                    "upstreamJobNotificationID": row.notification_id,
+                    "upstreamKv": true,
+                    "created": kv_created,
+                    "sessionID": session_id,
+                    "path": path,
+                    "locationDirectory": location_directory,
+                });
+                if let Some(name) = kv.get("name").and_then(Value::as_str) {
+                    record["kvName"] = json!(name);
+                }
+                register_loaded_video_record(state, record.clone());
+                spawn_resumed_upstream_poll(state, &record, polling_url, provider);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn resume_upstream_video_kv(
+    state: &crate::AppState,
+    loaded_ids: &std::collections::HashSet<String>,
+) {
+    let Ok(rows) = state.engine.db.list_kv_prefix("video:") else {
+        return;
+    };
+    let now = crate::types::now_ms();
+    for (key, kv) in rows {
+        let Some(video_id) = parse_upstream_video_kv_key(&key) else {
+            continue;
+        };
+        if upstream_video_expired(&kv, now) {
+            let _ = state.engine.db.delete_kv(&key);
+            continue;
+        }
+        if loaded_ids.contains(&video_id) {
+            continue;
+        }
+        if kv.get("status").and_then(Value::as_str) != Some("running") {
+            continue;
+        }
+        let provider_id = kv
+            .pointer("/model/providerID")
+            .and_then(Value::as_str)
+            .unwrap_or("openrouter");
+        let model_id = kv
+            .pointer("/model/id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let remote = kv.get("remote").and_then(Value::as_str).unwrap_or("");
+        let Some((polling_url, base_url, provider)) =
+            upstream_openrouter_poll(state, provider_id, model_id, remote)
+        else {
+            continue;
+        };
+        let location_directory = kv
+            .pointer("/location/directory")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                video_location_directory(state, kv.get("sessionID").and_then(Value::as_str))
+            });
+        let mut record = json!({
+            "id": video_id,
+            "status": "running",
+            "pollingURL": polling_url,
+            "providerID": provider_id,
+            "model": model_id,
+            "baseURL": base_url,
+            "created": kv.get("created").cloned().unwrap_or(json!(now)),
+            "upstreamKv": true,
+            "locationDirectory": location_directory,
+        });
+        if let Some(session_id) = kv.get("sessionID").and_then(Value::as_str) {
+            record["sessionID"] = json!(session_id);
+        }
+        if let Some(name) = kv.get("name").and_then(Value::as_str) {
+            record["kvName"] = json!(name);
+        }
+        register_loaded_video_record(state, record.clone());
+        spawn_resumed_upstream_poll(state, &record, polling_url, provider);
+    }
+}
+
+/// Read-only view of an upstream `video:<id>` KV record for the routes.
+fn load_upstream_video_record(state: &crate::AppState, id: &str) -> Option<Value> {
+    let key = format!("video:{id}");
+    let kv = state.engine.db.get_kv(&key).ok().flatten()?;
+    if upstream_video_expired(&kv, crate::types::now_ms()) {
+        let _ = state.engine.db.delete_kv(&key);
+        return None;
+    }
+    match kv.get("status").and_then(Value::as_str)? {
+        "running" => Some(json!({
+            "id": id,
+            "status": "running",
+            "created": kv.get("created"),
+            "upstreamKv": true,
+        })),
+        "error" => Some(json!({
+            "id": id,
+            "status": "failed",
+            "error": kv.get("error").and_then(Value::as_str).unwrap_or("video generation failed"),
+            "reason": kv.get("reason").and_then(Value::as_str).unwrap_or("unknown"),
+        })),
+        "completed" => {
+            let ids = kv.get("blobs").and_then(Value::as_array)?;
+            let mut blobs = Vec::new();
+            for blob_id in ids.iter().filter_map(Value::as_str) {
+                if let Some(wire) = video_blob_wire(state, blob_id) {
+                    blobs.push(json!({
+                        "id": blob_id,
+                        "mime": wire.get("mime").cloned().unwrap_or(json!("application/octet-stream")),
+                        "bytes": wire.get("bytes").cloned().unwrap_or(json!(0)),
+                    }));
+                }
+            }
+            if blobs.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "id": id,
+                "status": "completed",
+                "blobs": blobs,
+                "upstreamKv": true,
+            }))
+        }
+        _ => None,
+    }
+}
 pub(crate) fn video_job_wire(s: &crate::AppState, job: &Value) -> Value {
     let id = job.get("id").and_then(Value::as_str).unwrap_or_default();
     match job.get("status").and_then(Value::as_str).unwrap_or("running") {
@@ -1251,17 +1986,18 @@ pub(crate) fn video_job_wire(s: &crate::AppState, job: &Value) -> Value {
                     let Some(blob_id) = blob.get("id").and_then(Value::as_str) else {
                         continue;
                     };
-                    match s.engine.db.get_catalog_wire(blob_id) {
-                        Ok(Some(wire)) => blobs.push(blob_wire_from_db(wire)),
-                        _ => blobs.push(blob.clone()),
+                    if let Some(wire) = video_blob_wire(s, blob_id) {
+                        blobs.push(wire);
+                    } else {
+                        blobs.push(blob.clone());
                     }
                 }
             }
             json!({"id": id, "status": "completed", "blobs": blobs})
         }
-        status @ ("failed" | "error") => json!({
+        "failed" | "error" => json!({
             "id": id,
-            "status": status,
+            "status": "error",
             "error": job.get("error").and_then(Value::as_str).unwrap_or("video generation failed"),
             "reason": job.get("reason").and_then(Value::as_str).unwrap_or("unknown"),
         }),
@@ -1406,7 +2142,9 @@ pub(crate) async fn generate_video_get(State(s): State<crate::AppState>, Path(id
     if !valid_video_id(&id) {
         return err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request("Invalid video id")).into_response();
     }
-    let job = video_job(&id).or_else(|| load_persisted_video_job(&s, &id));
+    let job = video_job(&id)
+        .or_else(|| load_persisted_video_job(&s, &id))
+        .or_else(|| load_upstream_video_record(&s, &id));
     match job {
         Some(job) => {
             let job = if job.get("fakeProvider").and_then(Value::as_bool) == Some(true)
@@ -1513,7 +2251,9 @@ pub(crate) fn blob_unavailable(error: impl std::fmt::Display) -> axum::response:
 pub(crate) fn blob_wire_from_db(mut v: Value) -> Value {
     if let Some(obj) = v.as_object_mut() {
         obj.remove("hash");
-        obj.remove("size");
+        if obj.get("size").is_some_and(|size| !size.is_object()) {
+            obj.remove("size");
+        }
     }
     v
 }
@@ -1836,7 +2576,10 @@ pub(crate) async fn blob_get(State(s): State<crate::AppState>, Path(id): Path<St
     }
     match s.engine.db.get_catalog_wire(&id) {
         Ok(Some(wire)) => Json(json!({"data": blob_wire_from_db(wire)})).into_response(),
-        Ok(None) => blob_not_found(&id).into_response(),
+        Ok(None) => match s.engine.db.get_blob_v2(&id).ok().flatten() {
+            Some(row) => Json(json!({"data": blob_v2_wire(&row)})).into_response(),
+            None => blob_not_found(&id).into_response(),
+        },
         Err(e) => blob_internal_error(e).into_response(),
     }
 }
@@ -1904,7 +2647,22 @@ pub(crate) async fn blob_patch(State(s): State<crate::AppState>, Path(id): Path<
         crate::types::now_ms(),
     );
     match patched {
-        Ok(false) => return blob_not_found(&id).into_response(),
+        Ok(false) => {
+            match s.engine.db.patch_blob_v2(
+                &id,
+                name_patch.as_ref().map(|name| name.as_deref()),
+                metadata_patch.as_ref().map(|metadata| metadata.as_ref()),
+            ) {
+                Ok(true) => {}
+                Ok(false) => return blob_not_found(&id).into_response(),
+                Err(e) => return blob_internal_error(e).into_response(),
+            }
+            return match s.engine.db.get_blob_v2(&id) {
+                Ok(Some(row)) => Json(json!({"data": blob_v2_wire(&row)})).into_response(),
+                Ok(None) => blob_not_found(&id).into_response(),
+                Err(e) => blob_internal_error(e).into_response(),
+            };
+        }
         Ok(true) => {}
         Err(e) => return blob_internal_error(e).into_response(),
     }
@@ -1925,8 +2683,17 @@ pub(crate) async fn blob_delete(State(s): State<crate::AppState>, Path(id): Path
     // Upstream `BlobStore.remove`: the reference check and delete are one
     // transaction. A session reference (catalog-id or media hash keying in
     // this store) returns 409 ConflictError and leaves row/refs/bytes intact.
-    match s.engine.db.delete_catalog_if_unreferenced(&id) {
-        Ok(crate::storage::DeleteCatalogOutcome::Deleted(_)) => StatusCode::NO_CONTENT.into_response(),
+    let outcome = match s.engine.db.delete_catalog_if_unreferenced(&id) {
+        Ok(crate::storage::DeleteCatalogOutcome::NotFound) => s.engine.db.delete_blob_v2_if_unreferenced(&id),
+        other => other,
+    };
+    match outcome {
+        Ok(crate::storage::DeleteCatalogOutcome::Deleted(hash)) => {
+            if let Some(hash) = hash {
+                let _ = std::fs::remove_file(upstream_blob_dir().join(hash));
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(crate::storage::DeleteCatalogOutcome::NotFound) => blob_not_found(&id).into_response(),
         Ok(crate::storage::DeleteCatalogOutcome::InUse) => err_status(
             StatusCode::CONFLICT,
@@ -1971,7 +2738,10 @@ pub(crate) async fn blob_content(State(s): State<crate::AppState>, headers: Head
     }
     let (wire, bytes) = match s.engine.db.get_catalog_content_wire(&id) {
         Ok(Some(found)) => found,
-        Ok(None) => return blob_not_found(&id).into_response(),
+        Ok(None) => match blob_v2_content(&s, &id) {
+            Some(found) => found,
+            None => return blob_not_found(&id).into_response(),
+        },
         Err(e) => return blob_internal_error(e).into_response(),
     };
     let info = blob_wire_from_db(wire);

@@ -2,9 +2,10 @@
 # Parallel cargo-test runner: build once, then run each test binary in
 # parallel lanes (cargo test itself runs binaries sequentially).
 #
-# Isolation: every binary gets a private XDG_CACHE_HOME (spawned test
-# servers inherit it), so host model-cache state never leaks into tests
-# and parallel servers cannot poison each other's catalog. Suites that
+# Isolation: every binary gets private XDG_CACHE_HOME and XDG_DATA_HOME
+# (spawned test servers inherit them), so host model-cache/global-data
+# state never leaks into tests and parallel servers cannot poison each
+# other's catalog. Suites that
 # share a fixed port (14226: automation_scheduler, job_api,
 # reference_api) run sequentially after the parallel phase.
 #
@@ -86,10 +87,10 @@ run_one() {
     exe="$1"
     base="$(basename "$exe")"
     cache="$WORK/cache/$base"
-    mkdir -p "$cache"
+    mkdir -p "$cache/data"
     log="$WORK/logs/$base.log"
     start=$(date +%s)
-    XDG_CACHE_HOME="$cache" nice -n 10 "$exe" --test-threads="$THREADS" > "$log" 2>&1
+    XDG_CACHE_HOME="$cache" XDG_DATA_HOME="$cache/data" nice -n 10 "$exe" --test-threads="$THREADS" > "$log" 2>&1
     code=$?
     end=$(date +%s)
     echo "$base exit=$code $((end - start))s" >> "$WORK/results.txt"

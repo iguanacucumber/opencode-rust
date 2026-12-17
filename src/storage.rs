@@ -1651,7 +1651,44 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
            duration_ms INTEGER,
            text TEXT,
            time_created INTEGER NOT NULL,
-           time_updated INTEGER NOT NULL);",
+           time_updated INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS kv (
+           key TEXT PRIMARY KEY,
+           value TEXT NOT NULL,
+           time_created INTEGER NOT NULL,
+           time_updated INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS job (
+           notification_id TEXT PRIMARY KEY,
+           id TEXT NOT NULL,
+           session_id TEXT NOT NULL,
+           child_session_id TEXT,
+           kind TEXT NOT NULL,
+           title TEXT,
+           status TEXT NOT NULL,
+           output TEXT,
+           error TEXT,
+           recovery TEXT NOT NULL,
+           time_created INTEGER NOT NULL,
+           time_updated INTEGER NOT NULL);
+         CREATE INDEX IF NOT EXISTS job_session_idx ON job(session_id);
+         CREATE INDEX IF NOT EXISTS job_child_session_idx ON job(child_session_id);
+         CREATE INDEX IF NOT EXISTS job_id_idx ON job(id);
+         CREATE TABLE IF NOT EXISTS blob_v2 (
+           id TEXT PRIMARY KEY,
+           session_id TEXT,
+           hash TEXT NOT NULL,
+           mime TEXT NOT NULL,
+           bytes INTEGER NOT NULL,
+           name TEXT,
+           width INTEGER,
+           height INTEGER,
+           duration_ms INTEGER,
+           metadata TEXT,
+           time_created INTEGER NOT NULL,
+           time_updated INTEGER NOT NULL);
+         CREATE INDEX IF NOT EXISTS blob_v2_hash_idx ON blob_v2(hash);
+         CREATE INDEX IF NOT EXISTS blob_v2_session_hash_idx ON blob_v2(session_id, hash);
+         CREATE INDEX IF NOT EXISTS blob_v2_session_idx ON blob_v2(session_id, time_created) WHERE session_id IS NOT NULL;",
     )?;
     // DBs created before `archived` existed: add the column (no-op if present).
     let _ = conn.execute("ALTER TABLE sessions ADD COLUMN archived INTEGER DEFAULT 0", []);
@@ -1723,6 +1760,23 @@ pub enum DeleteCatalogOutcome {
     InUse,
     /// Row removed; contains the hash when its shared bytes were released.
     Deleted(Option<String>),
+}
+
+/// Row of the upstream durable background-job table (`job`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobRow {
+    pub notification_id: String,
+    pub id: String,
+    pub session_id: String,
+    pub child_session_id: Option<String>,
+    pub kind: String,
+    pub title: Option<String>,
+    pub status: String,
+    pub output: Option<String>,
+    pub error: Option<String>,
+    pub recovery: Value,
+    pub time_created: i64,
+    pub time_updated: i64,
 }
 
 impl Db {
@@ -3639,6 +3693,286 @@ impl Db {
             }
         }
         Ok(jobs)
+    }
+
+    /// Upstream KV store (`kv` table, `packages/core/src/kv.ts`).
+    pub fn put_kv(&self, key: &str, value: &Value) -> anyhow::Result<()> {
+        let now = now_ms();
+        let text = serde_json::to_string(value)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO kv(key, value, time_created, time_updated) VALUES(?1, ?2, ?3, ?4) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, time_updated = excluded.time_updated",
+            rusqlite::params![key, text, now, now],
+        )?;
+        Ok(())
+    }
+
+    /// One KV entry; invalid JSON behaves as absent (upstream `KV.get`).
+    pub fn get_kv(&self, key: &str) -> anyhow::Result<Option<Value>> {
+        let conn = self.conn.lock().unwrap();
+        let text: Option<String> = conn
+            .query_row("SELECT value FROM kv WHERE key = ?1", [key], |row| row.get(0))
+            .optional()?;
+        match text {
+            Some(text) => Ok(serde_json::from_str::<Value>(&text).ok()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn delete_kv(&self, key: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM kv WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    /// Entries whose key starts with `prefix`, ascending by key; invalid
+    /// JSON rows are skipped (upstream `KV.scan`).
+    pub fn list_kv_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, Value)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT key, value FROM kv WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key ASC",
+        )?;
+        let rows = stmt.query_map([prefix], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, text) = row?;
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                out.push((key, value));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Upstream durable background-job row (`job` table, `packages/core/src/job.ts`).
+    pub fn put_job_row(&self, row: &JobRow) -> anyhow::Result<()> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO job(notification_id, id, session_id, child_session_id, kind, title, status, output, error, recovery, time_created, time_updated) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+             ON CONFLICT(notification_id) DO UPDATE SET status = excluded.status, output = excluded.output, \
+                 error = excluded.error, recovery = excluded.recovery, time_updated = excluded.time_updated",
+            rusqlite::params![
+                row.notification_id,
+                row.id,
+                row.session_id,
+                row.child_session_id,
+                row.kind,
+                row.title,
+                row.status,
+                row.output,
+                row.error,
+                row.recovery.to_string(),
+                row.time_created,
+                if row.time_updated > 0 { row.time_updated } else { now },
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_job_row(&self, notification_id: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM job WHERE notification_id = ?1", [notification_id])?;
+        Ok(())
+    }
+
+    /// All durable background job rows, oldest first; rows whose recovery is
+    /// not a JSON object are skipped (upstream `Job.pendingBackground`).
+    pub fn list_job_rows(&self) -> anyhow::Result<Vec<JobRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT notification_id, id, session_id, child_session_id, kind, title, status, output, error, recovery, time_created, time_updated \
+             FROM job ORDER BY time_created ASC, notification_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, i64>(10)?,
+                row.get::<_, i64>(11)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (notification_id, id, session_id, child_session_id, kind, title, status, output, error, recovery, time_created, time_updated) = row?;
+            let Ok(recovery) = serde_json::from_str::<Value>(&recovery) else {
+                continue;
+            };
+            if !recovery.is_object() {
+                continue;
+            }
+            out.push(JobRow {
+                notification_id,
+                id,
+                session_id,
+                child_session_id,
+                kind,
+                title,
+                status,
+                output,
+                error,
+                recovery,
+                time_created,
+                time_updated,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Upstream blob catalog row (`blob_v2`; bytes live at
+    /// `<Global.data>/blobs/<hash>`).
+    pub fn put_blob_v2(
+        &self,
+        id: &str,
+        session_id: Option<&str>,
+        hash: &str,
+        mime: &str,
+        bytes: i64,
+        name: Option<&str>,
+        width: Option<i64>,
+        height: Option<i64>,
+        duration_ms: Option<i64>,
+        metadata_json: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO blob_v2(id, session_id, hash, mime, bytes, name, width, height, duration_ms, metadata, time_created, time_updated) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+             ON CONFLICT(id) DO UPDATE SET session_id = excluded.session_id, hash = excluded.hash, mime = excluded.mime, \
+                 bytes = excluded.bytes, name = excluded.name, width = excluded.width, height = excluded.height, \
+                 duration_ms = excluded.duration_ms, metadata = excluded.metadata, time_updated = excluded.time_updated",
+            rusqlite::params![id, session_id, hash, mime, bytes, name, width, height, duration_ms, metadata_json, now, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_blob_v2(&self, id: &str) -> anyhow::Result<Option<Value>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, session_id, hash, mime, bytes, name, width, height, duration_ms, metadata, time_created, time_updated \
+                 FROM blob_v2 WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<i64>>(6)?,
+                        row.get::<_, Option<i64>>(7)?,
+                        row.get::<_, Option<i64>>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                        row.get::<_, i64>(10)?,
+                        row.get::<_, i64>(11)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, session_id, hash, mime, bytes, name, width, height, duration_ms, metadata, time_created, time_updated)) = row else {
+            return Ok(None);
+        };
+        let mut out = serde_json::Map::new();
+        out.insert("id".into(), serde_json::json!(id));
+        if let Some(session_id) = session_id {
+            out.insert("session_id".into(), serde_json::json!(session_id));
+        }
+        out.insert("hash".into(), serde_json::json!(hash));
+        out.insert("mime".into(), serde_json::json!(mime));
+        out.insert("bytes".into(), serde_json::json!(bytes));
+        if let Some(name) = name {
+            out.insert("name".into(), serde_json::json!(name));
+        }
+        if let Some(width) = width {
+            out.insert("width".into(), serde_json::json!(width));
+        }
+        if let Some(height) = height {
+            out.insert("height".into(), serde_json::json!(height));
+        }
+        if let Some(duration_ms) = duration_ms {
+            out.insert("duration_ms".into(), serde_json::json!(duration_ms));
+        }
+        if let Some(metadata) = metadata.and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
+            out.insert("metadata".into(), metadata);
+        }
+        out.insert("time_created".into(), serde_json::json!(time_created));
+        out.insert("time_updated".into(), serde_json::json!(time_updated));
+        Ok(Some(Value::Object(out)))
+    }
+
+    pub fn delete_blob_v2(&self, id: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let hash: Option<String> = conn
+            .query_row("SELECT hash FROM blob_v2 WHERE id = ?1", [id], |row| row.get(0))
+            .optional()?;
+        conn.execute("DELETE FROM blob_v2 WHERE id = ?1", [id])?;
+        Ok(hash)
+    }
+
+    pub fn patch_blob_v2(
+        &self,
+        id: &str,
+        name: Option<Option<&str>>,
+        metadata: Option<Option<&Value>>,
+    ) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let exists: Option<i64> = conn
+            .query_row("SELECT 1 FROM blob_v2 WHERE id = ?1", [id], |row| row.get(0))
+            .optional()?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+        let now = now_ms();
+        if let Some(name) = name {
+            conn.execute(
+                "UPDATE blob_v2 SET name = ?2, time_updated = ?3 WHERE id = ?1",
+                rusqlite::params![id, name, now],
+            )?;
+        }
+        if let Some(metadata) = metadata {
+            let text = metadata.filter(|v| !v.is_null()).map(|v| v.to_string());
+            conn.execute(
+                "UPDATE blob_v2 SET metadata = ?2, time_updated = ?3 WHERE id = ?1",
+                rusqlite::params![id, text, now],
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// Remove a `blob_v2` row after the same reference check as
+    /// [`Db::delete_catalog_if_unreferenced`], releasing the shared hash file
+    /// only when no other `blob_v2` row still points at it.
+    pub fn delete_blob_v2_if_unreferenced(&self, id: &str) -> anyhow::Result<DeleteCatalogOutcome> {
+        let conn = self.conn.lock().unwrap();
+        let in_use: Option<i64> = conn
+            .query_row("SELECT 1 FROM blob_refs WHERE blob_id = ?1 LIMIT 1", [id], |row| row.get(0))
+            .optional()?;
+        if in_use.is_some() {
+            return Ok(DeleteCatalogOutcome::InUse);
+        }
+        let hash: Option<String> = conn
+            .query_row("SELECT hash FROM blob_v2 WHERE id = ?1", [id], |row| row.get(0))
+            .optional()?;
+        let Some(hash) = hash else {
+            return Ok(DeleteCatalogOutcome::NotFound);
+        };
+        conn.execute("DELETE FROM blob_v2 WHERE id = ?1", [id])?;
+        let shared: Option<i64> = conn
+            .query_row("SELECT 1 FROM blob_v2 WHERE hash = ?1 LIMIT 1", [&hash], |row| row.get(0))
+            .optional()?;
+        Ok(DeleteCatalogOutcome::Deleted(shared.is_none().then_some(hash)))
     }
 
     pub fn put_automation(&self, automation: &Value) -> anyhow::Result<()> {

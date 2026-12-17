@@ -168,6 +168,8 @@ fn start_server_inner(opencode_json: Option<&str>, passthrough: &[&str], env_ove
     std::fs::create_dir_all(&directory).expect("create temp directory");
     let cache_home = directory.join(".cache");
     std::fs::create_dir_all(&cache_home).expect("create cache directory");
+    let data_home = directory.join(".data");
+    std::fs::create_dir_all(&data_home).expect("create data directory");
     let port = free_port();
     if let Some(content) = opencode_json {
         std::fs::write(directory.join("opencode.json"), content).expect("write fixture opencode.json");
@@ -180,6 +182,7 @@ fn start_server_inner(opencode_json: Option<&str>, passthrough: &[&str], env_ove
         .env("OPENCODE_RUST_DB", &db_path)
         .env("OPENCODE_RUST_DIRECTORY", &directory)
         .env("XDG_CACHE_HOME", &cache_home)
+        .env("XDG_DATA_HOME", &data_home)
         // No provider keys: generate/text-no-key expectations need this.
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
@@ -3027,7 +3030,7 @@ fn video_generate_lifecycle_and_blob_range() {
     for _ in 0..100 {
         let resp = http_request(server.port, "GET", &job_path, None);
         completed_body = resp.body;
-        if completed_body.contains("\"status\":\"failed\"") {
+        if completed_body.contains("\"status\":\"error\"") || completed_body.contains("\"status\":\"failed\"") {
             panic!("video job failed instead of completing: {completed_body}");
         }
         if completed_body.contains("\"status\":\"completed\"") {
@@ -3094,6 +3097,7 @@ fn spawn_restart_video_server(
         .env("OPENCODE_RUST_DB", db_path)
         .env("OPENCODE_RUST_DIRECTORY", directory)
         .env("XDG_CACHE_HOME", cache_home)
+        .env("XDG_DATA_HOME", db_path.parent().unwrap_or(directory).join("data"))
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENROUTER_API_KEY")

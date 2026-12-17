@@ -282,7 +282,7 @@ mod video_generation_tests {
             "{job}"
         );
         let wire = video_job_wire(&state, &job);
-        assert_eq!(wire["status"], json!("failed"));
+        assert_eq!(wire["status"], json!("error"));
         assert_eq!(wire["reason"], json!("failed"));
         assert!(
             wire.get("error")
