@@ -1624,6 +1624,34 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
            blob_id TEXT, session_id TEXT, message_id TEXT, PRIMARY KEY(blob_id, session_id, message_id));
          CREATE TABLE IF NOT EXISTS automations (
            id TEXT PRIMARY KEY, data_json TEXT, updated INTEGER);
+         CREATE TABLE IF NOT EXISTS automation (
+           id TEXT PRIMARY KEY,
+           project_id TEXT NOT NULL,
+           session_id TEXT,
+           directory TEXT NOT NULL,
+           name TEXT NOT NULL,
+           trigger TEXT NOT NULL,
+           tz TEXT NOT NULL,
+           action TEXT NOT NULL,
+           status TEXT NOT NULL DEFAULT 'active',
+           next_due_at INTEGER,
+           expires_at INTEGER,
+           run_count INTEGER NOT NULL DEFAULT 0,
+           failures INTEGER NOT NULL DEFAULT 0,
+           last_run_at INTEGER,
+           last_message_id TEXT,
+           last_outcome TEXT,
+           last_output TEXT,
+           timeout TEXT,
+           retry_at INTEGER,
+           state TEXT,
+           event_position TEXT,
+           time_created INTEGER NOT NULL,
+           time_updated INTEGER NOT NULL);
+         CREATE INDEX IF NOT EXISTS automation_project_idx ON automation(project_id);
+         CREATE INDEX IF NOT EXISTS automation_session_idx ON automation(session_id);
+         CREATE INDEX IF NOT EXISTS automation_active_idx ON automation(next_due_at)
+           WHERE status = 'active';
          CREATE TABLE IF NOT EXISTS automation_leader (
            name TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS pty_state (
@@ -1760,6 +1788,149 @@ pub enum DeleteCatalogOutcome {
     InUse,
     /// Row removed; contains the hash when its shared bytes were released.
     Deleted(Option<String>),
+}
+
+/// Decode rows from the upstream `automation` table into Rust's in-memory
+/// automation JSON shape (`AutomationTable` in upstream `automation/sql.ts`).
+/// Invalid rows are skipped, matching upstream `AutomationLifecycle.decode`
+/// and `Automation.list` filtering.
+fn upstream_automation_rows(conn: &Connection) -> anyhow::Result<Vec<Value>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, project_id, session_id, directory, name, trigger, tz, action, status, next_due_at, \
+             expires_at, run_count, failures, last_run_at, last_message_id, last_outcome, last_output, \
+             timeout, retry_at, state, event_position, time_created, time_updated \
+         FROM automation ORDER BY time_created ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, String>(7)?,
+            row.get::<_, String>(8)?,
+            row.get::<_, Option<i64>>(9)?,
+            row.get::<_, Option<i64>>(10)?,
+            row.get::<_, i64>(11)?,
+            row.get::<_, i64>(12)?,
+            row.get::<_, Option<i64>>(13)?,
+            row.get::<_, Option<String>>(14)?,
+            row.get::<_, Option<String>>(15)?,
+            row.get::<_, Option<String>>(16)?,
+            row.get::<_, Option<String>>(17)?,
+            row.get::<_, Option<i64>>(18)?,
+            row.get::<_, Option<String>>(19)?,
+            row.get::<_, Option<String>>(20)?,
+            row.get::<_, i64>(21)?,
+            row.get::<_, i64>(22)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (
+            id, project_id, session_id, directory, name, trigger_text, tz, action_text, status, next_due_at,
+            expires_at, run_count, failures, last_run_at, last_message_id, last_outcome, last_output, timeout,
+            retry_at, state_text, event_position_text, time_created, time_updated,
+        ) = row?;
+        if !matches!(status.as_str(), "active" | "paused" | "done") {
+            continue;
+        }
+        let Ok(trigger) = serde_json::from_str::<Value>(&trigger_text) else {
+            continue;
+        };
+        if !trigger.is_object() {
+            continue;
+        }
+        let Ok(action) = serde_json::from_str::<Value>(&action_text) else {
+            continue;
+        };
+        if !action.is_object() {
+            continue;
+        }
+        let state = match state_text {
+            None => Value::Null,
+            Some(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(value) => value,
+                Err(_) => continue,
+            },
+        };
+        let trigger_type = trigger.get("type").and_then(Value::as_str).unwrap_or("");
+        if trigger_type == "event" {
+            let Some(position_text) = event_position_text.as_deref() else {
+                continue;
+            };
+            let Ok(position) = serde_json::from_str::<Value>(position_text) else {
+                continue;
+            };
+            if !position.get("agent").is_some_and(Value::is_string) {
+                continue;
+            }
+        } else if status != "done" && next_due_at.is_none() {
+            continue;
+        }
+        let mut value = serde_json::json!({
+            "id": id,
+            "projectID": project_id,
+            "directory": directory,
+            "name": name,
+            "trigger": trigger,
+            "tz": tz,
+            "action": action,
+            "status": status,
+            "runCount": run_count,
+            "_failures": failures,
+            "state": state,
+            "time": {"created": time_created, "updated": time_updated},
+        });
+        let obj = value.as_object_mut().expect("automation record object");
+        if let Some(session_id) = session_id {
+            obj.insert("sessionID".to_string(), serde_json::json!(session_id));
+        }
+        if let Some(next_due_at) = next_due_at {
+            obj.insert("nextDueAt".to_string(), serde_json::json!(next_due_at));
+        }
+        if let Some(expires_at) = expires_at {
+            obj.insert("expires".to_string(), serde_json::json!(expires_at));
+        }
+        if let Some(last_run_at) = last_run_at {
+            obj.insert("lastRunAt".to_string(), serde_json::json!(last_run_at));
+        }
+        if let Some(last_message_id) = last_message_id {
+            obj.insert("_lastMessageID".to_string(), serde_json::json!(last_message_id));
+        }
+        if let Some(last_outcome) = last_outcome {
+            obj.insert("lastOutcome".to_string(), serde_json::json!(last_outcome));
+        }
+        if let Some(last_output) = last_output {
+            obj.insert("lastOutput".to_string(), serde_json::json!(last_output));
+        }
+        if let Some(timeout) = timeout {
+            obj.insert("timeout".to_string(), serde_json::json!(timeout));
+        }
+        if let Some(retry_at) = retry_at {
+            obj.insert("_retryAt".to_string(), serde_json::json!(retry_at));
+        }
+        if trigger_type == "event" {
+            let position = event_position_text
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .unwrap_or(Value::Null);
+            let cursor = position.get("cursor").cloned().unwrap_or(Value::Null);
+            obj.insert(
+                "_eventPosition".to_string(),
+                serde_json::json!({
+                    "agent": position.get("agent").cloned().unwrap_or(Value::Null),
+                    "cursor": cursor,
+                    "seen": [],
+                }),
+            );
+        }
+        out.push(value);
+    }
+    Ok(out)
 }
 
 /// Row of the upstream durable background-job table (`job`).
@@ -4019,6 +4190,9 @@ impl Db {
         Ok(DeleteCatalogOutcome::Deleted(shared.is_none().then_some(hash)))
     }
 
+    /// Persist an automation in both Rust's JSON cache table and the
+    /// upstream `automation` table columns (`AutomationTable` in v2.6), so a
+    /// TypeScript server sharing the database sees the same rows.
     pub fn put_automation(&self, automation: &Value) -> anyhow::Result<()> {
         let id = automation
             .get("id")
@@ -4026,10 +4200,126 @@ impl Db {
             .filter(|id| !id.is_empty())
             .ok_or_else(|| anyhow::anyhow!("automation missing string `id`"))?;
         let c = self.conn.lock().unwrap();
+        let now = now_ms();
         c.execute(
             "INSERT INTO automations(id, data_json, updated) VALUES(?1, ?2, ?3) \
              ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated = excluded.updated",
-            rusqlite::params![id, automation.to_string(), now_ms()],
+            rusqlite::params![id, automation.to_string(), now],
+        )?;
+        let text = |key: &str, fallback: &str| -> String {
+            automation
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| fallback.to_owned())
+        };
+        let trigger = automation
+            .get("trigger")
+            .filter(|value| !value.is_null())
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "{}".to_string());
+        let action = automation
+            .get("action")
+            .filter(|value| !value.is_null())
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "{}".to_string());
+        let status = text("status", "active");
+        let tz = text("tz", "UTC");
+        let directory = text("directory", "");
+        let name = text("name", "");
+        let project_id = text("projectID", "global");
+        let session_id = automation
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let next_due_at = automation.get("nextDueAt").and_then(Value::as_i64);
+        let expires_at = automation.get("expires").and_then(Value::as_i64);
+        let run_count = automation.get("runCount").and_then(Value::as_i64).unwrap_or(0);
+        let failures = automation
+            .get("_failures")
+            .or_else(|| automation.get("failures"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let last_run_at = automation.get("lastRunAt").and_then(Value::as_i64);
+        let last_message_id = automation
+            .get("_lastMessageID")
+            .or_else(|| automation.get("lastMessageID"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let last_outcome = automation.get("lastOutcome").and_then(Value::as_str).map(str::to_owned);
+        let last_output = automation.get("lastOutput").and_then(Value::as_str).map(str::to_owned);
+        let timeout = automation.get("timeout").and_then(Value::as_str).map(str::to_owned);
+        let retry_at = automation
+            .get("_retryAt")
+            .or_else(|| automation.get("_eventRetryAt"))
+            .and_then(Value::as_i64);
+        let state = automation
+            .get("state")
+            .filter(|value| !value.is_null())
+            .map(|value| value.to_string());
+        let event_position = if automation.pointer("/trigger/type").and_then(Value::as_str) == Some("event") {
+            automation
+                .pointer("/_eventPosition")
+                .and_then(Value::as_object)
+                .and_then(|position| position.get("agent").and_then(Value::as_str))
+                .map(|agent| {
+                    let cursor = automation
+                        .pointer("/_eventPosition/cursor")
+                        .filter(|value| value.is_string())
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    serde_json::json!({"agent": agent, "cursor": cursor}).to_string()
+                })
+        } else {
+            None
+        };
+        let time_created = automation
+            .pointer("/time/created")
+            .and_then(Value::as_i64)
+            .unwrap_or(now);
+        let time_updated = automation
+            .pointer("/time/updated")
+            .and_then(Value::as_i64)
+            .unwrap_or(now);
+        c.execute(
+            "INSERT INTO automation(id, project_id, session_id, directory, name, trigger, tz, action, status, \
+                 next_due_at, expires_at, run_count, failures, last_run_at, last_message_id, last_outcome, \
+                 last_output, timeout, retry_at, state, event_position, time_created, time_updated) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23) \
+             ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, session_id = excluded.session_id, \
+                 directory = excluded.directory, name = excluded.name, trigger = excluded.trigger, tz = excluded.tz, \
+                 action = excluded.action, status = excluded.status, next_due_at = excluded.next_due_at, \
+                 expires_at = excluded.expires_at, run_count = excluded.run_count, failures = excluded.failures, \
+                 last_run_at = excluded.last_run_at, last_message_id = excluded.last_message_id, \
+                 last_outcome = excluded.last_outcome, last_output = excluded.last_output, timeout = excluded.timeout, \
+                 retry_at = excluded.retry_at, state = excluded.state, event_position = excluded.event_position, \
+                 time_updated = excluded.time_updated",
+            rusqlite::params![
+                id,
+                project_id,
+                session_id,
+                directory,
+                name,
+                trigger,
+                tz,
+                action,
+                status,
+                next_due_at,
+                expires_at,
+                run_count,
+                failures,
+                last_run_at,
+                last_message_id,
+                last_outcome,
+                last_output,
+                timeout,
+                retry_at,
+                state,
+                event_position,
+                time_created,
+                time_updated,
+            ],
         )?;
         Ok(())
     }
@@ -4048,26 +4338,47 @@ impl Db {
 
     /// All stored automations (each exactly as put), in insertion order
     /// (`rowid ASC`; updates keep their original position — see
-    /// [`Db::put_automation`]). This is the load-on-startup sequence for
-    /// rebuilding the in-memory automation list after a restart.
+    /// [`Db::put_automation`]), plus rows written only to the upstream
+    /// `automation` table by a TypeScript server, converted to the Rust
+    /// in-memory shape. This is the load-on-startup sequence for rebuilding
+    /// the in-memory automation list after a restart.
     pub fn list_automations(&self) -> anyhow::Result<Vec<Value>> {
         let c = self.conn.lock().unwrap();
-        let mut stmt = c.prepare("SELECT data_json FROM automations ORDER BY rowid ASC")?;
-        let rows = stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
         let mut out = Vec::new();
-        for row in rows {
-            if let Some(s) = row? {
-                out.push(serde_json::from_str::<Value>(&s).unwrap_or(Value::Null));
+        let mut seen = std::collections::HashSet::new();
+        {
+            let mut stmt = c.prepare("SELECT data_json FROM automations ORDER BY rowid ASC")?;
+            let rows = stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
+            for row in rows {
+                if let Some(s) = row? {
+                    if let Ok(value) = serde_json::from_str::<Value>(&s) {
+                        if let Some(id) = value.get("id").and_then(Value::as_str) {
+                            seen.insert(id.to_owned());
+                        }
+                        out.push(value);
+                    } else {
+                        out.push(Value::Null);
+                    }
+                }
+            }
+        }
+        for row in upstream_automation_rows(&c)? {
+            if let Some(id) = row.get("id").and_then(Value::as_str) {
+                if seen.insert(id.to_owned()) {
+                    out.push(row);
+                }
             }
         }
         Ok(out)
     }
 
-    /// Delete the automation under `id`; `Ok(true)` iff a row was removed.
+    /// Delete the automation under `id` from both the Rust JSON table and
+    /// the upstream `automation` table; `Ok(true)` iff a row was removed.
     pub fn delete_automation(&self, id: &str) -> anyhow::Result<bool> {
         let c = self.conn.lock().unwrap();
         let n = c.execute("DELETE FROM automations WHERE id = ?1", [id])?;
-        Ok(n > 0)
+        let n2 = c.execute("DELETE FROM automation WHERE id = ?1", [id])?;
+        Ok(n + n2 > 0)
     }
 
     /// Acquire or renew the cross-process automation scheduler lease under

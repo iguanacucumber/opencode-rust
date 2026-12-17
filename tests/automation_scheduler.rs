@@ -538,3 +538,197 @@ fn scheduler_picks_up_external_automation_created_while_leading() {
     assert_eq!(current["runCount"], 1, "external automation runCount: {current}");
     assert_eq!(current["lastOutcome"], "fired", "external automation outcome: {current}");
 }
+
+#[test]
+fn rust_automation_api_mirrors_upstream_automation_table() {
+    let server = start_server();
+    server.write_config("{\"automations\":true}");
+    let session_id = create_session(server.port);
+    let payload = serde_json::json!({
+        "sessionID": session_id,
+        "name": "sync",
+        "trigger": {"type": "every", "every": "1 hour"},
+        "action": {"type": "prompt", "prompt": "ping"},
+    })
+    .to_string();
+    let (status, body) = http_request(server.port, "POST", "/api/experimental/automation", Some(&payload));
+    assert_eq!(status, 200, "create body: {body}");
+    let parsed: serde_json::Value = serde_json::from_str(&body).expect("create json");
+    let id = parsed["data"]["id"].as_str().expect("automation id").to_owned();
+    let conn = rusqlite::Connection::open(&server.db_path).expect("open db");
+    let row: (String, Option<String>, String, String, String, String, String, String, i64, i64) = conn
+        .query_row(
+            "SELECT project_id, session_id, directory, name, trigger, tz, action, status, run_count, failures \
+             FROM automation WHERE id = ?1",
+            [&id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                ))
+            },
+        )
+        .expect("upstream automation row after create");
+    assert_eq!(row.0, "global");
+    assert_eq!(row.1.as_deref(), Some(session_id.as_str()));
+    assert_eq!(row.2, server.directory.display().to_string());
+    assert_eq!(row.3, "sync");
+    let trigger: serde_json::Value = serde_json::from_str(&row.4).expect("trigger json");
+    assert_eq!(trigger, serde_json::json!({"type": "every", "every": "1 hour"}));
+    assert_eq!(row.5, "UTC");
+    let action: serde_json::Value = serde_json::from_str(&row.6).expect("action json");
+    assert_eq!(action["type"], "prompt");
+    assert_eq!(action["prompt"], "ping");
+    assert_eq!(row.7, "active");
+    assert_eq!(row.8, 0);
+    assert_eq!(row.9, 0);
+    let next_due: Option<i64> = conn
+        .query_row("SELECT next_due_at FROM automation WHERE id = ?1", [&id], |row| row.get(0))
+        .expect("next_due_at");
+    assert!(next_due.is_some(), "active timer has next_due_at");
+
+    // Pause and resume update the upstream lifecycle column.
+    let (status, body) = http_request(
+        server.port,
+        "POST",
+        &format!("/api/experimental/automation/{id}/pause"),
+        Some(""),
+    );
+    assert_eq!(status, 200, "pause body: {body}");
+    let paused: String = conn
+        .query_row("SELECT status FROM automation WHERE id = ?1", [&id], |row| row.get(0))
+        .expect("paused status");
+    assert_eq!(paused, "paused");
+    let (status, body) = http_request(
+        server.port,
+        "POST",
+        &format!("/api/experimental/automation/{id}/resume"),
+        Some(""),
+    );
+    assert_eq!(status, 200, "resume body: {body}");
+    let resumed: String = conn
+        .query_row("SELECT status FROM automation WHERE id = ?1", [&id], |row| row.get(0))
+        .expect("resumed status");
+    assert_eq!(resumed, "active");
+
+    // PATCH mirrors the renamed record and deletes remove both stores.
+    let (status, body) = http_request(
+        server.port,
+        "PATCH",
+        &format!("/api/experimental/automation/{id}"),
+        Some(r#"{"name":"renamed"}"#),
+    );
+    assert_eq!(status, 200, "patch body: {body}");
+    let renamed: String = conn
+        .query_row("SELECT name FROM automation WHERE id = ?1", [&id], |row| row.get(0))
+        .expect("renamed name");
+    assert_eq!(renamed, "renamed");
+    let (status, body) = http_request(
+        server.port,
+        "DELETE",
+        &format!("/api/experimental/automation/{id}"),
+        None,
+    );
+    assert_eq!(status, 204, "delete body: {body}");
+    let upstream_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM automation WHERE id = ?1", [&id], |row| row.get(0))
+        .expect("upstream count");
+    let private_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM automations WHERE id = ?1", [&id], |row| row.get(0))
+        .expect("private count");
+    assert_eq!(upstream_count, 0, "upstream row deleted");
+    assert_eq!(private_count, 0, "Rust row deleted");
+}
+
+#[test]
+fn upstream_automation_rows_load_list_and_run_in_rust() {
+    let server = start_server();
+    server.write_config("{\"automations\":true}");
+    let session_id = create_session(server.port);
+    let now = now_ms();
+    let id = format!("aut_ts_{}", unique_suffix().replace('-', ""));
+    let conn = rusqlite::Connection::open(&server.db_path).expect("open db for upstream automation seed");
+    conn.execute(
+        "INSERT INTO automation(id, project_id, session_id, directory, name, trigger, tz, action, status, \
+             next_due_at, expires_at, run_count, failures, last_run_at, last_message_id, last_outcome, \
+             last_output, timeout, retry_at, state, event_position, time_created, time_updated) \
+         VALUES(?1, 'global', ?2, ?3, 'from-ts', ?4, 'UTC', ?5, 'active', ?6, NULL, 0, 0, NULL, NULL, NULL, \
+             NULL, NULL, NULL, NULL, NULL, ?7, ?7)",
+        rusqlite::params![
+            &id,
+            &session_id,
+            server.directory.display().to_string(),
+            serde_json::json!({"type": "at", "at": "in 300 millis"}).to_string(),
+            serde_json::json!({"type": "shell", "command": "echo upstream-loaded > loaded-marker.txt"}).to_string(),
+            now + 300,
+            now,
+        ],
+    )
+    .expect("seed upstream automation row");
+    // Older TS shapes: event_position `{agent}` without cursor, and one with extra `id`.
+    let watch_id = format!("aut_ts_watch_{}", unique_suffix().replace('-', ""));
+    conn.execute(
+        "INSERT INTO automation(id, project_id, session_id, directory, name, trigger, tz, action, status, \
+             next_due_at, expires_at, run_count, failures, last_run_at, last_message_id, last_outcome, \
+             last_output, timeout, retry_at, state, event_position, time_created, time_updated) \
+         VALUES(?1, 'global', ?2, ?3, 'watch', ?4, 'UTC', ?5, 'paused', NULL, NULL, 0, 0, NULL, NULL, NULL, \
+             NULL, NULL, NULL, NULL, ?6, ?7, ?7)",
+        rusqlite::params![
+            &watch_id,
+            &session_id,
+            server.directory.display().to_string(),
+            serde_json::json!({"type": "event", "server": "ci", "event": "build.changed"}).to_string(),
+            serde_json::json!({"type": "prompt", "prompt": "build changed"}).to_string(),
+            serde_json::json!({"agent": "build"}).to_string(),
+            now,
+        ],
+    )
+    .expect("seed older upstream watch row");
+    drop(conn);
+
+    let marker = server.directory.join("loaded-marker.txt");
+    assert!(
+        wait_for_file(&marker, Duration::from_secs(6)),
+        "Rust did not pick up and run the upstream automation row"
+    );
+    let current = poll_until_done(server.port, &id, Instant::now() + Duration::from_secs(4));
+    assert_eq!(current["status"], "done", "upstream row settled: {current}");
+    assert_eq!(current["name"], "from-ts", "upstream row name visible: {current}");
+    assert_eq!(current["runCount"], 1, "upstream row run count: {current}");
+    assert_eq!(current["lastOutcome"], "fired", "upstream row outcome: {current}");
+    let conn = rusqlite::Connection::open(&server.db_path).expect("open db assertions");
+    let (status, run_count, outcome): (String, i64, Option<String>) = conn
+        .query_row(
+            "SELECT status, run_count, last_outcome FROM automation WHERE id = ?1",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("updated upstream automation row");
+    assert_eq!(status, "done");
+    assert_eq!(run_count, 1);
+    assert_eq!(outcome.as_deref(), Some("fired"));
+    let next_due: Option<i64> = conn
+        .query_row("SELECT next_due_at FROM automation WHERE id = ?1", [&id], |row| row.get(0))
+        .expect("upstream next_due cleared");
+    assert_eq!(next_due, None, "finished timer clears next_due_at");
+
+    let (status, watch_body) = http_request(
+        server.port,
+        "GET",
+        &format!("/api/experimental/automation/{watch_id}"),
+        None,
+    );
+    assert_eq!(status, 200, "older watch row visible: {watch_body}");
+    let watch: serde_json::Value = serde_json::from_str(&watch_body).expect("watch json");
+    assert_eq!(watch["data"]["status"], "paused");
+    assert_eq!(watch["data"]["name"], "watch");
+    assert_eq!(watch["data"]["trigger"]["event"], "build.changed");
+}
