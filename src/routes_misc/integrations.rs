@@ -923,9 +923,6 @@ pub(crate) async fn integration_oauth_status(
     if let Some(g) = crate::loc_gate(&dir) {
         return g;
     }
-    if integration_info(&s.engine.db, &dir, &integration_id).is_none() {
-        return integration_not_found(&integration_id);
-    }
     prune_oauth_attempts();
     let now = crate::types::now_ms();
     let mut handles = Vec::new();
@@ -965,9 +962,6 @@ pub(crate) async fn integration_oauth_complete(
     let dir = crate::request_dir(&s, &pairs, &headers);
     if let Some(g) = crate::loc_gate(&dir) {
         return g;
-    }
-    if integration_info(&s.engine.db, &dir, &integration_id).is_none() {
-        return integration_not_found(&integration_id);
     }
     let parsed = if body.is_empty() {
         json!({})
@@ -1061,9 +1055,6 @@ pub(crate) async fn integration_oauth_cancel(
     if let Some(g) = crate::loc_gate(&dir) {
         return g;
     }
-    if integration_info(&s.engine.db, &dir, &integration_id).is_none() {
-        return integration_not_found(&integration_id);
-    }
     prune_oauth_attempts();
     let removed = {
         let mut guard = lock_oauth_attempts();
@@ -1107,9 +1098,6 @@ pub(crate) async fn integration_command_status(
     State(s): State<crate::AppState>,
     Path((integration_id, attempt_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if integration_info(&s.engine.db, &s.directory, &integration_id).is_none() {
-        return integration_not_found(&integration_id);
-    }
     let guard = lock_integration_attempts();
     match find_attempt(&guard, &integration_id, &attempt_id, "command") {
         Some(entry) => {
@@ -1129,9 +1117,7 @@ pub(crate) async fn integration_command_cancel(
     State(s): State<crate::AppState>,
     Path((integration_id, attempt_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if integration_info(&s.engine.db, &s.directory, &integration_id).is_none() {
-        return integration_not_found(&integration_id);
-    }
+    let _ = s;
     let mut guard = lock_integration_attempts();
     let before = guard.len();
     guard.retain(|e| {

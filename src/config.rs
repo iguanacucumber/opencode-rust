@@ -677,36 +677,43 @@ pub fn config_documents(directory: &str) -> Vec<Value> {
 pub const FLAG_REGISTRY_KEYS: &[&str] = &[
     "todo",
     "media_blob",
+    "session_asset",
     "artifacts",
     "console_watches",
     "model_promotions",
     "model_speeds",
     "full_codemode",
+    "codemode_wait",
+    "subagent_join",
     "codemode_repl",
+    "codemode_shell_timeout",
     "codemode_agents",
     "machines",
     "home_memory",
     "project_overlay",
     "opencode_api",
-    "mcp_skills",
+    "idle_compaction",
     "compaction_jobs",
     "sqlite_fts",
-    "litellm",
+    "portkey",
+    "bifrost",
+    "identity_status",
     "browser_stream_tunnel",
-    "identities",
     "rich_media",
     "mcp_apps",
+    "no_project",
+    "sidebar_multi_select",
     "env_secrets",
 ];
 
 /// Flags the server reports to clients at `GET /api/experimental/flag`
 /// (upstream `ConfigFlag.ui`, in order); all other registry flags stay internal.
-pub const FLAG_UI_KEYS: &[&str] = &["full_codemode", "mcp_apps", "env_secrets"];
+pub const FLAG_UI_KEYS: &[&str] = &["full_codemode", "mcp_apps", "env_secrets", "sidebar_multi_select", "no_project"];
 
 /// Opt-in-only flags (upstream `ConfigFlag.optInOnly`): off by default on every
 /// channel, and skipped by both wildcards (`OPENCODE_FLAGS=all`,
 /// `experimental.all_flags`); an explicit per-flag setting still enables them.
-const FLAG_OPT_IN_ONLY: &[&str] = &["todo", "env_secrets", "model_speeds"];
+const FLAG_OPT_IN_ONLY: &[&str] = &["todo", "codemode_wait", "env_secrets", "model_speeds", "idle_compaction"];
 
 /// Local-only flags (upstream `ConfigFlag.localOnly`): off outside local/dev
 /// builds whatever `OPENCODE_FLAGS` or config say.
@@ -850,6 +857,8 @@ pub struct FeatureFlagData {
     pub full_codemode: bool,
     pub mcp_apps: bool,
     pub env_secrets: bool,
+    pub sidebar_multi_select: bool,
+    pub no_project: bool,
 }
 
 impl FeatureFlagData {
@@ -858,6 +867,8 @@ impl FeatureFlagData {
             "full_codemode" => self.full_codemode,
             "mcp_apps" => self.mcp_apps,
             "env_secrets" => self.env_secrets,
+            "sidebar_multi_select" => self.sidebar_multi_select,
+            "no_project" => self.no_project,
             _ => false,
         }
     }
@@ -897,6 +908,8 @@ fn feature_flag_data_in(directory: &str, global_dir: &Path, channel: &str, overr
         full_codemode: flag("full_codemode"),
         mcp_apps: flag("mcp_apps"),
         env_secrets: flag("env_secrets"),
+        sidebar_multi_select: flag("sidebar_multi_select"),
+        no_project: flag("no_project"),
     }
 }
 
@@ -938,8 +951,7 @@ pub fn feature_flags(directory: &str) -> Value {
 
 /// Resolve one internal registry flag for `directory` using the same
 /// precedence as [`feature_flags`] (`OPENCODE_FLAGS`, config documents,
-/// build-channel default). Used by non-UI consumers such as `mcp_skills`
-/// and `mcp_apps`.
+/// build-channel default). Used by non-UI consumers such as `todo` and `mcp_apps`
 pub fn feature_flag_enabled(directory: &str, key: &str) -> bool {
     if !FLAG_REGISTRY_KEYS.contains(&key) {
         return false;
@@ -2297,29 +2309,37 @@ fn normalize_policy_list(v: Option<&Value>) -> Vec<Value> {
 const EXPERIMENTAL_BOOL_KEYS: &[&str] = &[
     "portable_shell_scanner",
     "codemode_vm",
+    "session_tools",
     "all_flags",
     "part_rows",
     "todo",
     "media_blob",
+    "session_asset",
     "artifacts",
     "console_watches",
     "model_promotions",
     "model_speeds",
     "full_codemode",
+    "codemode_wait",
+    "subagent_join",
     "codemode_repl",
+    "codemode_shell_timeout",
     "codemode_agents",
     "machines",
     "home_memory",
     "project_overlay",
     "opencode_api",
-    "mcp_skills",
+    "idle_compaction",
     "compaction_jobs",
     "sqlite_fts",
-    "litellm",
+    "portkey",
+    "bifrost",
+    "identity_status",
     "browser_stream_tunnel",
-    "identities",
     "rich_media",
     "mcp_apps",
+    "no_project",
+    "sidebar_multi_select",
     "env_secrets",
 ];
 
@@ -4974,7 +4994,10 @@ mod tests {
         // env_secrets is both reported to clients and opt-in-only.
         assert!(FLAG_UI_KEYS.contains(&"env_secrets"));
         assert!(FLAG_OPT_IN_ONLY.contains(&"env_secrets"));
-        assert_eq!(FLAG_UI_KEYS, &["full_codemode", "mcp_apps", "env_secrets"]);
+        assert_eq!(
+            FLAG_UI_KEYS,
+            &["full_codemode", "mcp_apps", "env_secrets", "sidebar_multi_select", "no_project"]
+        );
     }
 
     #[test]
@@ -4992,11 +5015,41 @@ mod tests {
         let env_on = feature_flags_in(&project.display().to_string(), &global, "latest", Some("mcp_apps,-env_secrets"));
         let _ = std::fs::remove_dir_all(&base);
         // Exactly the UI keys, nothing else (upstream allowlist).
-        assert_eq!(latest, json!({"full_codemode": true, "mcp_apps": false, "env_secrets": true}));
-        assert_eq!(dev, json!({"full_codemode": true, "mcp_apps": false, "env_secrets": true}));
-        assert_eq!(env_on, json!({"full_codemode": true, "mcp_apps": true, "env_secrets": false}));
+        assert_eq!(
+            latest,
+            json!({
+                "full_codemode": true,
+                "mcp_apps": false,
+                "env_secrets": true,
+                "sidebar_multi_select": false,
+                "no_project": false
+            })
+        );
+        assert_eq!(
+            dev,
+            json!({
+                "full_codemode": true,
+                "mcp_apps": false,
+                "env_secrets": true,
+                "sidebar_multi_select": true,
+                "no_project": true
+            })
+        );
+        assert_eq!(
+            env_on,
+            json!({
+                "full_codemode": true,
+                "mcp_apps": true,
+                "env_secrets": false,
+                "sidebar_multi_select": false,
+                "no_project": false
+            })
+        );
         let keys: Vec<&str> = latest.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, vec!["env_secrets", "full_codemode", "mcp_apps"]);
+        assert_eq!(
+            keys,
+            vec!["env_secrets", "full_codemode", "mcp_apps", "no_project", "sidebar_multi_select"]
+        );
     }
 
     #[test]
@@ -5010,9 +5063,27 @@ mod tests {
         let dev = feature_flags_in(&project.display().to_string(), &global, "dev", None);
         let all = feature_flags_in(&project.display().to_string(), &global, "latest", Some("all"));
         let _ = std::fs::remove_dir_all(&base);
-        assert_eq!(latest, json!({"env_secrets": false, "full_codemode": false, "mcp_apps": false}));
-        assert_eq!(dev, json!({"env_secrets": false, "full_codemode": true, "mcp_apps": true}));
-        assert_eq!(all, json!({"env_secrets": false, "full_codemode": true, "mcp_apps": true}));
+        assert_eq!(
+            latest,
+            json!({
+                "env_secrets": false,
+                "full_codemode": false,
+                "mcp_apps": false,
+                "no_project": false,
+                "sidebar_multi_select": false
+            })
+        );
+        assert_eq!(
+            dev,
+            json!({
+                "env_secrets": false,
+                "full_codemode": true,
+                "mcp_apps": true,
+                "no_project": true,
+                "sidebar_multi_select": true
+            })
+        );
+        assert_eq!(all, dev);
     }
 
     #[test]
@@ -5043,10 +5114,12 @@ mod tests {
             full_codemode: true,
             mcp_apps: true,
             env_secrets: false,
+            sidebar_multi_select: false,
+            no_project: false,
         };
         assert_eq!(
             serde_json::to_string(&data).unwrap(),
-            r#"{"full_codemode":true,"mcp_apps":true,"env_secrets":false}"#
+            r#"{"full_codemode":true,"mcp_apps":true,"env_secrets":false,"sidebar_multi_select":false,"no_project":false}"#
         );
         let response = FeatureFlagsResponse {
             location: FeatureFlagLocation {
@@ -5056,7 +5129,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&response).unwrap(),
-            r#"{"location":{"directory":"/tmp/project"},"data":{"full_codemode":true,"mcp_apps":true,"env_secrets":false}}"#
+            r#"{"location":{"directory":"/tmp/project"},"data":{"full_codemode":true,"mcp_apps":true,"env_secrets":false,"sidebar_multi_select":false,"no_project":false}}"#
         );
     }
 

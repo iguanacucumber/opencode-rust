@@ -989,25 +989,22 @@ fn pair_create_returns_bare_pairing_code_shape() {
     );
 }
 
-/// server.connect with a just-created code: tolerant success — 200
-/// PairingSession `{token}` for this harness's `Accept: application/json`,
-/// or a 3xx redirect (cookie branch) from a browser-shaped handler.
-/// Asserted as status < 400; when the status is 200 the PairingSession
-/// token field is additionally pinned. Single-use: redeemed exactly once.
+/// server.connect with a just-created code on a server without a password:
+/// the code is consumed but `ServerAuth.issueSession` yields no token, so the
+/// API client gets 401 `UnauthorizedError` (upstream `handlers/server.ts`).
 #[test]
-fn auth_connect_created_code_status_below_400() {
+fn auth_connect_created_code_requires_server_password() {
     let server = start_server();
     let (code, _pair_body) = create_pairing_code(server.port);
     let path = format!("/auth/connect/{code}");
     let (status, body) = http_get(server.port, &path);
-    assert!(
-        status < 400,
-        "GET {path} created code must succeed (<400), got {status} body: {body}"
+    assert_eq!(status, 401, "GET {path} without server password must be 401: {body}");
+    assert_contains(&body, "\"_tag\":\"UnauthorizedError\"", "connect without password tag");
+    assert_contains(
+        &body,
+        "\"message\":\"Pairing link expired or already used\"",
+        "connect without password message",
     );
-    if status == 200 {
-        let token = extract_string_field(&body, "token");
-        assert!(!token.is_empty(), "auth.connect PairingSession token must be non-empty: {body}");
-    }
 }
 
 /// server.connect with a never-created code: 404 per the round-7 brief.
@@ -3094,87 +3091,79 @@ fn pairing_browser_redeem_wire_flow() {
     // Leg 1: POST /api/pair (Basic) -> code + expires_in 300.
     let code = create_code("browser");
 
-    // Leg 2: browser redeem -> 302, Location: /, exact Set-Cookie, empty body.
+    // Leg 2: browser navigation -> 302 to the web app fragment, no code
+    // consumption, cache-control no-store, no Set-Cookie.
     let connect_path = format!("/auth/connect/{code}");
-    let (status, headers, body) = pairing_http_request("GET", port, &connect_path, None, "text/html", &[]);
-    assert_eq!(
-        status, 302,
-        "browser GET {connect_path} must be 302, headers: {headers} body: {body}"
-    );
-    assert_eq!(
-        header_value(&headers, "location").as_deref(),
-        Some("/"),
-        "browser redeem Location must be /; headers: {headers}"
-    );
-    assert_eq!(body, "", "browser redeem 302 body must be empty; headers: {headers}");
-    let set_cookie =
-        header_value(&headers, "set-cookie").unwrap_or_else(|| panic!("browser redeem must send Set-Cookie; headers: {headers}"));
-    let cookie_pair = set_cookie.split(';').next().unwrap_or("").to_owned();
-    let (cookie_name, browser_token) = match cookie_pair.split_once('=') {
-        Some((name, value)) => (name.to_owned(), value.to_owned()),
-        None => panic!("Set-Cookie first pair must be name=value: {set_cookie:?}"),
-    };
-    assert_eq!(
-        cookie_name,
-        format!("opencode_session_{port}"),
-        "session cookie name carries the port"
-    );
-    assert!(!browser_token.is_empty(), "session cookie token must be non-empty: {set_cookie:?}");
-    assert_eq!(
-        set_cookie,
-        format!("opencode_session_{port}={browser_token}; Max-Age=34560000; Path=/; HttpOnly; SameSite=Lax"),
-        "Set-Cookie exact wire shape (attribute order per r20 upstream serializeCookie)"
-    );
+    let expected_location = format!("/#pair={code}");
+    for attempt in ["first", "second"] {
+        let (status, headers, body) = pairing_http_request("GET", port, &connect_path, None, "text/html", &[]);
+        assert_eq!(
+            status, 302,
+            "browser GET {connect_path} ({attempt}) must be 302, headers: {headers} body: {body}"
+        );
+        assert_eq!(
+            header_value(&headers, "location").as_deref(),
+            Some(expected_location.as_str()),
+            "browser redirect Location ({attempt}); headers: {headers}"
+        );
+        assert_eq!(
+            header_value(&headers, "cache-control").as_deref(),
+            Some("no-store"),
+            "browser redirect cache-control ({attempt}); headers: {headers}"
+        );
+        assert_eq!(
+            header_value(&headers, "set-cookie"),
+            None,
+            "browser redirect must not set cookies ({attempt}); headers: {headers}"
+        );
+        assert_eq!(body, "", "browser redirect empty body ({attempt}); headers: {headers}");
+    }
 
-    // Leg 3: cookie auth on /api/info.
-    let cookie_header = format!("Cookie: {cookie_name}={browser_token}");
+    // Leg 3: the web app redeems the same code explicitly with JSON accept
+    // -> 200 bare {token}; Basic token auth works; legacy cookies never do.
+    let (status, _headers, body) = pairing_http_request("GET", port, &connect_path, None, "application/json", &[]);
+    assert_eq!(status, 200, "JSON redeem GET {connect_path} body: {body}");
+    let browser_token = extract_string_field(&body, "token");
+    assert!(!browser_token.is_empty(), "JSON redeem token non-empty: {body}");
+    assert_eq!(
+        body,
+        format!(r#"{{"token":"{browser_token}"}}"#),
+        "JSON redeem body is bare PairingSession"
+    );
+    let basic_token = pairing_basic_auth_header(&browser_token);
+    let (status, _headers, body) = pairing_http_request("GET", port, "/api/info", None, "application/json", &[basic_token.as_str()]);
+    assert_eq!(status, 200, "GET /api/info with Basic session token body: {body}");
+
+    let cookie_header = format!("Cookie: opencode_session_{port}={browser_token}");
     let (status, _headers, body) = pairing_http_request("GET", port, "/api/info", None, "application/json", &[cookie_header.as_str()]);
-    assert_eq!(status, 200, "GET /api/info with session cookie body: {body}");
-
-    let same_origin = format!("Origin: http://{HOST}:{port}");
-    let (status, _headers, body) = pairing_http_request(
-        "GET",
-        port,
-        "/api/info",
-        None,
-        "application/json",
-        &[cookie_header.as_str(), same_origin.as_str()],
+    assert_eq!(status, 401, "legacy session cookie must be rejected: {body}");
+    assert_eq!(
+        extract_string_field(&body, "_tag"),
+        "UnauthorizedError",
+        "legacy cookie UnauthorizedError: {body}"
     );
-    assert_eq!(status, 200, "GET /api/info with cookie + same-host Origin body: {body}");
 
-    let (status, _headers, body) = pairing_http_request(
-        "GET",
-        port,
-        "/api/info",
-        None,
-        "application/json",
-        &[cookie_header.as_str(), "Origin: http://127.0.0.1:1"],
-    );
-    assert_eq!(status, 401, "GET /api/info with cookie + foreign Origin must be 401 body: {body}");
-
-    let mut tampered_token = browser_token.clone();
-    let last = tampered_token.pop().expect("browser token non-empty (asserted above)");
-    tampered_token.push(if last == 'A' { 'B' } else { 'A' });
-    let tampered_cookie = format!("Cookie: {cookie_name}={tampered_token}");
-    let (status, _headers, body) = pairing_http_request("GET", port, "/api/info", None, "application/json", &[tampered_cookie.as_str()]);
-    assert_eq!(status, 401, "GET /api/info with tampered cookie must be 401 body: {body}");
-
-    // Leg 4a: code reuse (browser) -> 401 text/plain naming `opencode pair`.
-    let (status, headers, body) = pairing_http_request("GET", port, &connect_path, None, "text/html", &[]);
-    assert_eq!(status, 401, "reused code GET {connect_path} (browser) body: {body}");
+    // Leg 4: JSON reuse of a consumed code -> 401 UnauthorizedError.
+    let (status, headers, body) = pairing_http_request("GET", port, &connect_path, None, "application/json", &[]);
+    assert_eq!(status, 401, "reused code JSON GET {connect_path} body: {body}");
     let content_type = header_value(&headers, "content-type").unwrap_or_default();
     assert!(
-        content_type.starts_with("text/plain"),
-        "reused code browser content-type must be text/plain, got {content_type:?}; headers: {headers}"
+        content_type.starts_with("application/json"),
+        "reused code API content-type must be application/json, got {content_type:?}; headers: {headers}"
     );
     assert_eq!(
-        body, "This pairing link expired or was already used. Run `opencode pair` to get a new one.",
-        "reused code browser body"
+        extract_string_field(&body, "_tag"),
+        "UnauthorizedError",
+        "reused code API _tag: {body}"
+    );
+    assert_eq!(
+        extract_string_field(&body, "message"),
+        "Pairing link expired or already used",
+        "reused code API message: {body}"
     );
 
-    // Leg 4b: API clients redeem a fresh code -> 200 JSON {token}, and
-    // the token works as the Basic password. Cover both non-browser
-    // Accept shapes named in the brief.
+    // API clients redeem a fresh code -> 200 JSON {token}, and the token
+    // works as the Basic password. Cover both non-browser Accept shapes.
     for accept in ["application/json", "*/*"] {
         let api_code = create_code(accept);
         let api_path = format!("/auth/connect/{api_code}");
@@ -3198,17 +3187,17 @@ fn pairing_browser_redeem_wire_flow() {
         );
     }
 
-    // Leg 5: unknown code — browser gets plaintext, API gets the JSON
-    // UnauthorizedError shape.
+    // Leg 5: unknown code — browser navigations still redirect (without
+    // consuming); API clients get UnauthorizedError.
     let unknown_path = "/auth/connect/nope-unknown-code-round33";
     let (status, headers, body) = pairing_http_request("GET", port, unknown_path, None, "text/html", &[]);
-    assert_eq!(status, 401, "unknown code GET {unknown_path} (browser) body: {body}");
-    let content_type = header_value(&headers, "content-type").unwrap_or_default();
-    assert!(
-        content_type.starts_with("text/plain"),
-        "unknown code browser content-type must be text/plain, got {content_type:?}; headers: {headers}"
+    assert_eq!(status, 302, "unknown code browser GET {unknown_path} body: {body}");
+    assert_eq!(
+        header_value(&headers, "location").as_deref(),
+        Some("/#pair=nope-unknown-code-round33"),
+        "unknown code browser redirect Location: {headers}"
     );
-    assert_contains(&body, "`opencode pair`", "unknown code browser body names `opencode pair`");
+    assert_eq!(header_value(&headers, "set-cookie"), None, "unknown browser no cookie");
 
     let (status, headers, body) = pairing_http_request("GET", port, unknown_path, None, "application/json", &[]);
     assert_eq!(status, 401, "unknown code GET {unknown_path} (API) body: {body}");

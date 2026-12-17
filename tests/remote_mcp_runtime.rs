@@ -1438,7 +1438,7 @@ fn remote_mcp_content_catalog_read_prompt_skills_apps_and_tools() {
     ];
     let provider = start_mock_provider(responses);
     let mut config = provider_config(&provider.base_url);
-    config["experimental"] = json!({"mcp_apps": true, "mcp_skills": true});
+    config["experimental"] = json!({"mcp_apps": true});
     config["mcp"] = json!({
         "servers": {
             "remote": {
@@ -1622,7 +1622,7 @@ fn remote_mcp_content_feature_gating_errors_and_timeouts() {
         state.tools = vec![json!({"name": "echo", "inputSchema": {"type": "object"}})];
     });
     let config = json!({
-        "experimental": {"mcp_apps": false, "mcp_skills": false},
+        "experimental": {"mcp_apps": false},
         "mcp": {"servers": {
             "gated": {
                 "type": "remote",
@@ -1637,7 +1637,7 @@ fn remote_mcp_content_feature_gating_errors_and_timeouts() {
     assert!(body.contains("test://only"), "body={body}");
     let (status, body) = http_get(server.port, "/api/skill");
     assert_eq!(status, 200, "skill list body: {body}");
-    assert!(!body.contains("mcp:gated:"), "mcp_skills false gates skills: {body}");
+    assert!(!body.contains("mcp:gated:"), "resources-only server exposes no remote skills: {body}");
     let requests = gated.requests();
     assert!(
         requests_with_method(&requests, "tools/list").is_empty(),
@@ -1673,7 +1673,7 @@ fn remote_mcp_content_feature_gating_errors_and_timeouts() {
         state.read_delay_ms = 500;
     });
     let config = json!({
-        "experimental": {"mcp_apps": true, "mcp_skills": true},
+        "experimental": {"mcp_apps": true},
         "mcp": {"servers": {
             "failing": {
                 "type": "remote",

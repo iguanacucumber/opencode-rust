@@ -1423,26 +1423,31 @@ fn flag_channel_endpoint_defaults_dev_latest_unknown_unset_and_all() {
             "dev",
             Some("dev"),
             "",
-            r#"{"full_codemode":true,"mcp_apps":true,"env_secrets":false}"#,
+            r#"{"full_codemode":true,"mcp_apps":true,"env_secrets":false,"sidebar_multi_select":true,"no_project":true}"#,
         ),
         (
             "latest",
             Some("latest"),
             "",
-            r#"{"full_codemode":false,"mcp_apps":false,"env_secrets":false}"#,
+            r#"{"full_codemode":false,"mcp_apps":false,"env_secrets":false,"sidebar_multi_select":false,"no_project":false}"#,
         ),
         (
             "unknown",
             Some("unknown"),
             "",
-            r#"{"full_codemode":false,"mcp_apps":false,"env_secrets":false}"#,
+            r#"{"full_codemode":false,"mcp_apps":false,"env_secrets":false,"sidebar_multi_select":false,"no_project":false}"#,
         ),
-        ("unset", None, "", r#"{"full_codemode":true,"mcp_apps":true,"env_secrets":false}"#),
+        (
+            "unset",
+            None,
+            "",
+            r#"{"full_codemode":true,"mcp_apps":true,"env_secrets":false,"sidebar_multi_select":true,"no_project":true}"#,
+        ),
         (
             "latest+all",
             Some("latest"),
             "all",
-            r#"{"full_codemode":true,"mcp_apps":true,"env_secrets":false}"#,
+            r#"{"full_codemode":true,"mcp_apps":true,"env_secrets":false,"sidebar_multi_select":true,"no_project":true}"#,
         ),
     ] {
         let root = temp_root("flagchannel");

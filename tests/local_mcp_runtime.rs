@@ -1010,7 +1010,7 @@ fn local_mcp_content_resources_prompts_skills_apps_and_prompt_loop() {
     ];
     let mock = start_mock_provider(responses);
     let mut config = provider_config(&mock.base_url);
-    config["experimental"] = json!({"mcp_apps": true, "mcp_skills": true});
+    config["experimental"] = json!({"mcp_apps": true});
     config["mcp"] = json!({
         "servers": {
             "devserver": {
@@ -1235,7 +1235,7 @@ fn local_mcp_content_feature_gating_errors_timeouts_and_apps_gate() {
     let script_name = format!("content-mcp-{suffix}.py");
     let events_name = format!("content-events-{suffix}.jsonl");
     let config = json!({
-        "experimental": {"mcp_apps": false, "mcp_skills": false},
+        "experimental": {"mcp_apps": false},
         "mcp": {"servers": {
             "resonly": {
                 "type": "local",
@@ -1265,7 +1265,7 @@ fn local_mcp_content_feature_gating_errors_timeouts_and_apps_gate() {
         skills["data"]
             .as_array()
             .is_some_and(|items| !items.iter().any(|s| s["id"].as_str().unwrap_or("").starts_with("mcp:"))),
-        "mcp_skills false gates prompt skills: {body}"
+        "resources-only server exposes no prompt skills: {body}"
     );
     let events = read_events(&events_path);
     assert!(
@@ -1326,7 +1326,7 @@ fn local_mcp_content_read_errors_and_timeout_surface_for_apps() {
     let script_name = format!("content-mcp-{suffix}.py");
     let events_name = format!("content-events-{suffix}.jsonl");
     let config = json!({
-        "experimental": {"mcp_apps": true, "mcp_skills": true},
+        "experimental": {"mcp_apps": true},
         "mcp": {"servers": {
             "devserver": {
                 "type": "local",
@@ -1411,7 +1411,7 @@ fn local_mcp_skill_permission_approval_uses_versioned_resource_and_save() {
     ];
     let mock = start_mock_provider(responses);
     let mut config = provider_config(&mock.base_url);
-    config["experimental"] = json!({"mcp_apps": false, "mcp_skills": true});
+    config["experimental"] = json!({"mcp_apps": false});
     config["policies"] = json!([
         {"action": "experimental.tool.auto", "resource": "skill:*@sha256:*", "effect": "deny"}
     ]);

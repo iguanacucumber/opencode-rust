@@ -2433,6 +2433,426 @@ pub(crate) async fn create_automation_internal(
     Ok(entry)
 }
 
+/// Validate and authorize a new action definition for an update, mirroring
+/// create's checks against the existing owner session and directory.
+async fn resolve_updated_action(
+    engine: &crate::session::Engine,
+    owner_info: Option<&Value>,
+    directory: &str,
+    session_id: Option<&str>,
+    action: &Value,
+) -> Result<(String, Value), AutomationCreateError> {
+    let Some(action_obj) = action.as_object() else {
+        return Err(AutomationCreateError::Invalid(
+            "action is required and must be an object".to_string(),
+        ));
+    };
+    let Some(atype) = action_obj.get("type").and_then(Value::as_str) else {
+        return Err(AutomationCreateError::Invalid("action.type is required".to_string()));
+    };
+    if !matches!(atype, "prompt" | "code" | "shell") {
+        return Err(AutomationCreateError::Invalid(format!("Unknown action type: {atype}")));
+    }
+    let atype = atype.to_owned();
+    if atype == "prompt" {
+        if action_obj.get("prompt").and_then(Value::as_str).is_none_or(|p| p.is_empty()) {
+            return Err(AutomationCreateError::Invalid(
+                "prompt is required and must be a non-empty string".to_string(),
+            ));
+        }
+        if let Some(to) = action_obj.get("to") {
+            let Some(to_obj) = to.as_object() else {
+                return Err(AutomationCreateError::Invalid("action.to must be an object".to_string()));
+            };
+            let has_session = to_obj.contains_key("session") && !to_obj["session"].is_null();
+            let has_subagent = to_obj.contains_key("subagent") && !to_obj["subagent"].is_null();
+            if has_session && has_subagent {
+                return Err(AutomationCreateError::Invalid(
+                    "action.to must name either a session or a subagent, not both".to_string(),
+                ));
+            }
+            if !has_session && !has_subagent {
+                return Err(AutomationCreateError::Invalid(
+                    "action.to must name a session or a subagent".to_string(),
+                ));
+            }
+            if let Some(model) = to_obj.get("model") {
+                let valid = match model.as_str() {
+                    Some(m) => {
+                        let (base, variant) = split_model_variant(m);
+                        base.split_once('/')
+                            .is_some_and(|(p, mid)| !p.is_empty() && !mid.is_empty() && !p.contains('#'))
+                            && variant.is_none_or(|v| !v.is_empty())
+                    }
+                    None => false,
+                };
+                if !valid {
+                    return Err(AutomationCreateError::Invalid(
+                        "action.to.model must be \"providerID/modelID[#variant]\"".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    if atype == "code" && action_obj.get("code").and_then(Value::as_str).is_none_or(|c| c.is_empty()) {
+        return Err(AutomationCreateError::Invalid(
+            "code is required and must be a non-empty string".to_string(),
+        ));
+    }
+    if atype == "shell" && action_obj.get("command").and_then(Value::as_str).is_none_or(|c| c.is_empty()) {
+        return Err(AutomationCreateError::Invalid(
+            "command is required and must be a non-empty string".to_string(),
+        ));
+    }
+
+    let stored = match atype.as_str() {
+        "prompt" => {
+            let prompt_text = action_obj.get("prompt").and_then(Value::as_str).unwrap_or("").to_owned();
+            let to: Value = match action_obj.get("to") {
+                Some(to_v) => {
+                    if let Some(sess) = to_v.get("session").and_then(Value::as_str) {
+                        if session_lookup(engine, sess).is_none() {
+                            return Err(AutomationCreateError::SessionNotFound(sess.to_owned()));
+                        }
+                        json!({"session": sess})
+                    } else if let Some(sub) = to_v.get("subagent").and_then(Value::as_str) {
+                        validate_subagent_target(directory, owner_info, sub, to_v.get("model").and_then(Value::as_str))
+                            .map_err(AutomationCreateError::Invalid)?;
+                        let mut obj = json!({"subagent": sub});
+                        if let Some(m) = to_v.get("model")
+                            && let Some(o) = obj.as_object_mut()
+                        {
+                            o.insert("model".to_string(), m.clone());
+                        }
+                        obj
+                    } else {
+                        return Err(AutomationCreateError::Invalid(
+                            "action.to must name a session or a subagent".to_string(),
+                        ));
+                    }
+                }
+                None => match session_id {
+                    Some(sid) => json!({"session": sid}),
+                    None => {
+                        return Err(AutomationCreateError::Invalid(
+                            "A prompt action needs `to` when there is no session".to_string(),
+                        ));
+                    }
+                },
+            };
+            json!({"type": "prompt", "prompt": prompt_text, "to": to})
+        }
+        "shell" => {
+            let Some(owner) = owner_info else {
+                return Err(AutomationCreateError::Invalid("A shell action needs a session".to_string()));
+            };
+            let command = action_obj.get("command").and_then(Value::as_str).unwrap_or("");
+            let owner_dir = session_directory(owner).unwrap_or_else(|| directory.to_string());
+            let program = crate::routes_misc::default_ordinary_shell();
+            let target = crate::shell_parse::resolve_shell_cwd(&owner_dir, None);
+            let project_root = crate::routes_misc::git_toplevel(&owner_dir);
+            let base_policy = automation_session_policy(Some(owner), &owner_dir);
+            let check_request = |action: &str, resources: &[String]| -> Result<(), AutomationCreateError> {
+                if resources.is_empty() {
+                    return Ok(());
+                }
+                let base_effect = crate::permission_policy::evaluate_all(&base_policy, action, resources);
+                let legacy = permission_effect_for_session(Some(owner), &owner_dir, action, &resources[0]);
+                let denied = matches!(base_effect.as_str(), "deny" | "ask") || matches!(legacy.as_deref(), Some("deny" | "ask"));
+                if denied {
+                    return Err(AutomationCreateError::Forbidden(format!("Permission denied: {action}")));
+                }
+                Ok(())
+            };
+            match crate::shell_parse::permission_requests(command, &program, &target, &owner_dir, project_root.as_deref(), true) {
+                crate::shell_parse::ShellPermissionOutcome::Opaque { reason } => {
+                    if crate::permission_policy::has_deny(&base_policy, "shell") {
+                        return Err(AutomationCreateError::Forbidden(crate::shell_parse::unverifiable_message(&reason)));
+                    }
+                    check_request("external_directory", &["*".to_string()])?;
+                    check_request("shell", &[command.to_string()])?;
+                }
+                crate::shell_parse::ShellPermissionOutcome::Requests(requests) => {
+                    for request in requests {
+                        check_request(&request.action, &request.resources)?;
+                    }
+                }
+            }
+            json!({"type": "shell", "command": action_obj.get("command").cloned().unwrap_or(Value::Null)})
+        }
+        "code" => {
+            if owner_info.is_none() {
+                return Err(AutomationCreateError::Invalid("A code action needs a session".to_string()));
+            }
+            let code_text = action_obj.get("code").and_then(Value::as_str).unwrap_or("");
+            let tools = scan_code_tools(code_text);
+            const FORBIDDEN_TOOLS: [&str; 5] = [
+                "automation.create",
+                "automation.pause",
+                "automation.resume",
+                "automation.delete",
+                "opencode.session.move",
+            ];
+            if let Some(bad) = tools.iter().find(|t| FORBIDDEN_TOOLS.contains(&t.as_str())) {
+                return Err(AutomationCreateError::Invalid(format!(
+                    "Tool {bad} cannot be used inside an automation"
+                )));
+            }
+            let mut checked: Vec<String> = vec!["execute".to_string()];
+            checked.extend(tools.iter().cloned());
+            if code_text.contains("fetch") {
+                checked.push("webfetch".to_string());
+            }
+            if code_text.contains("Bun") {
+                checked.push("read".to_string());
+            }
+            for item in &checked {
+                if matches!(
+                    permission_effect_for_session(owner_info, directory, item, "*").as_deref(),
+                    Some("ask") | Some("deny")
+                ) {
+                    return Err(AutomationCreateError::Forbidden(format!("Permission denied for {item}")));
+                }
+            }
+            let mut obj = json!({"type": "code", "code": code_text});
+            if let Some(args) = action_obj.get("args")
+                && let Some(o) = obj.as_object_mut()
+            {
+                o.insert("args".to_string(), args.clone());
+            }
+            obj
+        }
+        _ => unreachable!(),
+    };
+    Ok((atype, stored))
+}
+
+pub(crate) async fn automation_update(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let parsed: Value = match serde_json::from_slice::<Value>(&body) {
+        Ok(value) if value.is_object() => value,
+        Ok(_) => return automation_invalid("request body must be a JSON object"),
+        Err(_) => return automation_invalid("request body is not valid JSON"),
+    };
+    let existing = match automation_find_visible(&id) {
+        Ok(entry) => entry,
+        Err(resp) => return resp,
+    };
+    let now = crate::types::now_ms();
+    let directory = existing.get("directory").and_then(Value::as_str).unwrap_or(&s.directory).to_owned();
+    let session_id = existing.get("sessionID").and_then(Value::as_str).map(str::to_owned);
+    let owner_info = session_id.as_deref().and_then(|sid| session_lookup(&s.engine, sid));
+    let name = match parsed.get("name") {
+        None => existing.get("name").and_then(Value::as_str).unwrap_or("").to_owned(),
+        Some(Value::String(name)) if !name.is_empty() => name.clone(),
+        Some(_) => return automation_invalid("name is required and must be a non-empty string"),
+    };
+    let current_trigger = existing.get("trigger").cloned().unwrap_or_else(|| json!({}));
+    let current_action = existing.get("action").cloned().unwrap_or_else(|| json!({}));
+    let current_ttype = current_trigger.get("type").and_then(Value::as_str).unwrap_or("").to_owned();
+    let current_atype = current_action.get("type").and_then(Value::as_str).unwrap_or("").to_owned();
+
+    let (atype, action) = match parsed.get("action") {
+        Some(action_input) => {
+            // Updating an existing event watch's action still needs the
+            // authorizing tool invocation upstream.
+            if current_ttype == "event" && action_input != &current_action {
+                return automation_invalid("Create or update an event automation from a tool call in a local session");
+            }
+            match resolve_updated_action(&s.engine, owner_info.as_ref(), &directory, session_id.as_deref(), action_input).await {
+                Ok(value) => value,
+                Err(error) => return error.into_response(),
+            }
+        }
+        None => (current_atype.clone(), current_action.clone()),
+    };
+
+    let mut trigger_changed = false;
+    let mut trigger_next_due: Option<i64> = None;
+    let trigger = match parsed.get("trigger") {
+        Some(trigger_input) => {
+            let Some(trigger_obj) = trigger_input.as_object() else {
+                return automation_invalid("trigger is required and must be an object");
+            };
+            let Some(ttype) = trigger_obj.get("type").and_then(Value::as_str) else {
+                return automation_invalid("trigger.type is required");
+            };
+            if !matches!(ttype, "at" | "every" | "cron" | "event") {
+                return automation_invalid(&format!("Unknown trigger type: {ttype}"));
+            }
+            trigger_changed = trigger_input != &current_trigger;
+            if ttype == "event" {
+                if trigger_obj.get("server").and_then(Value::as_str).is_none() || trigger_obj.get("event").and_then(Value::as_str).is_none()
+                {
+                    return automation_invalid("event trigger requires server and event");
+                }
+                if trigger_changed || current_ttype != "event" {
+                    return automation_invalid("Create or update an event automation from a tool call in a local session");
+                }
+                trigger_input.clone()
+            } else {
+                let next_due = match ttype {
+                    "at" => {
+                        let at = trigger_obj.get("at").and_then(Value::as_str).unwrap_or("");
+                        let Some(ts) = parse_time_ms(at, now) else {
+                            return automation_invalid(&format!("Invalid time: {at}"));
+                        };
+                        if ts <= now {
+                            return automation_invalid(&format!("Time is in the past: {at}"));
+                        }
+                        Some(ts)
+                    }
+                    "every" => {
+                        let every = trigger_obj.get("every").and_then(Value::as_str).unwrap_or("");
+                        let Some(ms) = parse_duration_ms(every) else {
+                            return automation_invalid(&format!("Invalid duration: {every}"));
+                        };
+                        if ms <= 0 {
+                            return automation_invalid(&format!("Duration must be positive: {every}"));
+                        }
+                        let minimum = if atype == "code" { 15_000 } else { 60_000 };
+                        if ms < minimum {
+                            return automation_invalid(if atype == "code" {
+                                "every must be at least 15 seconds"
+                            } else {
+                                "every must be at least 1 minute"
+                            });
+                        }
+                        Some(now + ms)
+                    }
+                    "cron" => {
+                        let cron = trigger_obj.get("cron").and_then(Value::as_str).unwrap_or("");
+                        match cron_next(cron, now) {
+                            Some(ts) => Some(ts),
+                            None => return automation_invalid("Invalid cron expression"),
+                        }
+                    }
+                    _ => None,
+                };
+                if trigger_changed {
+                    trigger_next_due = next_due;
+                }
+                trigger_input.clone()
+            }
+        }
+        None => current_trigger.clone(),
+    };
+    let next_due = trigger_next_due;
+    let mut expires_change: Option<Option<i64>> = None;
+    match parsed.get("expires") {
+        None => {}
+        Some(Value::Bool(false)) => expires_change = Some(None),
+        Some(Value::String(expires)) => match parse_time_ms(&expires, now) {
+            Some(ts) => expires_change = Some(Some(ts)),
+            None => return automation_invalid(&format!("Invalid time: {expires}")),
+        },
+        Some(_) => return automation_invalid("expires must be a string or false"),
+    }
+    let effective_expires = match expires_change {
+        Some(value) => value,
+        None => existing.get("expires").and_then(Value::as_i64),
+    };
+    if let Some(expires_at) = effective_expires {
+        let first = if trigger_changed {
+            next_due.or_else(|| existing.get("nextDueAt").and_then(Value::as_i64))
+        } else {
+            existing.get("nextDueAt").and_then(Value::as_i64).or(next_due)
+        };
+        if first.unwrap_or(now) > expires_at {
+            return automation_invalid("The automation expires before it first runs");
+        }
+    }
+    let mut timeout_change: Option<Option<String>> = None;
+    match parsed.get("timeout") {
+        None => {}
+        Some(Value::Bool(false)) => timeout_change = Some(None),
+        Some(Value::String(timeout)) => {
+            if atype == "prompt" {
+                return automation_invalid("timeout is only allowed for code and shell actions");
+            }
+            match parse_duration_ms(&timeout) {
+                Some(ms) if ms > 0 => timeout_change = Some(Some(timeout.clone())),
+                _ => {
+                    return automation_invalid(&format!(
+                        "Invalid timeout: {timeout}. Use a positive duration like \"10 minutes\", or omit for no limit."
+                    ));
+                }
+            }
+        }
+        Some(_) => {
+            return automation_invalid("Invalid timeout. Use a positive duration like \"10 minutes\", or omit for no limit.");
+        }
+    }
+    let state_change = parsed.get("state").cloned();
+    if trigger_changed && current_ttype == "event" {
+        abort_automation_watch(&id);
+    }
+    let mut new_status = existing.get("status").and_then(Value::as_str).unwrap_or("active").to_owned();
+    if trigger_changed && new_status == "done" {
+        new_status = "active".to_owned();
+    }
+    automation_store_update(&id, |obj| {
+        obj.insert("name".to_string(), json!(name));
+        obj.insert("trigger".to_string(), trigger.clone());
+        obj.insert("action".to_string(), action.clone());
+        if trigger_changed {
+            obj.insert("status".to_string(), json!(new_status));
+            match next_due {
+                Some(due) => {
+                    obj.insert("nextDueAt".to_string(), json!(due));
+                }
+                None => {
+                    obj.remove("nextDueAt");
+                }
+            }
+            if trigger.get("type").and_then(Value::as_str) != Some("event") {
+                obj.remove("_eventPosition");
+            }
+        }
+        match expires_change {
+            Some(Some(expires_at)) => {
+                obj.insert("expires".to_string(), json!(expires_at));
+            }
+            Some(None) => {
+                obj.remove("expires");
+            }
+            None => {}
+        }
+        match timeout_change {
+            Some(Some(timeout)) => {
+                obj.insert("timeout".to_string(), json!(timeout));
+            }
+            Some(None) => {
+                obj.remove("timeout");
+            }
+            None => {}
+        }
+        match state_change {
+            Some(Value::Null) => {
+                obj.remove("state");
+            }
+            Some(state) => {
+                obj.insert("state".to_string(), state);
+            }
+            None => {}
+        }
+        obj.remove("_failures");
+        let created = obj
+            .get("time")
+            .and_then(|time| time.get("created"))
+            .cloned()
+            .unwrap_or_else(|| json!(now));
+        obj.insert("time".to_string(), json!({"created": created, "updated": now}));
+    });
+    persist_automation_by_id(&s.engine.db, &id);
+    reconcile_automation_event_watches(&s).await;
+    let updated = find_automation(&id).unwrap_or(existing);
+    Json(json!({"data": automation_info(&updated)})).into_response()
+}
+
 pub(crate) async fn automation_create(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
