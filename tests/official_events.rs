@@ -3077,6 +3077,156 @@ fn video_generate_lifecycle_and_blob_range() {
 }
 
 /// ACTIVE Round 3 (expected red until routes_misc lands; notes B3).
+/// Upstream `video-restart.test.ts`: a running video job persisted before a
+/// restart resumes polling on the next boot, saves its output into the
+/// requested file, and delivers the synthetic background-result notice to
+/// the owning session inbox without resubmitting the provider job.
+fn spawn_restart_video_server(
+    db_path: &std::path::Path,
+    directory: &std::path::Path,
+    cache_home: &std::path::Path,
+    port: u16,
+    envs: &[(&str, &str)],
+) -> Child {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_opencode-rust"));
+    cmd.env("OPENCODE_RUST_PORT", port.to_string())
+        .env("OPENCODE_RUST_HOST", HOST)
+        .env("OPENCODE_RUST_DB", db_path)
+        .env("OPENCODE_RUST_DIRECTORY", directory)
+        .env("XDG_CACHE_HOME", cache_home)
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("XAI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("OPENCODE_API_KEY")
+        .env_remove("OPENCODE_GO_API_KEY")
+        .env_remove("OPENROUTER_BASE_URL")
+        .env_remove("OPENCODE_RUST_MEDIA_BLOB");
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn restart video server");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("restart video server exited early: {status}");
+        }
+        if let Ok(resp) = try_request(port, "GET", "/api/info", None, &[]) {
+            if resp.status == 200 {
+                return child;
+            }
+        }
+        assert!(Instant::now() < deadline, "restart video server did not become ready");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+#[test]
+fn video_restart_resumes_job_saves_output_and_notifies_session() {
+    const FIXTURE: &[u8] = b"0123456789abcdefghij";
+    let mock = spawn_fake_video_server();
+    let suffix = unique_suffix();
+    let root = std::env::temp_dir().join(format!("opencode-rust-video-restart-{suffix}"));
+    let project = root.join("project");
+    let output_dir = root.join("output");
+    let cache_home = root.join("cache");
+    std::fs::create_dir_all(&project).expect("project dir");
+    std::fs::create_dir_all(&output_dir).expect("output dir");
+    std::fs::create_dir_all(&cache_home).expect("cache dir");
+    let db_path = root.join("opencode.db");
+    let output_file = output_dir.join("restored.mp4");
+    let envs = [
+        ("OPENROUTER_BASE_URL", mock.base_url.as_str()),
+        ("OPENROUTER_API_KEY", "test-key"),
+    ];
+
+    let first_port = free_port();
+    let mut first = spawn_restart_video_server(&db_path, &project, &cache_home, first_port, &envs);
+    let session_id = create_session(first_port);
+    let started = post_json(
+        first_port,
+        "/api/experimental/generate/video",
+        &format!(
+            "{{\"model\":{{\"providerID\":\"openrouter\",\"id\":\"test/video\"}},\"prompt\":\"a cat\",\"sessionID\":\"{session_id}\",\"path\":\"{}\"}}",
+            output_file.display()
+        ),
+    );
+    assert_eq!(started.status, 200, "video create before restart body: {}", started.body);
+    let job_id = field_str(&started.body, "\"id\":\"");
+    assert!(job_id.starts_with("video_"), "video id prefix: {job_id}");
+    // Kill before the 2s poll interval fires: only POST /videos happened.
+    let _ = first.kill();
+    let _ = first.wait();
+    assert_eq!(mock.requests().len(), 1, "first server only submitted the job");
+
+    let second_port = free_port();
+    let mut second = spawn_restart_video_server(&db_path, &project, &cache_home, second_port, &envs);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let file_ready = std::fs::read(&output_file).ok().as_deref() == Some(FIXTURE);
+        let inbox_ready = try_request(second_port, "GET", &format!("/api/session/{session_id}/inbox"), None, &[])
+            .is_ok_and(|resp| resp.status == 200 && resp.body.contains(&job_id));
+        if file_ready && inbox_ready {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "restarted server did not save output and notify session (requests: {:?})",
+            mock.requests()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    assert_eq!(std::fs::read(&output_file).expect("saved video bytes"), FIXTURE);
+    let inbox_resp = http_request(second_port, "GET", &format!("/api/session/{session_id}/inbox"), None);
+    assert_eq!(inbox_resp.status, 200, "inbox after restart body: {}", inbox_resp.body);
+    let inbox: serde_json::Value = serde_json::from_str(&inbox_resp.body).expect("inbox json");
+    let notice = inbox["data"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item.pointer("/payload/metadata/jobID") == Some(&serde_json::json!(job_id)))
+        })
+        .unwrap_or_else(|| panic!("video restart notice missing: {}", inbox_resp.body));
+    assert_eq!(notice["type"], "synthetic", "notice type: {notice}");
+    assert_eq!(notice["payload"]["description"], "Video generation", "notice description: {notice}");
+    let expected_text = format!(
+        "<background-result kind=\"video\" id=\"{job_id}\" state=\"completed\">\nVideo request finished. Saved video: {}.\n</background-result>",
+        output_file.display()
+    );
+    assert_eq!(notice["payload"]["text"], expected_text, "notice text: {notice}");
+    assert_eq!(
+        notice["payload"]["metadata"],
+        serde_json::json!({
+            "source": "generate_video",
+            "jobID": job_id,
+            "state": "completed",
+            "path": output_file.display().to_string(),
+        }),
+        "notice metadata: {notice}"
+    );
+    let video = http_request(second_port, "GET", &format!("/api/experimental/generate/video/{job_id}"), None);
+    assert_eq!(video.status, 200, "restarted video get body: {}", video.body);
+    assert_contains(&video.body, "\"status\":\"completed\"", "restarted video completed");
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3, "provider calls across restart: {requests:?}");
+    assert!(requests[0].starts_with("POST /videos"), "first call submits once: {}", requests[0]);
+    assert!(requests[1].starts_with("GET /poll"), "resumed call polls: {}", requests[1]);
+    assert!(requests[2].starts_with("GET /content"), "resumed call downloads: {}", requests[2]);
+
+    let _ = second.kill();
+    let _ = second.wait();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Upstream `video-generate.test.ts` L142-143: POST blob with an
 /// unknown `sessionID` -> 404 before storing (tag/fields derived from
 /// protocol `SessionNotFoundError` via handlers/session-error.ts).
