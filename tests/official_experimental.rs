@@ -874,10 +874,41 @@ fn automation_create_run() {
     assert_eq!(status, 400, "automation list relative directory body: {body}");
     assert_contains(&body, "\"InvalidRequestError\"", "automation list relative tag");
 
-    // Get, pause, resume, manual run, delete, then get is 404.
+    // Get, update (PATCH), pause, resume, manual run, delete, then get is 404.
     let (status, body) = http_request("GET", server.port, &format!("/api/experimental/automation/{created_id}"), None);
     assert_eq!(status, 200, "automation get body: {body}");
     assert_contains(&body, &created_id, "automation get id");
+
+    let (status, body) = http_request(
+        "PATCH",
+        server.port,
+        &format!("/api/experimental/automation/{created_id}"),
+        Some(r#"{"trigger":{"type":"every","every":"2 hours"},"state":{"seen":1}}"#),
+    );
+    assert_eq!(status, 200, "automation update body: {body}");
+    assert_contains(&body, &created_id, "automation update keeps id");
+    assert_contains(&body, "\"name\":\"build\"", "automation update keeps name");
+    assert_contains(&body, "\"every\":\"2 hours\"", "automation update trigger");
+    assert_contains(&body, "\"runCount\":0", "automation update keeps runCount");
+    assert_contains(&body, "\"state\":{\"seen\":1}", "automation update state");
+    assert_contains(&body, "\"expires\":", "automation update keeps omitted expires");
+    let (status, body) = http_request(
+        "PATCH",
+        server.port,
+        &format!("/api/experimental/automation/{created_id}"),
+        Some(r#"{"expires":false}"#),
+    );
+    assert_eq!(status, 200, "automation update expire false body: {body}");
+    assert!(!body.contains("\"expires\":"), "automation update false removes expires: {body}");
+    let (status, body) = http_request(
+        "PATCH",
+        server.port,
+        &format!("/api/experimental/automation/{created_id}"),
+        Some(r#"{"trigger":{"type":"every","every":"soon"}}"#),
+    );
+    assert_eq!(status, 400, "automation update invalid trigger body: {body}");
+    assert_contains(&body, "\"InvalidRequestError\"", "automation update invalid trigger tag");
+
 
     let (status, body) = http_request(
         "POST",
@@ -3706,13 +3737,11 @@ fn serde_json_string(value: &str) -> String {
     out
 }
 
-/// Upstream `ServerAuth.issueSession/verifySession` parity: the fixed
-/// known token for password `"secret"` with `now=1700000000000` is
-/// `1734560000.42tuv47MVJQOmaTt47F5r9ARnpsGGCyWjVJe1ngW5js`. The
-/// port-scoped cookie authenticates `GET /api/info`; a same-host
-/// `Origin` is accepted, a different-origin cookie is 401, a tampered
-/// signature is 401, a cookie scoped to another port is 401, and the
-/// session token is also accepted in the Basic password position
+/// Upstream `ServerAuth.issueSession/verifySession` parity (2.6): the
+/// fixed known token for password `"secret"` with `now=1700000000000`
+/// is `1734560000.42tuv47MVJQOmaTt47F5r9ARnpsGGCyWjVJe1ngW5js`. Legacy
+/// `opencode_session_<port>` cookies are never accepted, while the
+/// signed session token is accepted in the Basic password position
 /// (`opencode:<token>`).
 #[test]
 fn session_cookie_hmac_auth_matches_upstream() {
@@ -3721,16 +3750,21 @@ fn session_cookie_hmac_auth_matches_upstream() {
     let server = start_server_with_password("secret");
     let cookie = format!("opencode_session_{}={TOKEN}", server.port);
 
-    let (status, body) = http_request_with_headers(server.port, "/api/info", &[("cookie", &cookie)]);
-    assert_eq!(status, 200, "session cookie /api/info body: {body}");
-
-    let same_origin = format!("http://127.0.0.1:{}", server.port);
-    let (status, body) = http_request_with_headers(server.port, "/api/info", &[("cookie", &cookie), ("origin", &same_origin)]);
-    assert_eq!(status, 200, "same-origin session cookie /api/info body: {body}");
-
-    let (status, body) = http_request_with_headers(server.port, "/api/info", &[("cookie", &cookie), ("origin", "http://127.0.0.1:1")]);
-    assert_eq!(status, 401, "cross-origin session cookie /api/info body: {body}");
-    assert_contains(&body, "\"UnauthorizedError\"", "cross-origin session cookie tag");
+    for (label, headers) in [
+        ("session cookie", vec![("cookie", cookie.as_str())]),
+        (
+            "same-origin session cookie",
+            vec![("cookie", cookie.as_str()), ("origin", "http://127.0.0.1:4096")],
+        ),
+        (
+            "cross-origin session cookie",
+            vec![("cookie", cookie.as_str()), ("origin", "http://127.0.0.1:1")],
+        ),
+    ] {
+        let (status, body) = http_request_with_headers(server.port, "/api/info", &headers);
+        assert_eq!(status, 401, "legacy {label} /api/info must be 401 body: {body}");
+        assert_contains(&body, "\"UnauthorizedError\"", "legacy cookie tag");
+    }
 
     let tampered = format!("{}x", &TOKEN[..TOKEN.len() - 1]);
     let tampered_cookie = format!("opencode_session_{}={tampered}", server.port);

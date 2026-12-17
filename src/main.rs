@@ -149,61 +149,73 @@ async fn pair_connect(State(s): State<AppState>, Path(code): Path<String>, heade
         return (StatusCode::FORBIDDEN, Json(pairing::pair_policy_denied_body())).into_response();
     }
     let browser = pairing::is_browser_navigation(headers.get("accept").and_then(|v| v.to_str().ok()));
-    match s.pairing.redeem(&code) {
-        Ok(session) => {
-            if !browser {
-                return Json(session).into_response();
-            }
-            // Upstream `ServerAuth.issueSession` yields no token when the
-            // server has no password, so the browser still gets 401 (the
-            // code is consumed either way).
-            let Some(password) = s.password.as_deref().filter(|pw| !pw.is_empty()) else {
-                return pair_connect_failed(true);
-            };
-            let token = pairing::issue_session(password, crate::types::now_ms());
-            let host = effective_host_from_headers(&headers);
-            pair_connect_redirect(&pairing::session_set_cookie(host.as_deref(), &token))
-        }
-        // Upstream maps every failed redeem (unknown, expired, or already
-        // used) to 401; browser navigations get a plain-text body, API
-        // clients the JSON `UnauthorizedError`.
-        Err(_) => pair_connect_failed(browser),
-    }
-}
-
-/// Failed `/auth/connect/{code}` response: upstream's plain-text 401 for
-/// browser navigations, JSON `UnauthorizedError` 401 otherwise.
-fn pair_connect_failed(browser: bool) -> axum::response::Response {
+    // Browser navigations redirect to the web app with the pairing code in
+    // the URL fragment without consuming the code or setting cookies. Rune
+    // Web redeems it via GET /auth/connect/:code with Accept:
+    // application/json and stores the token explicitly.
     if browser {
-        (
-            StatusCode::UNAUTHORIZED,
-            [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            pairing::BROWSER_CONNECT_FAILED_MESSAGE,
-        )
-            .into_response()
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(crate::types::err_body(
-                "UnauthorizedError",
-                pairing::API_CONNECT_FAILED_MESSAGE,
-                vec![],
-            )),
-        )
-            .into_response()
+        return pair_connect_redirect(&code);
     }
+    if s.pairing.consume(&code).is_err() {
+        return pair_connect_failed();
+    }
+    // Upstream `ServerAuth.issueSession` yields no token when the server has
+    // no password, so an API redeem fails 401 even though the code was consumed.
+    let Some(password) = s.password.as_deref().filter(|pw| !pw.is_empty()) else {
+        return pair_connect_failed();
+    };
+    let token = pairing::issue_session(password, crate::types::now_ms());
+    if token.is_empty() {
+        return pair_connect_failed();
+    }
+    Json(json!({"token": token})).into_response()
 }
 
-/// Successful pairing-link navigation: upstream `HttpServerResponse.redirect("/")`
-/// (302, `Location: /`) carrying the session cookie.
-fn pair_connect_redirect(cookie: &str) -> axum::response::Response {
+/// Failed non-browser `/auth/connect/{code}` response: upstream
+/// `UnauthorizedError` 401.
+fn pair_connect_failed() -> axum::response::Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(crate::types::err_body(
+            "UnauthorizedError",
+            pairing::API_CONNECT_FAILED_MESSAGE,
+            vec![],
+        )),
+    )
+        .into_response()
+}
+
+/// Upstream `encodeURIComponent` subset for the redirect fragment: leaves
+/// URI unreserved characters and `!'()*` alone, percent-encodes UTF-8 bytes
+/// with uppercase hex.
+fn encode_uri_component(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Successful pairing-link navigation: upstream
+/// `HttpServerResponse.redirect("/#pair=<encoded>")` (302, cache-control
+/// no-store, no cookie).
+fn pair_connect_redirect(code: &str) -> axum::response::Response {
     let mut response = StatusCode::FOUND.into_response();
+    response.headers_mut().insert(
+        axum::http::header::LOCATION,
+        axum::http::HeaderValue::from_str(&format!("/#pair={}", encode_uri_component(code)))
+            .unwrap_or_else(|_| axum::http::HeaderValue::from_static("/#pair=")),
+    );
     response
         .headers_mut()
-        .insert(axum::http::header::LOCATION, axum::http::HeaderValue::from_static("/"));
-    if let Ok(value) = axum::http::HeaderValue::from_str(cookie) {
-        response.headers_mut().insert(axum::http::header::SET_COOKIE, value);
-    }
+        .insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
     response
 }
 
@@ -2311,25 +2323,6 @@ fn is_websocket_upgrade(req: &axum::extract::Request) -> bool {
 /// address in production. Tests that spoof `HttpServerRequest.remoteAddress`
 /// forward `x-opencode-test-peer`, trusted only when
 /// `OPENCODE_RUST_TRUST_PEER_HEADER=1` (the harness sets it for that file).
-/// Request host for cookie/origin checks. The harness forwards the original
-/// `Host` in `x-opencode-test-host` because HTTP clients cannot set `Host` on
-/// the real forwarded request; trusted only under the same env as the peer
-/// header (`OPENCODE_RUST_TRUST_PEER_HEADER=1`, C-runner only).
-fn effective_host(req: &axum::extract::Request) -> Option<String> {
-    effective_host_from_headers(req.headers())
-}
-
-/// Header-only form of [`effective_host`] for handlers that receive a
-/// `HeaderMap` (e.g. `/auth/connect/{code}` picking the cookie name).
-fn effective_host_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
-    if std::env::var("OPENCODE_RUST_TRUST_PEER_HEADER").is_ok_and(|v| v == "1") {
-        if let Some(host) = headers.get("x-opencode-test-host").and_then(|v| v.to_str().ok()) {
-            return Some(host.to_string());
-        }
-    }
-    headers.get("host").and_then(|v| v.to_str().ok()).map(str::to_owned)
-}
-
 fn request_peer_remote(req: &axum::extract::Request) -> bool {
     // The trusted test header wins over ConnectInfo: the harness spoofs
     // `remoteAddress` while the real socket is loopback.
@@ -2378,17 +2371,15 @@ fn decode_basic_credential(value: &str) -> Option<(String, String)> {
 
 /// Whether decoded basic credentials authorize: fixed `opencode`
 /// username (upstream `ServerAuth.authorized`) plus either the server
-/// password or a live pairing-store session token as the password.
-fn credential_authorized(username: &str, password: &str, expected_password: &str, pairing: &pairing::PairingStore) -> bool {
+/// password or a valid `ServerAuth.issueSession` token as the password.
+fn credential_authorized(username: &str, password: &str, expected_password: &str, _pairing: &pairing::PairingStore) -> bool {
     // Upstream `ServerAuth.authorized`: no configured password (empty)
     // authorizes nothing, including an empty presented password.
     if expected_password.is_empty() {
         return false;
     }
     username == "opencode"
-        && (crate::pairing::tokens_match(password, expected_password)
-            || pairing.validate_token(password)
-            || crate::pairing::verify_session(password, expected_password))
+        && (crate::pairing::tokens_match(password, expected_password) || crate::pairing::verify_session(password, expected_password))
 }
 
 /// Normalize a request path the way upstream `request-site.ts`
@@ -2563,36 +2554,30 @@ fn unauthorized_response(req: &axum::extract::Request) -> axum::response::Respon
     resp
 }
 
-/// Credential check shared by the `/api` auth gate and the raw-target
-/// guard: an `auth_token` query credential wins over the Basic header,
-/// and a pairing session cookie also authorizes.
-fn request_credential_authorized(
-    req: &axum::extract::Request,
-    pw: &str,
-    pairing: &pairing::PairingStore,
-    cookie_header: Option<&str>,
-    host_header: Option<&str>,
-    origin_header: Option<&str>,
-) -> bool {
+/// Credential source shared by the `/api` auth gate and remote-access
+/// pairing check: an `auth_token` query credential wins over the Basic header.
+fn request_credentials(req: &axum::extract::Request) -> Option<(String, String)> {
     let query_token = req
         .uri()
         .query()
         .map(parse_raw_query)
         .and_then(|pairs| query_one(&pairs, "auth_token"))
         .filter(|v| !v.is_empty());
-    let by_credential = match &query_token {
+    match query_token {
         Some(token) => b64_decode(token.trim())
             .and_then(|raw| String::from_utf8(raw).ok())
-            .and_then(|decoded| decoded.split_once(':').map(|(u, p)| (u.to_string(), p.to_string())))
-            .is_some_and(|(u, p)| credential_authorized(&u, &p, pw, pairing)),
+            .and_then(|decoded| decoded.split_once(':').map(|(u, p)| (u.to_string(), p.to_string()))),
         None => req
             .headers()
             .get("authorization")
             .and_then(|v| v.to_str().ok())
-            .and_then(decode_basic_credential)
-            .is_some_and(|(u, p)| credential_authorized(&u, &p, pw, pairing)),
-    };
-    by_credential || crate::pairing::session_cookie_authorized(cookie_header, host_header, origin_header, pw)
+            .and_then(decode_basic_credential),
+    }
+}
+
+/// Credential check shared by the `/api` auth gate and the raw-target guard.
+fn request_credential_authorized(req: &axum::extract::Request, pw: &str, pairing: &pairing::PairingStore) -> bool {
+    request_credentials(req).is_some_and(|(u, p)| credential_authorized(&u, &p, pw, pairing))
 }
 
 /// Raw request-target classification mirroring upstream
@@ -2684,47 +2669,18 @@ async fn cors_and_site_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> impl IntoResponse {
-    let host_header = effective_host(&req);
-    let origin_header = req.headers().get("origin").and_then(|v| v.to_str().ok()).map(str::to_owned);
     // Origin-less API traffic never consults CORS origins; configured origins
     // are loaded lazily only when the built-in/host allowlists can't decide.
     let mut cors_extra: Option<Vec<String>> = None;
-    let cookie_header = req.headers().get("cookie").and_then(|v| v.to_str().ok()).map(str::to_owned);
 
     // Upstream `RemoteAccess.layer`: while the managed policy denies
     // `experimental.server.pair` on `*`, requests from other machines and
     // from paired devices are refused. Password sign-in and loopback
     // requests are unaffected: clients on the same machine work normally.
-    let password_ok = s.password.as_ref().is_some_and(|pw| {
-        req.headers()
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(decode_basic_credential)
-            .is_some_and(|(u, p)| u == "opencode" && crate::pairing::tokens_match(&p, pw))
-    });
-    let credential_token = req
-        .uri()
-        .query()
-        .map(parse_raw_query)
-        .and_then(|pairs| query_one(&pairs, "auth_token"))
-        .filter(|v| !v.is_empty())
-        .and_then(|token| b64_decode(token.trim()))
-        .and_then(|raw| String::from_utf8(raw).ok())
-        .and_then(|decoded| decoded.split_once(':').map(|(_, p)| p.to_string()))
-        .or_else(|| {
-            req.headers()
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .and_then(decode_basic_credential)
-                .map(|(_, p)| p)
-        });
-    let paired_session = !password_ok
-        && s.password.as_ref().is_some_and(|pw| {
-            credential_token
-                .as_deref()
-                .is_some_and(|token| crate::pairing::verify_session(token, pw))
-                || crate::pairing::session_cookie_authorized(cookie_header.as_deref(), host_header.as_deref(), origin_header.as_deref(), pw)
-        });
+    let paired_session = s
+        .password
+        .as_ref()
+        .is_some_and(|pw| request_credentials(&req).is_some_and(|(u, p)| u == "opencode" && crate::pairing::verify_session(&p, pw)));
     if (request_peer_remote(&req) || paired_session)
         && crate::routes_misc::policy_match_effect(&s.directory, "experimental.server.pair", "*").as_deref() == Some("deny")
     {
@@ -2775,14 +2731,7 @@ async fn cors_and_site_middleware(
         if (path_now == "/api" || path_now.starts_with("/api/")) && !path_now.starts_with("/auth/") && !is_preflight_now && !ticket_exempt {
             // Upstream credential source: an `auth_token` query value
             // (itself the base64 credential) wins over the Basic header.
-            let authorized = request_credential_authorized(
-                &req,
-                pw,
-                &s.pairing,
-                cookie_header.as_deref(),
-                host_header.as_deref(),
-                origin_header.as_deref(),
-            );
+            let authorized = request_credential_authorized(&req, pw, &s.pairing);
             if !authorized {
                 return unauthorized_response(&req);
             }
@@ -2850,14 +2799,7 @@ async fn cors_and_site_middleware(
     let mut req = req;
     if is_non_origin_form_target(req.uri()) {
         if let Some(pw) = &s.password {
-            if !request_credential_authorized(
-                &req,
-                pw,
-                &s.pairing,
-                cookie_header.as_deref(),
-                host_header.as_deref(),
-                origin_header.as_deref(),
-            ) {
+            if !request_credential_authorized(&req, pw, &s.pairing) {
                 return unauthorized_response(&req);
             }
         }
@@ -2865,14 +2807,7 @@ async fn cors_and_site_middleware(
     }
     if is_malformed_origin_path(req.uri()) {
         if let Some(pw) = &s.password {
-            if !request_credential_authorized(
-                &req,
-                pw,
-                &s.pairing,
-                cookie_header.as_deref(),
-                host_header.as_deref(),
-                origin_header.as_deref(),
-            ) {
+            if !request_credential_authorized(&req, pw, &s.pairing) {
                 return unauthorized_response(&req);
             }
         }
@@ -3967,8 +3902,7 @@ mod tests {
         assert!(!credential_authorized("opencode", "wrong", "secret", &store));
         assert!(!credential_authorized("bob", "secret", "secret", &store));
 
-        let code = store.create()["code"].as_str().unwrap().to_string();
-        let token = store.redeem(&code).unwrap()["token"].as_str().unwrap().to_string();
+        let token = pairing::issue_session("secret", crate::types::now_ms());
         assert!(credential_authorized("opencode", &token, "secret", &store));
         assert!(!credential_authorized("opencode", "not-issued", "secret", &store));
         assert!(!credential_authorized("bob", &token, "secret", &store));

@@ -602,10 +602,10 @@ pub(crate) fn server_password() -> Option<String> {
 
 /// Machine-management auth gate: when a server password is configured
 /// (any `server_password` env var), require `Basic opencode:<password>`
-/// or a live pairing token as `<password>` (`credential_authorized`
+/// or a signed session token as `<password>` (`credential_authorized`
 /// parity with `src/main.rs`). No password configured -> open.
 /// Checked before `machines_gate` (auth precedes the flag gate).
-pub(crate) fn machines_auth_gate(s: &crate::AppState, headers: &HeaderMap) -> Option<axum::response::Response> {
+pub(crate) fn machines_auth_gate(_s: &crate::AppState, headers: &HeaderMap) -> Option<axum::response::Response> {
     let password = server_password()?;
     if basic_auth_matches(headers, &password) {
         return None;
@@ -617,7 +617,7 @@ pub(crate) fn machines_auth_gate(s: &crate::AppState, headers: &HeaderMap) -> Op
         .and_then(|enc| base64_decode(enc.trim()))
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|decoded| decoded.split_once(':').map(|(u, p)| (u.to_owned(), p.to_owned())))
-        .is_some_and(|(u, p)| u == "opencode" && s.pairing.validate_token(&p));
+        .is_some_and(|(u, p)| u == "opencode" && crate::pairing::verify_session(&p, &password));
     if paired {
         None
     } else {

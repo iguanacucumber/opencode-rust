@@ -109,6 +109,41 @@ pub const OUTPUT_CHANNEL_CAPACITY: usize = 256;
 /// Capacity of the input channel feeding the child's stdin thread.
 pub const INPUT_CHANNEL_CAPACITY: usize = 64;
 
+/// Persistent PTY WebSocket idle keepalive (upstream
+/// `handlers/persistent-pty.ts`: 20 second interval, JSON text frame).
+pub const PERSISTENT_PTY_KEEPALIVE_SECONDS: u64 = 20;
+pub(crate) const PERSISTENT_PTY_KEEPALIVE_JSON: &str = r#"{"type":"keepalive"}"#;
+
+fn keepalive_due(elapsed: Duration) -> bool {
+    elapsed >= Duration::from_secs(PERSISTENT_PTY_KEEPALIVE_SECONDS)
+}
+
+fn keepalive_message() -> Message {
+    Message::Text(PERSISTENT_PTY_KEEPALIVE_JSON.into())
+}
+
+#[cfg(test)]
+mod persistent_keepalive_tests {
+    use super::*;
+
+    #[test]
+    fn keepalive_frame_and_interval_match_upstream() {
+        assert_eq!(PERSISTENT_PTY_KEEPALIVE_SECONDS, 20);
+        assert_eq!(PERSISTENT_PTY_KEEPALIVE_JSON, r#"{"type":"keepalive"}"#);
+        let Message::Text(frame) = keepalive_message() else {
+            panic!("keepalive must be a text frame");
+        };
+        assert_eq!(frame.as_str(), PERSISTENT_PTY_KEEPALIVE_JSON);
+
+        // Re-emitted only once nothing else was written for the full interval.
+        assert!(!keepalive_due(Duration::from_secs(19)));
+        assert!(keepalive_due(Duration::from_secs(20)));
+        assert!(keepalive_due(Duration::from_millis(20_001)));
+        // A write resets the timer to zero.
+        assert!(!keepalive_due(Duration::ZERO));
+    }
+}
+
 /// Read size of the stdout/stderr drain threads.
 const READ_CHUNK_BYTES: usize = 8192;
 
@@ -2721,6 +2756,7 @@ pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, params: P
         let mut last_foreground = out_handle.foreground_process();
         let mut tick_count: u64 = 0;
         let mut exited_sent = false;
+        let mut last_write = Instant::now();
         let outcome = loop {
             tokio::time::sleep(Duration::from_millis(10)).await;
             tick_count = tick_count.saturating_add(1);
@@ -2744,7 +2780,7 @@ pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, params: P
             let mut event_stop: Option<PumpOutcome> = None;
             for event in queued {
                 match send_unless_stopped(&mut write_half, ws_text_json(&daemon_event_to_ws(&event)), &mut stopped).await {
-                    PumpSend::Sent => {}
+                    PumpSend::Sent => last_write = Instant::now(),
                     PumpSend::Stopped => {
                         event_stop = Some(stopped_outcome(&stopped, PumpOutcome::OutputEnded));
                         break;
@@ -2768,7 +2804,7 @@ pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, params: P
             if !range.bytes.is_empty() {
                 last_offset = range.end_offset;
                 match send_unless_stopped(&mut write_half, Message::Binary(range.bytes.into()), &mut stopped).await {
-                    PumpSend::Sent => {}
+                    PumpSend::Sent => last_write = Instant::now(),
                     PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::OutputEnded),
                     PumpSend::WriteFailed => {
                         out_terminal.trigger(PumpOutcome::WriteFailed);
@@ -2781,7 +2817,7 @@ pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, params: P
                 last_title = title.clone();
                 let frame = serde_json::json!({"type": "title_changed", "title": title});
                 match send_unless_stopped(&mut write_half, ws_text_json(&frame), &mut stopped).await {
-                    PumpSend::Sent => {}
+                    PumpSend::Sent => last_write = Instant::now(),
                     PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::OutputEnded),
                     PumpSend::WriteFailed => {
                         out_terminal.trigger(PumpOutcome::WriteFailed);
@@ -2798,12 +2834,22 @@ pub async fn ws_handler_attached(mut ws: WebSocket, handle: PtyHandle, params: P
                         "process": foreground,
                     });
                     match send_unless_stopped(&mut write_half, ws_text_json(&frame), &mut stopped).await {
-                        PumpSend::Sent => {}
+                        PumpSend::Sent => last_write = Instant::now(),
                         PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::OutputEnded),
                         PumpSend::WriteFailed => {
                             out_terminal.trigger(PumpOutcome::WriteFailed);
                             break PumpOutcome::WriteFailed;
                         }
+                    }
+                }
+            }
+            if keepalive_due(last_write.elapsed()) {
+                match send_unless_stopped(&mut write_half, keepalive_message(), &mut stopped).await {
+                    PumpSend::Sent => last_write = Instant::now(),
+                    PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::OutputEnded),
+                    PumpSend::WriteFailed => {
+                        out_terminal.trigger(PumpOutcome::WriteFailed);
+                        break PumpOutcome::WriteFailed;
                     }
                 }
             }
@@ -6744,6 +6790,12 @@ pub async fn ws_handler_daemon(
         let mut out_task = tokio::spawn(async move {
             let mut bridge_rx = bridge_rx;
             let mut stopped = out_terminal.subscribe();
+            let mut last_write = Instant::now();
+            let mut keepalive = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(PERSISTENT_PTY_KEEPALIVE_SECONDS),
+                Duration::from_secs(PERSISTENT_PTY_KEEPALIVE_SECONDS),
+            );
+            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let outcome = loop {
                 if stopped.borrow().is_some() {
                     break stopped_outcome(&stopped, PumpOutcome::OutputEnded);
@@ -6752,6 +6804,23 @@ pub async fn ws_handler_daemon(
                     biased;
                     _ = stopped.changed() => {
                         break stopped_outcome(&stopped, PumpOutcome::OutputEnded);
+                    }
+                    _ = keepalive.tick() => {
+                        if !keepalive_due(last_write.elapsed()) {
+                            keepalive.reset();
+                            continue;
+                        }
+                        match send_unless_stopped(&mut write_half, keepalive_message(), &mut stopped).await {
+                            PumpSend::Sent => {
+                                last_write = Instant::now();
+                                keepalive.reset();
+                            }
+                            PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::OutputEnded),
+                            PumpSend::WriteFailed => {
+                                out_terminal.trigger(PumpOutcome::WriteFailed);
+                                break PumpOutcome::WriteFailed;
+                            }
+                        }
                     }
                     bridge = bridge_rx.recv() => {
                         match bridge {
@@ -6766,7 +6835,10 @@ pub async fn ws_handler_daemon(
                             Some(BridgeMsg::Attached { .. }) => {}
                             Some(BridgeMsg::Output(bytes)) => {
                                 match send_unless_stopped(&mut write_half, Message::Binary(bytes.into()), &mut stopped).await {
-                                    PumpSend::Sent => {}
+                                    PumpSend::Sent => {
+                                        last_write = Instant::now();
+                                        keepalive.reset();
+                                    }
                                     PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::OutputEnded),
                                     PumpSend::WriteFailed => {
                                         out_terminal.trigger(PumpOutcome::WriteFailed);
@@ -6777,7 +6849,10 @@ pub async fn ws_handler_daemon(
                             Some(BridgeMsg::Event(event)) => {
                                 let is_exited = event.get("type").and_then(|v| v.as_str()) == Some("exited");
                                 match send_unless_stopped(&mut write_half, ws_text_json(&daemon_event_to_ws(&event)), &mut stopped).await {
-                                    PumpSend::Sent => {}
+                                    PumpSend::Sent => {
+                                        last_write = Instant::now();
+                                        keepalive.reset();
+                                    }
                                     PumpSend::Stopped => break stopped_outcome(&stopped, PumpOutcome::OutputEnded),
                                     PumpSend::WriteFailed => {
                                         out_terminal.trigger(PumpOutcome::WriteFailed);

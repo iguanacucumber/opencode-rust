@@ -959,6 +959,34 @@ fn integration_oauth_status_unknown_attempt_404_attempt_not_found() {
     );
 }
 
+/// Upstream `integration-oauth.test.ts` (2.6): OAuth attempts outlive
+/// plugin registration reloads, so status/cancel no longer require the
+/// integration to remain registered. An unknown integration/attempt pair
+/// is an attempt-not-found, not IntegrationNotFoundError.
+#[test]
+fn integration_oauth_attempt_status_survives_missing_registration() {
+    let server = start_server();
+    let resp = get(server.port, "/api/integration/plugin_removed/connect/oauth/attempt_missing");
+    assert_eq!(resp.status, 404, "missing integration oauth status body: {}", resp.body);
+    assert_contains(
+        &resp.body,
+        "\"_tag\":\"IntegrationAttemptNotFoundError\"",
+        "oauth status attempts before registration check",
+    );
+    assert_contains(
+        &resp.body,
+        "\"integrationID\":\"plugin_removed\"",
+        "oauth status echoes integrationID",
+    );
+    let cancel = delete(server.port, "/api/integration/plugin_removed/connect/oauth/attempt_missing");
+    assert_eq!(cancel.status, 404, "missing integration oauth cancel body: {}", cancel.body);
+    assert_contains(
+        &cancel.body,
+        "\"_tag\":\"IntegrationAttemptNotFoundError\"",
+        "oauth cancel attempts before registration check",
+    );
+}
+
 /// Upstream `auth.test.ts:11-30` + `remote-access.test.ts:61-68`: server
 /// session tokens (as Basic password) are accepted until password rotation.
 /// Rewritten via `start_server_with_env` + the pair flow (helpers exist):
@@ -1071,6 +1099,19 @@ fn request_site_cross_site_post_403() {
 #[test]
 fn remote_access_pair_policy_deny_403() {
     let server = start_server_with_env("secret");
+    let port = server.port;
+    let pre_pair = request(
+        port,
+        "POST",
+        "/api/pair",
+        Some("{}"),
+        &[("Authorization", "Basic b3BlbmNvZGU6c2VjcmV0")],
+    );
+    assert_eq!(pre_pair.status, 200, "pre-policy pair body: {}", pre_pair.body);
+    let code = extract_string_field(&pre_pair.body, "code");
+    let connect = get(port, &format!("/auth/connect/{code}"));
+    assert_eq!(connect.status, 200, "pre-policy pair redeem body: {}", connect.body);
+    let token = extract_string_field(&connect.body, "token");
     // Managed-policy deny for experimental.server.pair (upstream
     // remote-access.ts): written post-spawn; pair gate loads config
     // per request.
@@ -1080,7 +1121,7 @@ fn remote_access_pair_policy_deny_403() {
     )
     .expect("write pair policy config");
     let pair = request(
-        server.port,
+        port,
         "POST",
         "/api/pair",
         Some("{}"),
@@ -1094,13 +1135,37 @@ fn remote_access_pair_policy_deny_403() {
         "pair deny message",
     );
 
-    let local = request(
-        server.port,
+    // A paired session token is refused even locally under the deny policy.
+    let paired = request(
+        port,
         "GET",
         "/api/info",
         None,
-        &[("Authorization", "Basic b3BlbmNvZGU6c2VjcmV0")],
+        &[("Authorization", &basic_auth(&format!("opencode:{token}")))],
     );
+    assert_eq!(paired.status, 403, "paired session under deny body: {}", paired.body);
+    assert_contains(&paired.body, "\"_tag\":\"ForbiddenError\"", "paired deny _tag");
+
+    // Legacy pairing cookies are unauthenticated (401), while an explicit
+    // Basic password sign-in wins regardless of a leftover cookie.
+    let legacy_cookie = format!("opencode_session_{port}={token}");
+    let cookie_only = request(port, "GET", "/api/info", None, &[("Cookie", legacy_cookie.as_str())]);
+    assert_eq!(cookie_only.status, 401, "legacy cookie under deny body: {}", cookie_only.body);
+    assert_contains(&cookie_only.body, "\"_tag\":\"UnauthorizedError\"", "legacy cookie 401 tag");
+
+    let local_with_cookie = request(
+        port,
+        "GET",
+        "/api/info",
+        None,
+        &[("Authorization", "Basic b3BlbmNvZGU6c2VjcmV0"), ("Cookie", legacy_cookie.as_str())],
+    );
+    assert_eq!(
+        local_with_cookie.status, 200,
+        "local password wins with leftover cookie body: {}",
+        local_with_cookie.body
+    );
+    let local = request(port, "GET", "/api/info", None, &[("Authorization", "Basic b3BlbmNvZGU6c2VjcmV0")]);
     assert_eq!(local.status, 200, "local password wins body: {}", local.body);
 }
 

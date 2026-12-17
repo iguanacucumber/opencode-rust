@@ -5251,9 +5251,6 @@ fn prompt_skill_entry(server: &str, prompt: &Value) -> Option<(Value, String)> {
 }
 
 fn local_mcp_skills_with_versions(dir: &str) -> Vec<(Value, String)> {
-    if !crate::config::feature_flag_enabled(dir, "mcp_skills") {
-        return Vec::new();
-    }
     let mut out = Vec::new();
     for handle in sorted_handles_for_dir(dir) {
         handle.refresh_dirty_catalogs();
@@ -5270,7 +5267,7 @@ fn local_mcp_skills_with_versions(dir: &str) -> Vec<(Value, String)> {
     out
 }
 
-/// MCP prompt-backed skills for `dir` (gated by the `mcp_skills` flag).
+/// MCP prompt-backed skills for `dir` (always enabled on 2.6).
 /// Skills carry empty `content`; their body is fetched on demand from
 /// `prompts/get`.
 pub fn local_mcp_skills(dir: &str) -> Vec<Value> {
@@ -5278,8 +5275,7 @@ pub fn local_mcp_skills(dir: &str) -> Vec<Value> {
 }
 
 /// Version digest of the MCP-origin skill `id` when currently listed for
-/// `dir`; `None` for filesystem skills, unknown ids, or when `mcp_skills`
-/// is disabled.
+/// `dir`; `None` for filesystem skills or unknown ids.
 pub(crate) fn mcp_skill_version(dir: &str, id: &str) -> Option<String> {
     local_mcp_skills_with_versions(dir)
         .into_iter()

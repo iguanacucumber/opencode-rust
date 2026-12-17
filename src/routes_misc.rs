@@ -1754,7 +1754,7 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/automation", get(automation_list).post(automation_create))
         .route(
             "/api/experimental/automation/{automationID}",
-            get(automation_get).delete(automation_delete),
+            get(automation_get).delete(automation_delete).patch(automation_update),
         )
         .route("/api/experimental/automation/{automationID}/pause", post(automation_pause))
         .route("/api/experimental/automation/{automationID}/resume", post(automation_resume))

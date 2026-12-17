@@ -8,30 +8,25 @@
 //!   zero-padded numeric strings. `expires_in` is in seconds.
 //! - `PairingSession`: `{"token": string}` — the redeemed session token.
 //!
-//! Codes are short-lived (5 minutes, upstream TTL) and single-use. Redeeming marks
+//! Codes are short-lived (5 minutes, upstream TTL) and single-use. Consuming marks
 //! the entry redeemed instead of deleting it, so a second attempt
 //! before expiry reports [`ERR_ALREADY_REDEEMED`] rather than unknown;
 //! the entry is dropped once expired (pruned on the next
 //! [`PairingStore::create`] / [`PairingStore::create_at`], or removed on
-//! sight by an expired redeem attempt). Validity is `now < expires_at_ms`:
+//! sight by an expired consume attempt). Validity is `now < expires_at_ms`:
 //! a code is expired at exactly `created_ms + TTL`.
 //!
-//! A successful redeem also retains the issued session token in
-//! [`PairingStore::tokens`] until `redeem_ms + TOKEN_TTL_MS` (10
-//! minutes, same boundary rule): [`PairingStore::validate_token`] /
-//! [`PairingStore::validate_at`] report whether a token was issued by
-//! this store and is unexpired, and [`PairingStore::revoke_token`]
-//! removes it.
-//!
-//! [`PairingStore::redeem`] error kinds (the `String` in `Err`):
+//! [`PairingStore::consume`] error kinds (the `String` in `Err`):
 //! - [`ERR_UNKNOWN_CODE`] (`"unknown_code"`): no entry for the code.
 //! - [`ERR_EXPIRED_CODE`] (`"expired_code"`): entry existed but expired;
 //!   it is removed on sight. Expiry takes precedence over already-redeemed.
 //! - [`ERR_ALREADY_REDEEMED`] (`"already_redeemed"`): entry is unexpired
 //!   but was already redeemed.
 //!
-//! Main maps these kinds onto the connect endpoint's spec'd
-//! 400/401 responses.
+//! A successful API redeem issues a signed `ServerAuth.issueSession` token
+//! (`issue_session`); sessions use HTTP Basic token credentials now, never
+//! cookies. Browser navigations redirect to the web app fragment without
+//! consuming the code.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
@@ -46,17 +41,16 @@ pub const PAIRING_TTL_MS: i64 = 300_000;
 /// Pairing-code lifetime in seconds, as returned in `expires_in`.
 pub const PAIRING_EXPIRES_IN: i64 = 300;
 
-/// Session-token lifetime in milliseconds (400 days from redeem, the
-/// upstream browser-cookie cap; refreshed by re-pairing).
-pub const TOKEN_TTL_MS: i64 = 400 * 24 * 60 * 60 * 1000;
+/// Session-token lifetime (400 days from issue, upstream `SESSION_COOKIE_SECONDS`).
+pub const SESSION_COOKIE_SECONDS: i64 = 400 * 24 * 60 * 60;
 
-/// [`PairingStore::redeem`] error kind: no entry exists for the code.
+/// [`PairingStore::consume`] error kind: no entry exists for the code.
 pub const ERR_UNKNOWN_CODE: &str = "unknown_code";
 
-/// [`PairingStore::redeem`] error kind: the code expired (entry removed).
+/// [`PairingStore::consume`] error kind: the code expired (entry removed).
 pub const ERR_EXPIRED_CODE: &str = "expired_code";
 
-/// [`PairingStore::redeem`] error kind: the code was already redeemed.
+/// [`PairingStore::consume`] error kind: the code was already redeemed.
 pub const ERR_ALREADY_REDEEMED: &str = "already_redeemed";
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -115,25 +109,7 @@ fn base64url_encode(input: &[u8]) -> String {
     out
 }
 
-/// Fresh session token: 16 random bytes, hex-encoded (32 chars).
-fn gen_token(seed_ms: i64) -> String {
-    let mut buf = [0u8; 16];
-    fill_random(&mut buf, seed_ms);
-    let mut out = String::with_capacity(32);
-    for byte in buf {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
-
 // --- browser sessions (upstream ServerAuth.issueSession/verifySession) ---
-
-/// Browser-cookie lifetime cap (RFC 6265bis), seconds.
-pub const SESSION_COOKIE_SECONDS: i64 = 400 * 24 * 60 * 60;
-
-/// Browser body for a failed `/auth/connect/{code}` navigation (upstream
-/// `HttpServerResponse.text(..., { status: 401 })`).
-pub const BROWSER_CONNECT_FAILED_MESSAGE: &str = "This pairing link expired or was already used. Run `opencode pair` to get a new one.";
 
 /// API body message for a failed `/auth/connect/{code}` redeem (upstream
 /// `UnauthorizedError`).
@@ -236,68 +212,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Cookie name carries the server port so browsers sharing a host keep
-/// local servers apart (upstream `sessionCookieName`).
-pub fn session_cookie_name(host: Option<&str>) -> String {
-    let port = host.and_then(|h| {
-        let (_, tail) = h.rsplit_once(':')?;
-        (!tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())).then_some(tail)
-    });
-    match port {
-        Some(port) => format!("opencode_session_{port}"),
-        None => "opencode_session".to_string(),
-    }
-}
-
-/// The session token in a `Cookie` header value for this request host.
-pub fn session_cookie_token<'a>(cookie_header: Option<&'a str>, host: Option<&str>) -> Option<&'a str> {
-    let name = session_cookie_name(host);
-    cookie_header?
-        .split(';')
-        .filter_map(|part| {
-            let (key, value) = part.trim().split_once('=')?;
-            (key == name && !value.is_empty()).then_some(value)
-        })
-        .next()
-}
-
-fn origin_host(origin: &str) -> Option<&str> {
-    let rest = origin.split_once("://")?.1;
-    let host = rest.split('/').next().unwrap_or(rest);
-    (!host.is_empty()).then_some(host)
-}
-
-/// Whether the request's session cookie authenticates. Same-site pages on
-/// other ports still send this cookie, so an `Origin` that differs from the
-/// request host is rejected (upstream `authorizedSessionCookie`).
-pub fn session_cookie_authorized(cookie_header: Option<&str>, host: Option<&str>, origin: Option<&str>, password: &str) -> bool {
-    let Some(token) = session_cookie_token(cookie_header, host) else {
-        return false;
-    };
-    if let (Some(origin), Some(host)) = (origin, host) {
-        if origin_host(origin) != Some(host) {
-            return false;
-        }
-    }
-    verify_session(token, password)
-}
-
 /// Upstream browser detection for `/auth/connect/{code}`: the handler
 /// treats any `Accept` value containing `text/html` as a navigation.
 #[must_use]
 pub fn is_browser_navigation(accept: Option<&str>) -> bool {
     accept.is_some_and(|value| value.contains("text/html"))
-}
-
-/// `Set-Cookie` value for a paired browser session. Attribute order is
-/// upstream `Cookies.serializeCookie` order for the handler's options:
-/// `Max-Age`, `Path`, `HttpOnly`, `SameSite`.
-#[must_use]
-pub fn session_set_cookie(host: Option<&str>, token: &str) -> String {
-    format!(
-        "{}={token}; Max-Age={SESSION_COOKIE_SECONDS}; Path=/; HttpOnly; SameSite=Lax",
-        session_cookie_name(host)
-    )
 }
 
 /// One pairing code and its redemption state.
@@ -317,9 +236,6 @@ pub struct PairingEntry {
 pub struct PairingStore {
     /// Live and redeemed-but-unexpired codes, keyed by code string.
     pub inner: Mutex<HashMap<String, PairingEntry>>,
-    /// Issued session tokens, keyed by token string; value is the
-    /// token expiry instant in Unix ms (`redeem_ms + TOKEN_TTL_MS`).
-    pub tokens: Mutex<HashMap<String, i64>>,
 }
 
 impl Default for PairingStore {
@@ -334,7 +250,6 @@ impl PairingStore {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
-            tokens: Mutex::new(HashMap::new()),
         }
     }
 
@@ -354,7 +269,6 @@ impl PairingStore {
     #[must_use]
     pub fn create_at(&self, now_ms: i64) -> Value {
         let expires_at_ms = now_ms.saturating_add(PAIRING_TTL_MS);
-        lock(&self.tokens).retain(|_, token_expires_at_ms| *token_expires_at_ms > now_ms);
         let mut inner = lock(&self.inner);
         Self::prune_expired(&mut inner, now_ms);
         loop {
@@ -375,20 +289,17 @@ impl PairingStore {
         }
     }
 
-    /// Redeem `code` at the current time. On success returns the
-    /// `PairingSession` body `{"token": "..."}`, marks the code
-    /// redeemed (single-use) and retains the token for
-    /// [`PairingStore::validate_token`] until `now + TOKEN_TTL_MS`.
-    /// Errors are the documented kinds:
+    /// Consume `code` at the current time, marking it redeemed
+    /// (single-use). Errors are the documented kinds:
     /// [`ERR_UNKNOWN_CODE`], [`ERR_EXPIRED_CODE`] or
     /// [`ERR_ALREADY_REDEEMED`].
-    pub fn redeem(&self, code: &str) -> Result<Value, String> {
-        self.redeem_at(code, crate::types::now_ms())
+    pub fn consume(&self, code: &str) -> Result<(), String> {
+        self.consume_at(code, crate::types::now_ms())
     }
 
-    /// Like [`PairingStore::redeem`], but evaluated at the injected
+    /// Like [`PairingStore::consume`], but evaluated at the injected
     /// `now_ms`.
-    pub fn redeem_at(&self, code: &str, now_ms: i64) -> Result<Value, String> {
+    pub fn consume_at(&self, code: &str, now_ms: i64) -> Result<(), String> {
         let mut inner = lock(&self.inner);
         let state = inner.get(code).map(|entry| (entry.expires_at_ms <= now_ms, entry.redeemed));
         match state {
@@ -402,15 +313,7 @@ impl PairingStore {
                 if let Some(entry) = inner.get_mut(code) {
                     entry.redeemed = true;
                 }
-                let token = loop {
-                    let candidate = gen_token(now_ms);
-                    let exists = lock(&self.tokens).contains_key(&candidate);
-                    if !exists {
-                        break candidate;
-                    }
-                };
-                lock(&self.tokens).insert(token.clone(), now_ms.saturating_add(TOKEN_TTL_MS));
-                Ok(json!({"token": token}))
+                Ok(())
             }
         }
     }
@@ -429,36 +332,6 @@ impl PairingStore {
         lock(&self.inner)
             .get(code)
             .is_some_and(|entry| !entry.redeemed && entry.expires_at_ms > now_ms)
-    }
-
-    /// Whether `token` was issued by a successful redeem on this
-    /// store and is unexpired right now. Non-consuming peek: nothing
-    /// is removed (expired tokens are pruned on the next
-    /// [`PairingStore::create_at`]; validity is `now < expires_at_ms`).
-    #[must_use]
-    pub fn validate_token(&self, token: &str) -> bool {
-        self.validate_at(token, crate::types::now_ms())
-    }
-
-    /// Like [`PairingStore::validate_token`], but evaluated at the
-    /// injected `now_ms`.
-    #[must_use]
-    pub fn validate_at(&self, token: &str, now_ms: i64) -> bool {
-        lock(&self.tokens).get(token).is_some_and(|&expires_at_ms| expires_at_ms > now_ms)
-    }
-
-    /// Alias for [`PairingStore::validate_at`].
-    #[must_use]
-    pub fn validate_token_at(&self, token: &str, now_ms: i64) -> bool {
-        self.validate_at(token, now_ms)
-    }
-
-    /// Revoke `token`: remove it from the store so it no longer
-    /// validates. Returns `true` if a stored token was removed,
-    /// `false` if the token was unknown (already revoked / never
-    /// issued).
-    pub fn revoke_token(&self, token: &str) -> bool {
-        lock(&self.tokens).remove(token).is_some()
     }
 
     /// Number of stored entries (including expired ones not yet pruned
@@ -530,38 +403,33 @@ mod tests {
     }
 
     #[test]
-    fn redeem_success_is_single_use() {
+    fn consume_success_is_single_use() {
         let store = PairingStore::new();
         insert(&store, "123456", T0, T0 + PAIRING_TTL_MS, false);
 
-        let value = store.redeem_at("123456", T0 + 1).unwrap();
-        assert_eq!(value.as_object().unwrap().len(), 1);
-        let token = value["token"].as_str().unwrap();
-        assert_eq!(token.len(), 32);
-        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
-
+        assert_eq!(store.consume_at("123456", T0 + 1), Ok(()));
         assert!(lock(&store.inner)["123456"].redeemed);
         assert!(!store.is_valid_at("123456", T0 + 1));
-        assert_eq!(store.redeem_at("123456", T0 + 2), Err(ERR_ALREADY_REDEEMED.to_owned()));
+        assert_eq!(store.consume_at("123456", T0 + 2), Err(ERR_ALREADY_REDEEMED.to_owned()));
     }
 
     #[test]
-    fn redeem_unknown_and_expired_at_boundary() {
+    fn consume_unknown_and_expired_at_boundary() {
         let store = PairingStore::new();
-        assert_eq!(store.redeem_at("000000", T0), Err(ERR_UNKNOWN_CODE.to_owned()));
+        assert_eq!(store.consume_at("000000", T0), Err(ERR_UNKNOWN_CODE.to_owned()));
 
         insert(&store, "654321", T0, T0 + PAIRING_TTL_MS, false);
-        assert_eq!(store.redeem_at("654321", T0 + PAIRING_TTL_MS), Err(ERR_EXPIRED_CODE.to_owned()));
+        assert_eq!(store.consume_at("654321", T0 + PAIRING_TTL_MS), Err(ERR_EXPIRED_CODE.to_owned()));
         // Expired entries are removed on sight, so a retry is unknown.
         assert!(store.is_empty());
-        assert_eq!(store.redeem_at("654321", T0 + PAIRING_TTL_MS), Err(ERR_UNKNOWN_CODE.to_owned()));
+        assert_eq!(store.consume_at("654321", T0 + PAIRING_TTL_MS), Err(ERR_UNKNOWN_CODE.to_owned()));
     }
 
     #[test]
     fn expired_takes_precedence_over_redeemed() {
         let store = PairingStore::new();
         insert(&store, "111111", T0, T0 + PAIRING_TTL_MS, true);
-        assert_eq!(store.redeem_at("111111", T0 + PAIRING_TTL_MS), Err(ERR_EXPIRED_CODE.to_owned()));
+        assert_eq!(store.consume_at("111111", T0 + PAIRING_TTL_MS), Err(ERR_EXPIRED_CODE.to_owned()));
         assert!(store.is_empty());
     }
 
@@ -579,7 +447,7 @@ mod tests {
         assert!(inner.contains_key("redeemed-live"));
         assert_eq!(inner.len(), 2);
         drop(inner);
-        assert_eq!(store.redeem_at("redeemed-live", T0), Err(ERR_ALREADY_REDEEMED.to_owned()));
+        assert_eq!(store.consume_at("redeemed-live", T0), Err(ERR_ALREADY_REDEEMED.to_owned()));
     }
 
     #[test]
@@ -598,73 +466,9 @@ mod tests {
         assert!(is_pairing_code(&code));
         assert!(store.is_valid(&code));
 
-        let session = store.redeem(&code).unwrap();
-        assert!(!session["token"].as_str().unwrap().is_empty());
+        assert_eq!(store.consume(&code), Ok(()));
         assert!(!store.is_valid(&code));
-        assert_eq!(store.redeem(&code), Err(ERR_ALREADY_REDEEMED.to_owned()));
-    }
-
-    fn redeem_token_at(store: &PairingStore, code: &str, now_ms: i64) -> String {
-        store.redeem_at(code, now_ms).unwrap()["token"].as_str().unwrap().to_owned()
-    }
-
-    #[test]
-    fn redeemed_token_validates_until_expiry_boundary() {
-        let store = PairingStore::new();
-        let code = store.create_at(T0)["code"].as_str().unwrap().to_owned();
-        let token = redeem_token_at(&store, &code, T0 + 1);
-
-        // Retained with expiry TOKEN_TTL_MS after redeem.
-        assert_eq!(lock(&store.tokens)[&token], T0 + 1 + TOKEN_TTL_MS);
-        assert!(store.validate_at(&token, T0 + 1));
-        assert!(store.validate_token_at(&token, T0 + TOKEN_TTL_MS));
-        assert!(store.validate_at(&token, T0 + 1 + TOKEN_TTL_MS - 1));
-        // Expired at exactly the expiry instant (now < expires_at_ms).
-        assert!(!store.validate_at(&token, T0 + 1 + TOKEN_TTL_MS));
-        assert!(!store.validate_at(&token, T0 + 1 + TOKEN_TTL_MS + 1));
-    }
-
-    #[test]
-    fn validate_token_unknown_is_false() {
-        let store = PairingStore::new();
-        assert!(!store.validate_token("no-such-token"));
-        assert!(!store.validate_at("no-such-token", T0));
-        assert!(!store.validate_token_at("", T0));
-
-        // Failed redeems issue no token.
-        assert_eq!(store.redeem_at("000000", T0), Err(ERR_UNKNOWN_CODE.to_owned()));
-        insert(&store, "654321", T0, T0 + PAIRING_TTL_MS, false);
-        assert_eq!(store.redeem_at("654321", T0 + PAIRING_TTL_MS), Err(ERR_EXPIRED_CODE.to_owned()));
-        assert!(lock(&store.tokens).is_empty());
-    }
-
-    #[test]
-    fn revoke_token_invalidates_and_isolates_other_tokens() {
-        let store = PairingStore::new();
-        let code_a = store.create_at(T0)["code"].as_str().unwrap().to_owned();
-        let code_b = store.create_at(T0)["code"].as_str().unwrap().to_owned();
-        let token_a = redeem_token_at(&store, &code_a, T0 + 1);
-        let token_b = redeem_token_at(&store, &code_b, T0 + 2);
-        assert_ne!(token_a, token_b);
-        assert!(store.validate_at(&token_a, T0 + 2));
-        assert!(store.validate_at(&token_b, T0 + 2));
-
-        assert!(store.revoke_token(&token_a));
-        assert!(!store.validate_at(&token_a, T0 + 2));
-        assert!(store.validate_at(&token_b, T0 + 2));
-        // Second revoke / unknown token: nothing removed.
-        assert!(!store.revoke_token(&token_a));
-        assert!(!store.revoke_token("no-such-token"));
-    }
-
-    #[test]
-    fn wall_clock_validate_and_revoke_token_roundtrip() {
-        let store = PairingStore::new();
-        let code = store.create()["code"].as_str().unwrap().to_owned();
-        let token = store.redeem(&code).unwrap()["token"].as_str().unwrap().to_owned();
-        assert!(store.validate_token(&token));
-        assert!(store.revoke_token(&token));
-        assert!(!store.validate_token(&token));
+        assert_eq!(store.consume(&code), Err(ERR_ALREADY_REDEEMED.to_owned()));
     }
 }
 
@@ -1097,37 +901,6 @@ mod pair_policy_tests {
     }
 
     #[test]
-    fn session_cookie_name_and_lookup() {
-        assert_eq!(session_cookie_name(Some("127.0.0.1:4096")), "opencode_session_4096");
-        assert_eq!(session_cookie_name(Some("[::1]:1455")), "opencode_session_1455");
-        assert_eq!(session_cookie_name(Some("localhost")), "opencode_session");
-        assert_eq!(session_cookie_name(None), "opencode_session");
-        let header = "a=1; opencode_session_4096=tok; b=2";
-        assert_eq!(session_cookie_token(Some(header), Some("127.0.0.1:4096")), Some("tok"));
-        assert_eq!(session_cookie_token(Some(header), Some("127.0.0.1:4097")), None);
-    }
-
-    #[test]
-    fn session_cookie_requires_same_origin_and_valid_signature() {
-        let token = issue_session("secret", 1_700_000_000_000);
-        let cookie = format!("opencode_session_4096={token}");
-        assert!(session_cookie_authorized(Some(&cookie), Some("127.0.0.1:4096"), None, "secret"));
-        assert!(session_cookie_authorized(
-            Some(&cookie),
-            Some("127.0.0.1:4096"),
-            Some("http://127.0.0.1:4096"),
-            "secret"
-        ));
-        assert!(!session_cookie_authorized(
-            Some(&cookie),
-            Some("127.0.0.1:4096"),
-            Some("http://127.0.0.1:1"),
-            "secret"
-        ));
-        assert!(!session_cookie_authorized(Some(&cookie), Some("127.0.0.1:4096"), None, "rotated"));
-    }
-
-    #[test]
     fn browser_navigation_detection() {
         assert!(is_browser_navigation(Some("text/html")));
         assert!(is_browser_navigation(Some(
@@ -1141,80 +914,9 @@ mod pair_policy_tests {
     }
 
     #[test]
-    fn browser_set_cookie_matches_upstream_serialization() {
-        let token = issue_session("secret", 1_700_000_000_000);
-        let cookie = session_set_cookie(Some("127.0.0.1:4096"), &token);
-        assert_eq!(
-            cookie,
-            format!("opencode_session_4096={token}; Max-Age=34560000; Path=/; HttpOnly; SameSite=Lax")
-        );
-        // Upstream `serializeCookie` order: Max-Age, Path, HttpOnly, SameSite.
-        let tail = cookie.split_once(';').unwrap().1;
-        assert_eq!(tail, " Max-Age=34560000; Path=/; HttpOnly; SameSite=Lax");
-        // No port in the host -> bare upstream cookie name.
-        assert!(session_set_cookie(Some("localhost"), &token).starts_with("opencode_session="));
-        assert!(session_set_cookie(None, &token).starts_with("opencode_session="));
-        // IPv6 bracket host keeps its port.
-        assert!(session_set_cookie(Some("[::1]:1455"), &token).starts_with("opencode_session_1455="));
-        assert_eq!(SESSION_COOKIE_SECONDS, 34_560_000);
-    }
-
-    #[test]
-    fn browser_cookie_authenticates_after_issue() {
-        let token = issue_session("secret", 1_700_000_000_000);
-        let cookie_header = session_set_cookie(Some("127.0.0.1:4096"), &token)
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
-        assert_eq!(
-            session_cookie_token(Some(&cookie_header), Some("127.0.0.1:4096")),
-            Some(token.as_str())
-        );
-        assert!(session_cookie_authorized(
-            Some(&cookie_header),
-            Some("127.0.0.1:4096"),
-            Some("http://127.0.0.1:4096"),
-            "secret"
-        ));
-        // Same-origin with a trailing path still matches on host:port.
-        assert!(session_cookie_authorized(
-            Some(&cookie_header),
-            Some("127.0.0.1:4096"),
-            Some("http://127.0.0.1:4096/session/abc"),
-            "secret"
-        ));
-        // Another origin on the same host (different port) is refused.
-        assert!(!session_cookie_authorized(
-            Some(&cookie_header),
-            Some("127.0.0.1:4096"),
-            Some("http://127.0.0.1:4097"),
-            "secret"
-        ));
-        // Tampered tokens fail the HMAC check.
-        let (stamp, mac) = token.split_once('.').unwrap();
-        let tampered = format!("{stamp}.{mac}x");
-        assert!(!session_cookie_authorized(
-            Some(&format!("opencode_session_4096={tampered}")),
-            Some("127.0.0.1:4096"),
-            None,
-            "secret"
-        ));
-        assert!(!session_cookie_authorized(
-            Some(&format!("opencode_session_4096={}", issue_session("rotated", 1_700_000_000_000))),
-            Some("127.0.0.1:4096"),
-            None,
-            "secret"
-        ));
-    }
-
-    #[test]
-    fn connect_failure_messages_match_upstream() {
-        assert_eq!(
-            BROWSER_CONNECT_FAILED_MESSAGE,
-            "This pairing link expired or was already used. Run `opencode pair` to get a new one."
-        );
+    fn connect_failure_message_matches_upstream() {
         assert_eq!(API_CONNECT_FAILED_MESSAGE, "Pairing link expired or already used");
+        assert_eq!(SESSION_COOKIE_SECONDS, 34_560_000);
     }
 }
 
@@ -1252,17 +954,6 @@ mod upstream_auth_parity_tests {
         assert!(!token.is_empty());
         assert!(verify_session(&token, "secret"));
         assert!(!verify_session(&token, ""));
-
-        // Browser-cookie path inherits the guard through verify_session.
-        let cookie = format!("opencode_session_4096={token}");
-        assert!(session_cookie_authorized(Some(&cookie), Some("127.0.0.1:4096"), None, "secret"));
-        assert!(!session_cookie_authorized(Some(&cookie), Some("127.0.0.1:4096"), None, ""));
-        assert!(!session_cookie_authorized(
-            Some("opencode_session_4096="),
-            Some("127.0.0.1:4096"),
-            None,
-            ""
-        ));
     }
 
     // Upstream `auth.test.ts:71-75` (session half): stamps with a leading
@@ -1338,10 +1029,6 @@ mod upstream_auth_parity_tests {
 /// Round 35 unit mirror for the upstream `auth.test.ts` legs not pinned
 /// above or in `main.rs` / `routes_misc.rs`:
 ///
-/// - `sessionCookieName` host/port variants (`auth.ts:99-102`, exercised
-///   upstream only via `remote-access.test.ts:15`): parity cases plus
-///   pinned divergences from `URL.parse` port semantics (see
-///   [`session_cookie_name_known_divergences_from_url_parse`]).
 /// - `verifySession` stamp-spelling edges beyond r22 (`auth.ts:87-96`):
 ///   correctly-signed leading-zero / zero stamps, signed non-digit
 ///   stamps, extra-dot and safe-integer spellings past `2^53`.
@@ -1387,66 +1074,6 @@ mod upstream_auth_edge_tests {
     /// for the tokens `credentialFromRequest` feeds it).
     fn basic_of(raw: &[u8]) -> String {
         format!("Basic {}", base64url_encode(raw))
-    }
-
-    // Upstream `sessionCookieName` (`auth.ts:99-102`):
-    // `URL.parse("http://" + (host ?? ""))?.port`, bare name when the
-    // parse fails or the port is empty. These hosts parse the same way
-    // in Rust's `rsplit_once(':')` extraction, so Rust must match.
-    #[test]
-    fn session_cookie_name_url_parse_parity_cases() {
-        for (host, expected) in [
-            (None, "opencode_session"),
-            (Some(""), "opencode_session"),
-            (Some("localhost"), "opencode_session"),
-            (Some("localhost:"), "opencode_session"),
-            (Some("localhost:0"), "opencode_session_0"),
-            (Some("127.0.0.1:4096"), "opencode_session_4096"),
-            (Some("127.0.0.1:0"), "opencode_session_0"),
-            (Some("[::1]:1455"), "opencode_session_1455"),
-            (Some("[::1]"), "opencode_session"),
-            // Non-numeric ports: `URL.parse` fails -> bare name.
-            (Some("localhost:abc"), "opencode_session"),
-            (Some("host:12a3"), "opencode_session"),
-            (Some("host:-1"), "opencode_session"),
-            (Some("host:+123"), "opencode_session"),
-            (Some("a:b:c"), "opencode_session"),
-            (Some("host:65535"), "opencode_session_65535"),
-            (Some("HOST:4096"), "opencode_session_4096"),
-        ] {
-            assert_eq!(session_cookie_name(host), expected, "host {host:?}");
-        }
-    }
-
-    // Documented divergences from upstream `URL.parse` port semantics,
-    // pinned at the current Rust behavior (fixing them would be a
-    // behavior change: an `rsplit_once(':')` suffix check is not a
-    // WHATWG URL parser). Upstream results verified against Node's
-    // `URL.parse` for the `http://<host>` construction in `auth.ts:100`:
-    // - default http port 80 / leading-zero `080` normalizes away
-    //   upstream (bare name); Rust keeps the suffix verbatim.
-    // - ports above 65535, an empty host, an unterminated bracket, and
-    //   unbracketed IPv6 all fail `URL.parse` upstream (bare name);
-    //   Rust's last-colon suffix is still all digits there.
-    // - a path suffix is stripped by `URL.parse` upstream
-    //   (`host:4096/path` -> `_4096`); Rust's tail is not all digits.
-    // Real `Host` headers from HTTP clients are host[:port] only, so
-    // the parity test above covers the reachable cases; these pins
-    // make any future divergence fix fail loudly here first.
-    #[test]
-    fn session_cookie_name_known_divergences_from_url_parse() {
-        for (host, expected_rust) in [
-            (Some("example.com:80"), "opencode_session_80"),
-            (Some("localhost:080"), "opencode_session_080"),
-            (Some("localhost:99999"), "opencode_session_99999"),
-            (Some("host:65536"), "opencode_session_65536"),
-            (Some("::1"), "opencode_session_1"),
-            (Some("[::1"), "opencode_session_1"),
-            (Some(":4096"), "opencode_session_4096"),
-            (Some("host:4096/path"), "opencode_session"),
-        ] {
-            assert_eq!(session_cookie_name(host), expected_rust, "host {host:?}");
-        }
     }
 
     // `timingSafeEqual` length pre-check (`auth.ts:94`): unequal

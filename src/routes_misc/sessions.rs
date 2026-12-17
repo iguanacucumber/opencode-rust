@@ -1018,10 +1018,9 @@ pub(crate) async fn client_mcp_attach(
     // ticket must consume single-use (bound name+directory) else 403 —
     // credentials do not rescue an invalid/reused ticket; with no ticket,
     // an authorized credential (`authorizedRequest`: `auth_token` query
-    // winning over the Basic header, or a pairing session cookie)
-    // attaches instead. Credential check mirrors `credential_authorized`
-    // in main.rs (private there): fixed `opencode` username plus server
-    // password, a live pairing-store token, or a pairing session.
+    // winning over the Basic header) attaches instead. Credential check
+    // mirrors `credential_authorized` in main.rs (private there): fixed
+    // `opencode` username plus server password or a signed session token.
     let ticket = crate::query_one(&pairs, "ticket").filter(|t| !t.is_empty());
     let attach_ok = match &ticket {
         Some(t) => s.pty_tickets.consume(t, &format!("{bound_name}@{bound_loc}")),
@@ -1031,7 +1030,6 @@ pub(crate) async fn client_mcp_attach(
                     && !presented.is_empty()
                     && username == "opencode"
                     && (crate::pairing::tokens_match(presented, expected)
-                        || s.pairing.validate_token(presented)
                         || crate::pairing::verify_session(presented, expected))
             };
             let decode_credential = |encoded: &str| {
@@ -1044,8 +1042,7 @@ pub(crate) async fn client_mcp_attach(
                 Some(pw) => {
                     // `auth_token` query wins over the Basic header when
                     // present (main.rs middleware + upstream
-                    // `credentialFromRequest`); session cookie is a
-                    // further fallback in both.
+                    // `credentialFromRequest`).
                     let credential = match crate::query_one(&pairs, "auth_token").filter(|v| !v.is_empty()) {
                         Some(token) => decode_credential(&token),
                         None => req
@@ -1062,12 +1059,6 @@ pub(crate) async fn client_mcp_attach(
                             .and_then(|enc| decode_credential(&enc)),
                     };
                     credential.is_some_and(|(u, p)| credential_authorized(&u, &p, pw))
-                        || crate::pairing::session_cookie_authorized(
-                            header_str(req.headers(), "cookie").as_deref(),
-                            header_str(req.headers(), "host").as_deref(),
-                            header_str(req.headers(), "origin").as_deref(),
-                            pw,
-                        )
                 }
             }
         }
