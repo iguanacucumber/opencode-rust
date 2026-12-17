@@ -112,6 +112,7 @@ fn session_has_staged_revert(engine: &crate::session::Engine, id: &str) -> bool 
 
 fn spawn_automation_wake(s: &crate::AppState, target_id: &str) {
     let engine = s.engine.clone();
+    engine.hydrate_session(target_id);
     let jobs = s.jobs.clone();
     let bus = s.bus.clone();
     let target = target_id.to_owned();
@@ -1142,13 +1143,31 @@ fn admit_automation_handoff(
     description: &str,
     metadata: &Value,
 ) -> Result<(), String> {
-    s.engine
-        .add_synthetic_full(Some(message_id), target_id, text.to_owned(), Some(description), Some(metadata.clone()))
-        .map_err(|error| error.to_string())?;
     let payload = json!({"text": text, "description": description, "metadata": metadata});
-    s.engine
-        .enqueue_with_id_checked(target_id, message_id, "synthetic", payload, "steer")
-        .map_err(|error| error.to_string())?;
+    let existing_message = s.engine.db.message_by_id(message_id).map_err(|error| error.to_string())?;
+    if let Some((session_id, message)) = &existing_message {
+        let is_synthetic = message.get("type").and_then(Value::as_str) == Some("synthetic")
+            || message.get("role").and_then(Value::as_str) == Some("synthetic");
+        if session_id != target_id || !is_synthetic {
+            return Err(format!("synthetic message conflict: {message_id}"));
+        }
+    }
+    let existing_inbox = s.engine.db.inbox_row_meta(message_id).map_err(|error| error.to_string())?;
+    if let Some((session_id, kind)) = &existing_inbox {
+        if session_id != target_id || kind != "synthetic" {
+            return Err(format!("synthetic message conflict: {message_id}"));
+        }
+    }
+    if existing_message.is_none() {
+        s.engine
+            .add_synthetic_full(Some(message_id), target_id, text.to_owned(), Some(description), Some(metadata.clone()))
+            .map_err(|error| error.to_string())?;
+    }
+    if existing_inbox.is_none() {
+        s.engine
+            .enqueue_with_id_checked(target_id, message_id, "synthetic", payload, "steer")
+            .map_err(|error| error.to_string())?;
+    }
     if !session_has_staged_revert(&s.engine, target_id) {
         spawn_automation_wake(s, target_id);
     }
@@ -1238,6 +1257,26 @@ pub(crate) async fn execute_automation(
     if id.is_empty() {
         return;
     }
+    // A queued timer selected by the tick may have been paused, deleted,
+    // rescheduled or already advanced before its task starts. Re-read the
+    // current row and run that latest snapshot when it still matches the
+    // claimed slot.
+    let mut fresh_snapshot: Option<Value> = None;
+    if !manual && event.is_none() {
+        let Some(current) = find_automation(&id) else {
+            return;
+        };
+        let snapshot_run_count = snapshot.get("runCount").and_then(Value::as_i64).unwrap_or(0);
+        if current.get("status").and_then(Value::as_str) != Some("active")
+            || current.get("runCount").and_then(Value::as_i64).unwrap_or(0) != snapshot_run_count
+            || current.get("nextDueAt").and_then(Value::as_i64) != snapshot.get("nextDueAt").and_then(Value::as_i64)
+            || current.get("trigger") != snapshot.get("trigger")
+        {
+            return;
+        }
+        fresh_snapshot = Some(current);
+    }
+    let snapshot = fresh_snapshot.as_ref().unwrap_or(snapshot);
     let now = crate::types::now_ms();
     let due = snapshot.get("nextDueAt").and_then(|v| v.as_i64()).unwrap_or(now);
     let late = !manual && event.is_none() && (now - due >= 60_000);
@@ -1459,14 +1498,23 @@ pub(crate) async fn execute_automation(
             if let Some((owner, info)) = subagent_job {
                 crate::job::start_subagent(&s.engine, &s.jobs, &s.bus, &owner, &info);
             }
-            automation_store_update(&id, move |obj| {
+            let mut settled = false;
+            automation_store_update(&id, |obj| {
+                if obj.get("status").and_then(Value::as_str) == Some("done")
+                    || obj.get("runCount").and_then(Value::as_i64).unwrap_or(0) != snapshot_run_count
+                {
+                    return;
+                }
                 obj.insert("runCount".to_string(), json!(runs));
                 obj.insert("lastRunAt".to_string(), json!(now));
                 obj.insert("lastOutcome".to_string(), json!(if late { "late" } else { "fired" }));
                 obj.insert("lastOutput".to_string(), json!(summary));
                 obj.insert("_lastMessageID".to_string(), json!(message_id));
+                settled = true;
             });
-            apply_advance(false);
+            if settled {
+                apply_advance(false);
+            }
         }
         "shell" => {
             let Some(owner) = snapshot.get("sessionID").and_then(|v| v.as_str()).map(str::to_owned) else {
@@ -1494,10 +1542,20 @@ pub(crate) async fn execute_automation(
             // Settle the run at launch (runCount + schedule advance), before
             // the command exits, so the next slot can start promptly. The
             // outcome/output note is applied by the detached waiter.
-            automation_store_update(&id, move |obj| {
+            let mut launched = false;
+            automation_store_update(&id, |obj| {
+                if obj.get("status").and_then(Value::as_str) == Some("done")
+                    || obj.get("runCount").and_then(Value::as_i64).unwrap_or(0) != snapshot_run_count
+                {
+                    return;
+                }
                 obj.insert("runCount".to_string(), json!(runs));
                 obj.insert("lastRunAt".to_string(), json!(now));
+                launched = true;
             });
+            if !launched {
+                return;
+            }
             apply_advance(false);
             let bg_state = s.clone();
             let bg_id = id.clone();
@@ -1711,7 +1769,13 @@ pub(crate) async fn execute_automation(
                 summary.push_str(&bounded);
             }
             let summary = cap_output_bytes(&summary, 32 * 1024);
-            automation_store_update(&id, move |obj| {
+            let mut settled = false;
+            automation_store_update(&id, |obj| {
+                if obj.get("status").and_then(Value::as_str) == Some("done")
+                    || obj.get("runCount").and_then(Value::as_i64).unwrap_or(0) != snapshot_run_count
+                {
+                    return;
+                }
                 obj.insert("runCount".to_string(), json!(runs));
                 obj.insert("lastRunAt".to_string(), json!(now));
                 obj.insert("lastOutcome".to_string(), json!(if late { "late" } else { "fired" }));
@@ -1727,12 +1791,15 @@ pub(crate) async fn execute_automation(
                     // An edit that changed state while the program ran wins.
                     let current = obj.get("state").cloned().unwrap_or(Value::Null);
                     if current == snapshot_state {
-                        obj.insert("state".to_string(), st);
+                        obj.insert("state".to_string(), json!(st));
                     }
                 }
                 obj.insert("_failures".to_string(), json!(0));
+                settled = true;
             });
-            apply_advance(done);
+            if settled {
+                apply_advance(done);
+            }
         }
         _ => {}
     }
@@ -2251,7 +2318,52 @@ fn sync_automations_from_db(db: &crate::storage::Db) {
     *guard = rows;
 }
 
-pub(crate) async fn tick_automations(s: &crate::AppState) {
+/// Merge rows created by another process while this process holds the
+/// scheduler lease without overwriting locally-owned in-flight state.
+fn merge_automations_from_db(db: &crate::storage::Db) {
+    let Ok(rows) = db.list_automations() else {
+        return;
+    };
+    let mut guard = lock_automations();
+    for row in rows {
+        let Some(id) = row.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !guard.iter().any(|entry| entry.get("id").and_then(Value::as_str) == Some(id)) {
+            guard.push(row);
+        }
+    }
+}
+
+/// Upstream `automation.ts` boot rewake: an automation records only its last
+/// admitted inbox id; a crash between admission and the session claiming the
+/// item loses the wake, so the leader wakes each distinct owning session while
+/// the item is still pending (staged reverts stay asleep).
+pub(crate) fn rewake_pending_automations(state: &crate::AppState) {
+    let Ok(rows) = state.engine.db.list_automations() else {
+        return;
+    };
+    let mut sessions: Vec<String> = Vec::new();
+    for row in rows {
+        let Some(message_id) = row.get("_lastMessageID").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(Some(session_id)) = state.engine.db.inbox_pending_session(message_id) else {
+            continue;
+        };
+        if !sessions.contains(&session_id) {
+            sessions.push(session_id);
+        }
+    }
+    for session_id in sessions {
+        if !state.engine.exists(&session_id) || session_has_staged_revert(&state.engine, &session_id) {
+            continue;
+        }
+        spawn_automation_wake(state, &session_id);
+    }
+}
+
+pub(crate) async fn tick_automations(s: &crate::AppState) -> bool {
     let now_lease = crate::types::now_ms();
     let owner = automation_leader_owner();
     let leader = claim_automation_leader_cached(&s.engine.db, owner, now_lease);
@@ -2259,7 +2371,10 @@ pub(crate) async fn tick_automations(s: &crate::AppState) {
         if follower_sync_due(&s.engine.db, now_lease) {
             sync_automations_from_db(&s.engine.db);
         }
-        return;
+        return false;
+    }
+    if follower_sync_due(&s.engine.db, now_lease) {
+        merge_automations_from_db(&s.engine.db);
     }
     // The global tick lock only serializes selection/claim plus the cheap
     // expired/disabled transitions. Long shell/code/model actions execute in
@@ -2352,6 +2467,7 @@ pub(crate) async fn tick_automations(s: &crate::AppState) {
     if watch_reconcile_due(s, now_lease) {
         reconcile_automation_event_watches(s).await;
     }
+    true
 }
 
 /// Spawns the background automation scheduler. Wakes on a bounded interval,
@@ -2360,9 +2476,18 @@ pub fn spawn_automation_scheduler(state: crate::AppState) -> tokio::task::JoinHa
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(AUTOMATION_SCHEDULER_INTERVAL_MS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut rewoke = false;
         loop {
             interval.tick().await;
-            tick_automations(&state).await;
+            let leader = tick_automations(&state).await;
+            if leader {
+                if !rewoke {
+                    rewake_pending_automations(&state);
+                    rewoke = true;
+                }
+            } else {
+                rewoke = false;
+            }
         }
     })
 }

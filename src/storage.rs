@@ -2170,6 +2170,50 @@ impl Db {
         Ok(found != 0)
     }
 
+    /// Session owning a pending inbox row, used by automation boot rewake.
+    pub fn inbox_pending_session(&self, id: &str) -> anyhow::Result<Option<String>> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT session_id FROM inbox_items WHERE id = ?1 AND COALESCE(consumed, 0) = 0 LIMIT 1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// `(session_id, kind)` of an inbox row with this id, pending or consumed.
+    pub fn inbox_row_meta(&self, id: &str) -> anyhow::Result<Option<(String, String)>> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT session_id, COALESCE(kind, '') FROM inbox_items WHERE id = ?1 LIMIT 1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// One persisted message row by id, with its session id.
+    pub fn message_by_id(&self, id: &str) -> anyhow::Result<Option<(String, Value)>> {
+        let c = self.conn.lock().unwrap();
+        let row: Option<(String, String)> = c
+            .query_row(
+                "SELECT session_id, data_json FROM messages WHERE id = ?1 LIMIT 1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((session_id, text)) = row else {
+            return Ok(None);
+        };
+        let mut value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if let Some(obj) = value.as_object_mut() {
+            obj.entry("id".to_string()).or_insert_with(|| serde_json::json!(id));
+        }
+        Ok(Some((session_id, value)))
+    }
+
     /// Delete pending inbox rows enqueued at/after `seq` (revert commit).
     pub fn delete_inbox_from_seq(&self, session_id: &str, seq: i64) -> anyhow::Result<()> {
         let c = self.conn.lock().unwrap();

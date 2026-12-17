@@ -970,6 +970,16 @@ impl Engine {
         Ok(info)
     }
 
+    /// Load a DB-only session (info, transcript, inbox) into memory so
+    /// boot paths such as automation rewake can run prompts on it.
+    pub fn hydrate_session(&self, id: &str) -> bool {
+        let Some(info) = self.find_info(id) else {
+            return false;
+        };
+        self.ensure_loaded(id, &info);
+        true
+    }
+
     /// Memory first, then the DB row (`storage::Db::get_session`).
     fn find_info(&self, id: &str) -> Option<Value> {
         if let Some(info) = self.get(id) {
