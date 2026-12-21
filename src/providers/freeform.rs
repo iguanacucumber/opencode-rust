@@ -522,6 +522,41 @@ pub(crate) fn custom_call_name(call: &Value) -> Option<&str> {
 
 /// Replay assistant tool calls as custom calls when their tool is declared
 /// custom in the current request (upstream Chat `lowerToolCall`).
+pub(crate) fn rewrite_chat_tool_calls_value(tool_calls: &mut Value, customs: &CustomTools) {
+    if customs.is_empty() {
+        return;
+    }
+    let rewrite_one = |call: &Value| -> Option<Value> {
+        let name = call_name(call)?;
+        let custom = customs.get(name)?;
+        let id = call_id(call)?;
+        let input = call_input(call);
+        Some(json!({
+            "id": id,
+            "type": "custom",
+            "custom": {
+                "name": name,
+                "input": raw_input(custom, &input),
+            },
+        }))
+    };
+    match tool_calls {
+        Value::Array(calls) => {
+            for call in calls.iter_mut() {
+                if let Some(rewritten) = rewrite_one(call) {
+                    *call = rewritten;
+                }
+            }
+        }
+        Value::Object(_) => {
+            if let Some(rewritten) = rewrite_one(tool_calls) {
+                *tool_calls = rewritten;
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn rewrite_chat_tool_calls(messages: &mut [ChatMessage], customs: &CustomTools) {
     if customs.is_empty() {
         return;
@@ -533,35 +568,7 @@ pub(crate) fn rewrite_chat_tool_calls(messages: &mut [ChatMessage], customs: &Cu
         let Some(tool_calls) = message.tool_calls.as_mut() else {
             continue;
         };
-        let rewrite_one = |call: &Value| -> Option<Value> {
-            let name = call_name(call)?;
-            let custom = customs.get(name)?;
-            let id = call_id(call)?;
-            let input = call_input(call);
-            Some(json!({
-                "id": id,
-                "type": "custom",
-                "custom": {
-                    "name": name,
-                    "input": raw_input(custom, &input),
-                },
-            }))
-        };
-        match tool_calls {
-            Value::Array(calls) => {
-                for call in calls.iter_mut() {
-                    if let Some(rewritten) = rewrite_one(call) {
-                        *call = rewritten;
-                    }
-                }
-            }
-            Value::Object(_) => {
-                if let Some(rewritten) = rewrite_one(tool_calls) {
-                    *tool_calls = rewritten;
-                }
-            }
-            _ => {}
-        }
+        rewrite_chat_tool_calls_value(tool_calls, customs);
     }
 }
 

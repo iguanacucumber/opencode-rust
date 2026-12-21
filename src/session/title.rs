@@ -402,6 +402,9 @@ async fn apply_title_hook(
     system: &mut String,
     messages: &mut Vec<ChatMessage>,
 ) -> Result<(Option<String>, Value), String> {
+    if !crate::plugin_host::has_active_plugins_async(directory).await {
+        return Ok((None, Value::Null));
+    }
     // Upstream `SessionModelRequest.title` draft shape: AI messages carry
     // `content` as an array of text parts, not a bare string.
     let hook_messages: Vec<Value> = messages
@@ -512,7 +515,7 @@ async fn attempt_title(
         }
         *std::sync::Arc::make_mut(&mut request_model.settings) = Value::Object(settings);
     }
-    let mut stream = provider.stream_chat(&request_model, &messages, &[], session_id, &[]).await.ok()?;
+    let mut stream = provider.stream_chat_owned(&request_model, messages, &[], session_id, &[]).await.ok()?;
     use futures_util::StreamExt as _;
     let mut text = String::new();
     let mut usage = Value::Null;

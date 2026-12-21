@@ -880,11 +880,8 @@ pub(crate) fn project_id_for_directory(directory: &str, server_directory: &str) 
 fn stored_media_part(db: &Db, part: &Value) -> Option<Value> {
     use base64::Engine as _;
     if let Some(media) = crate::providers::media_part_data(part) {
-        return Some(crate::providers::internal_media_part(
-            &media.mime,
-            &media.data,
-            media.name.as_deref(),
-        ));
+        let crate::providers::ContentMedia { mime, data, name } = media;
+        return Some(crate::providers::internal_media_part_owned(mime, data, name.as_deref()));
     }
     let mime = part.get("mime").and_then(Value::as_str).map(str::to_string);
     let name = part
@@ -910,7 +907,7 @@ fn stored_media_part(db: &Db, part: &Value) -> Option<Value> {
                 .map(|mime| mime.trim().to_ascii_lowercase())
                 .filter(|mime| !mime.is_empty());
             let mime = mime.or(declared).unwrap_or_else(|| "application/octet-stream".to_string());
-            return Some(crate::providers::internal_media_part(&mime, &data, name.as_deref()));
+            return Some(crate::providers::internal_media_part_owned(mime, data, name.as_deref()));
         }
         if let Some(hash) = uri.strip_prefix("media:") {
             if let Ok(Some((bytes, stored_mime))) = db.get_blob(hash) {
@@ -919,7 +916,7 @@ fn stored_media_part(db: &Db, part: &Value) -> Option<Value> {
                     .or_else(|| (!stored_mime.is_empty()).then_some(stored_mime))
                     .unwrap_or_else(|| "application/octet-stream".to_string());
                 let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-                return Some(crate::providers::internal_media_part(&mime, &data, name.as_deref()));
+                return Some(crate::providers::internal_media_part_owned(mime, data, name.as_deref()));
             }
         }
     }
@@ -934,14 +931,46 @@ fn stored_media_part(db: &Db, part: &Value) -> Option<Value> {
                 .or_else(|| (!stored_mime.is_empty()).then_some(stored_mime))
                 .unwrap_or_else(|| "application/octet-stream".to_string());
             let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-            return Some(crate::providers::internal_media_part(&mime, &data, name.as_deref()));
+            return Some(crate::providers::internal_media_part_owned(mime, data, name.as_deref()));
         }
     }
     if let Some(data) = part.get("data").and_then(Value::as_str) {
         let mime = mime.unwrap_or_else(|| "application/octet-stream".to_string());
-        return Some(crate::providers::internal_media_part(&mime, data, name.as_deref()));
+        return Some(crate::providers::internal_media_part_owned(mime, data.to_string(), name.as_deref()));
     }
     None
+}
+
+/// Fast check for an inline `data:...;base64,...` tool-result file item.
+/// Avoids reading config/flag state for ordinary text-only messages.
+fn message_has_tool_file_data_uri(msg: &Value) -> bool {
+    let Some(parts) = msg.get("content").and_then(Value::as_array) else {
+        return false;
+    };
+    parts.iter().any(|part| {
+        if part.get("type").and_then(Value::as_str) != Some("tool") {
+            return false;
+        }
+        let status = part.pointer("/state/status").and_then(Value::as_str).unwrap_or("");
+        if !matches!(status, "completed" | "error") {
+            return false;
+        }
+        part.pointer("/state/content")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("type").and_then(Value::as_str) == Some("file")
+                        && item
+                            .get("uri")
+                            .and_then(Value::as_str)
+                            .is_some_and(|uri| {
+                                uri.strip_prefix("data:")
+                                    .and_then(|rest| rest.split_once(','))
+                                    .is_some_and(|(meta, _)| meta.split(';').any(|piece| piece.eq_ignore_ascii_case("base64")))
+                            })
+                })
+            })
+    })
 }
 
 fn tool_result_text_and_media(db: &Db, items: &[Value]) -> (String, Vec<Value>) {
@@ -1181,6 +1210,7 @@ impl Engine {
         if lock_unpoisoned(&self.sessions).contains_key(id) {
             return;
         }
+        self.migrate_inline_tool_media(id);
         let messages = self.db.list_messages(id).unwrap_or_default();
         lock_unpoisoned(&self.sessions).entry(id.to_string()).or_insert(SessionState {
             info: info.clone(),
@@ -1221,6 +1251,7 @@ impl Engine {
         if lock_unpoisoned(&self.running).contains(id) {
             return;
         }
+        let mut cleared = false;
         if let Some(state) = sessions.get_mut(id)
             && state.messages_loaded
             && !state.messages.is_empty()
@@ -1234,6 +1265,11 @@ impl Engine {
             state.messages.clear();
             state.messages.shrink_to_fit();
             state.messages_loaded = false;
+            cleared = true;
+        }
+        drop(sessions);
+        if cleared {
+            allocator_trim::trim();
         }
     }
 
@@ -1637,6 +1673,7 @@ impl Engine {
         if !needs {
             return;
         }
+        self.migrate_inline_tool_media(id);
         let messages = self.db.list_messages(id).unwrap_or_default();
         if let Some(s) = lock_unpoisoned(&self.sessions).get_mut(id) {
             s.messages = messages;
@@ -1655,6 +1692,7 @@ impl Engine {
             return Ok((info, messages));
         }
         if let Some((info, false, _)) = existing {
+            self.migrate_inline_tool_media(id);
             let messages = self.db.list_messages(id).unwrap_or_default();
             if let Some(s) = lock_unpoisoned(&self.sessions).get_mut(id) {
                 s.messages = messages.clone();
@@ -1664,6 +1702,7 @@ impl Engine {
             return Ok((info, messages));
         }
         let info = self.db.get_active_session(id).unwrap_or_default().context("session not found")?;
+        self.migrate_inline_tool_media(id);
         let messages = self.db.list_messages(id).unwrap_or_default();
         lock_unpoisoned(&self.sessions).insert(
             id.to_string(),
@@ -1812,10 +1851,19 @@ impl Engine {
         self.db
             .upsert_session(&info)
             .map_err(|e| storage_permanent_error(&e).unwrap_or_else(|| SessionError::Storage(e.to_string())))?;
+        let fork_directory = session_location_directory(&info).unwrap_or_else(|| self.directory.clone());
         for m in &copied {
+            let mut stored = m.clone();
+            if message_has_tool_file_data_uri(&stored) {
+                self.externalize_message_tool_media(&new_id, &mut stored, &fork_directory);
+            }
             self.db
-                .insert_message(&new_id, m)
+                .insert_message(&new_id, &stored)
                 .map_err(|e| storage_permanent_error(&e).unwrap_or_else(|| SessionError::Storage(e.to_string())))?;
+            let message_id = stored.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            if !message_id.is_empty() {
+                self.record_message_media_refs(&new_id, &message_id, &stored);
+            }
         }
         // All copied rows are durable above; keep the fork info-only so a
         // large fork does not duplicate the transcript in RAM.
@@ -1848,6 +1896,30 @@ impl Engine {
         }
         self.release_loaded_transcript(id);
         Ok(info)
+    }
+
+    /// Fast token estimate for the active context when the full transcript is
+    /// already cached in RAM and covers every persisted row. Used by the
+    /// per-step auto-compaction threshold check to avoid loading/parsing the
+    /// whole transcript from SQLite on every model step.
+    pub(crate) fn cached_context_token_estimate(&self, id: &str) -> Option<(bool, u64)> {
+        let db_ids = self.db.message_ids(id).ok()?;
+        let sessions = lock_unpoisoned(&self.sessions);
+        let state = sessions.get(id).filter(|state| state.messages_loaded)?;
+        if state.messages.is_empty() {
+            return None;
+        }
+        let known: HashSet<&str> = state.messages.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).collect();
+        if !db_ids.iter().all(|message_id| known.contains(message_id.as_str())) {
+            return None;
+        }
+        let last_is_compaction = state
+            .messages
+            .last()
+            .is_some_and(|message| message.get("type").and_then(Value::as_str) == Some("compaction"));
+        let start = state.messages.iter().rposition(is_completed_compaction).unwrap_or(0);
+        let chars: u64 = state.messages[start..].iter().map(message_char_estimate).sum();
+        Some((last_is_compaction, estimate_tokens(chars)))
     }
 
     /// Estimated context usage for a session, in the exact wire shape of
@@ -4212,6 +4284,167 @@ impl Engine {
         }
     }
 
+    /// With `experimental.media_blob` on, move inline tool-result `data:`
+    /// file items into the content-addressed blob store and replace their
+    /// `uri` with a `media:<hash>` ref before the assistant message is stored
+    /// or cached (upstream `SessionBlob.externalize`). Large image reads would
+    /// otherwise be duplicated inline in SQLite and every in-memory transcript.
+    fn externalize_message_tool_media(&self, session_id: &str, msg: &mut Value, directory: &str) -> bool {
+        let message_id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        if message_id.is_empty() || !crate::config::experimental_media_blob(directory) {
+            return false;
+        }
+        let mut changed = false;
+        let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+            return false;
+        };
+        for part in parts.iter_mut() {
+            if part.get("type").and_then(Value::as_str) != Some("tool") {
+                continue;
+            }
+            let status = part.pointer("/state/status").and_then(Value::as_str).unwrap_or("");
+            if !matches!(status, "completed" | "error") {
+                continue;
+            }
+            let Some(items) = part.pointer_mut("/state/content").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for item in items.iter_mut() {
+                if item.get("type").and_then(Value::as_str) != Some("file") {
+                    continue;
+                }
+                let Some(bytes) = ({
+                    let Some(uri) = item.get("uri").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(payload) = uri
+                        .strip_prefix("data:")
+                        .and_then(|rest| rest.split_once(','))
+                        .filter(|(meta, _)| meta.split(';').any(|piece| piece.eq_ignore_ascii_case("base64")))
+                        .map(|(_, payload)| payload)
+                    else {
+                        continue;
+                    };
+                    base64_decode(payload)
+                }) else {
+                    continue;
+                };
+                let hash = crate::storage::sha256_hex(&bytes);
+                let mime = item
+                    .get("mime")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                let already_stored = matches!(self.db.get_blob(&hash), Ok(Some(_)));
+                if !already_stored
+                    && let Err(error) = self.db.put_blob(&hash, &bytes, &mime)
+                {
+                    tracing::error!(
+                        "failed to store blob {hash} (mime {mime}) for session {session_id} message {message_id}: {error}"
+                    );
+                    continue;
+                }
+                if let Err(error) = self.db.add_ref(&hash, session_id, &message_id) {
+                    tracing::error!(
+                        "failed to record blob {hash} reference for session {session_id} message {message_id}: {error}"
+                    );
+                    if !already_stored && !self.blob_is_catalogued(&hash) && !self.db.blob_referenced(&hash) {
+                        if let Err(error) = self.db.delete_blob(&hash) {
+                            tracing::error!(
+                                "failed to remove unreferenced blob {hash} for session {session_id} message {message_id}: {error}"
+                            );
+                        }
+                    }
+                    continue;
+                }
+                item["uri"] = Value::String(format!("media:{hash}"));
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn session_directory_for_media(&self, session_id: &str) -> String {
+        self.find_info(session_id)
+            .as_ref()
+            .and_then(session_location_directory)
+            .unwrap_or_else(|| self.directory.clone())
+    }
+
+    /// One-time lazy backfill for sessions written before tool media was
+    /// externalized: rewrite inline `data:` tool-file URIs to `media:<hash>`
+    /// refs row by row, keeping memory bounded to one message at a time.
+    fn migrate_inline_tool_media(&self, session_id: &str) {
+        let directory = self.session_directory_for_media(session_id);
+        if !crate::config::experimental_media_blob(&directory) {
+            return;
+        }
+        let mut after_rowid = 0i64;
+        loop {
+            let Ok(Some((rowid, message_id, json))) = self.db.first_message_row_with_data_uri(session_id, after_rowid) else {
+                break;
+            };
+            after_rowid = rowid;
+            let Ok(mut msg) = serde_json::from_str::<Value>(&json) else {
+                continue;
+            };
+            if !message_has_tool_file_data_uri(&msg) {
+                continue;
+            }
+            if self.externalize_message_tool_media(session_id, &mut msg, &directory) {
+                if let Err(error) = self.db.update_message_data_json(session_id, &message_id, &msg) {
+                    tracing::warn!(session = session_id, message = message_id, %error, "failed to persist externalized tool media");
+                }
+            }
+        }
+    }
+
+    /// Record blob refs for any `media:<hash>` references already present in
+    /// a copied/incoming message row (fork copies, existing refs).
+    fn record_message_media_refs(&self, session_id: &str, message_id: &str, msg: &Value) {
+        let add = |uri: &str| {
+            let Some(hash) = uri.strip_prefix("media:") else {
+                return;
+            };
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                return;
+            }
+            if let Err(error) = self.db.add_ref(hash, session_id, message_id) {
+                tracing::warn!(session = session_id, message = message_id, hash, %error, "failed to record copied media blob ref");
+            }
+        };
+        if let Some(files) = msg.get("files").and_then(Value::as_array) {
+            for file in files {
+                if let Some(uri) = file.get("uri").and_then(Value::as_str) {
+                    add(uri);
+                }
+                if let Some(hash) = file.get("media").and_then(Value::as_str) {
+                    add(&format!("media:{}", hash.strip_prefix("media:").unwrap_or(hash)));
+                }
+            }
+        }
+        if let Some(parts) = msg.get("content").and_then(Value::as_array) {
+            for part in parts {
+                if part.get("type").and_then(Value::as_str) == Some("tool") {
+                    if let Some(items) = part.pointer("/state/content").and_then(Value::as_array) {
+                        for item in items {
+                            if let Some(uri) = item.get("uri").and_then(Value::as_str) {
+                                add(uri);
+                            }
+                        }
+                    }
+                } else if matches!(part.get("type").and_then(Value::as_str), Some("file" | "media" | "image")) {
+                    if let Some(uri) = part.get("uri").and_then(Value::as_str) {
+                        add(uri);
+                    }
+                    if let Some(hash) = part.get("media").and_then(Value::as_str) {
+                        add(&format!("media:{}", hash.strip_prefix("media:").unwrap_or(hash)));
+                    }
+                }
+            }
+        }
+    }
+
     /// Async prompt-loop message store: DB failures are logged and
     /// execution continues memory-only (no HTTP response exists to
     /// fail). On `SQLITE_FULL` the stored RAM copy is annotated with
@@ -4236,6 +4469,10 @@ impl Engine {
     }
 
     fn push_message_inner(&self, session_id: &str, mut msg: Value, checked: bool) -> Result<(), SessionError> {
+        if message_has_tool_file_data_uri(&msg) {
+            let directory = self.session_directory_for_media(session_id);
+            self.externalize_message_tool_media(session_id, &mut msg, &directory);
+        }
         let mut insert_failed = false;
         if let Err(e) = self.db.insert_message(session_id, &msg) {
             insert_failed = true;
@@ -5788,7 +6025,7 @@ impl Engine {
             let mut reasoning_started = false;
             let mut started_tool_inputs: HashSet<usize> = HashSet::new();
             let mut first_token_at: Option<i64> = None;
-            let mut stream = match provider.stream_chat(&model, &msgs, &tool_defs, session_id, trace_headers).await {
+            let mut stream = match provider.stream_chat_owned(&model, msgs, &tool_defs, session_id, trace_headers).await {
                 Ok(s) => s,
                 Err(e) => {
                     let e = e.context(format!("provider stream failed at step {} for session {session_id}", step + 1));
@@ -7324,6 +7561,11 @@ async fn apply_session_context_hook(
     messages: &mut Vec<ChatMessage>,
     tools: &mut Vec<ToolDef>,
 ) -> Result<(), String> {
+    // No plugin can observe or rewrite the context: skip serializing the full
+    // transcript (including image payloads) into a throwaway JSON value.
+    if !crate::plugin_host::has_active_plugins_async(directory).await {
+        return Ok(());
+    }
     let mut tools_map = serde_json::Map::new();
     for def in tools.iter() {
         tools_map.insert(
@@ -10606,7 +10848,7 @@ impl Engine {
             None => Vec::new(),
         };
         let mut stream = provider
-            .stream_chat(model, &messages, &tools, session_id, &[])
+            .stream_chat_owned(model, messages, &tools, session_id, &[])
             .await
             .map_err(|error| codemode_provider_call_error(&error))?;
         let mut text = String::new();

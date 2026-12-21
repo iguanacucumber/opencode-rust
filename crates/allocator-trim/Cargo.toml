@@ -1,0 +1,10 @@
+[package]
+name = "allocator-trim"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+description = "Safe no-op/glibc wrappers for allocator tuning and malloc_trim"
+
+[lib]
+path = "src/lib.rs"
