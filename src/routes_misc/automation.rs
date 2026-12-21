@@ -18,6 +18,9 @@ pub(crate) const AUTOMATION_SCHEDULER_INTERVAL_MS: u64 = 150;
 /// Upstream FAILED_RETRY: a timer whose prompt admission fails unexpectedly is
 /// retried after five minutes instead of on every tick.
 const AUTOMATION_FAILED_RETRY_MS: i64 = 5 * 60_000;
+/// Upstream `DISABLED_RETRY`: while automations are off in a directory, defer
+/// due timers and watches for an hour before reading that location's config again.
+const AUTOMATION_DISABLED_RETRY_MS: i64 = 3_600_000;
 
 pub(crate) fn automation_invalid(message: &str) -> axum::response::Response {
     err_status(
@@ -126,18 +129,8 @@ fn spawn_automation_wake(s: &crate::AppState, target_id: &str) {
 /// (upstream `Automation.pauseWith` → `sessions.synthetic`). A staged revert
 /// keeps the notice pending without waking the session; admission failures
 /// never undo or block the pause itself.
-fn admit_automation_pause_notice(
-    s: &crate::AppState,
-    session_id: &str,
-    automation_id: &str,
-    name: &str,
-    reason: &str,
-) {
-    let suffix = if reason.is_empty() {
-        String::new()
-    } else {
-        format!(": {reason}")
-    };
+fn admit_automation_pause_notice(s: &crate::AppState, session_id: &str, automation_id: &str, name: &str, reason: &str) {
+    let suffix = if reason.is_empty() { String::new() } else { format!(": {reason}") };
     let text = format!("Automation \"{name}\" ({automation_id}) paused{suffix}");
     let description = format!("Automation \"{name}\" paused");
     let metadata = json!({"automation": {"id": automation_id, "name": name}});
@@ -263,35 +256,50 @@ pub(crate) fn automation_session_policy(owner: Option<&Value>, directory: &str) 
 /// known agent visibility/mode (when our agent catalog knows the id; the
 /// legacy HTTP fixture's `general` stays accepted), subagent permission
 /// layer (session rules win over directory config), and model shape.
-fn validate_subagent_target(directory: &str, owner: Option<&Value>, subagent: &str, model: Option<&str>) -> Result<(), String> {
+fn valid_model_ref(model: &str) -> bool {
+    let (base, _variant) = split_model_variant(model);
+    base.split_once('/')
+        .is_some_and(|(p, mid)| !p.is_empty() && !mid.is_empty() && !p.contains('#'))
+        && _variant.is_none_or(|v| !v.is_empty())
+}
+
+fn validate_subagent_target(
+    directory: &str,
+    owner: Option<&Value>,
+    subagent: &str,
+    model: Option<&str>,
+    authorize: bool,
+) -> Result<(), String> {
     let Some(owner) = owner else {
         return Err("A prompt to a subagent needs a session to be its parent".to_string());
     };
     let owner_dir = session_directory(owner).unwrap_or_else(|| directory.to_string());
     let agents = crate::config::discover_agents(&owner_dir);
-    if let Some(agent) = agents
+    match agents
         .iter()
         .find(|agent| agent.get("id").and_then(Value::as_str) == Some(subagent))
     {
-        if agent.get("hidden").and_then(Value::as_bool) == Some(true) {
-            return Err(format!("Subagent {subagent} is hidden"));
+        Some(agent) => {
+            if agent.get("hidden").and_then(Value::as_bool) == Some(true) {
+                return Err(format!("Subagent {subagent} is hidden"));
+            }
+            if agent.get("mode").and_then(Value::as_str) == Some("primary") {
+                return Err(format!("Agent {subagent} is primary-only"));
+            }
         }
-        if agent.get("mode").and_then(Value::as_str) == Some("primary") {
-            return Err(format!("Agent {subagent} is primary-only"));
-        }
+        // The legacy HTTP fixture relies on the built-in `general` agent id.
+        None if subagent == "general" => {}
+        None => return Err(format!("Unknown subagent: {subagent}")),
     }
     if let Some(model) = model {
-        let (base, variant) = split_model_variant(model);
-        let valid = base
-            .split_once('/')
-            .is_some_and(|(p, mid)| !p.is_empty() && !mid.is_empty() && !p.contains('#'))
-            && variant.is_none_or(|v| !v.is_empty());
-        if !valid {
+        if !valid_model_ref(model) {
             return Err("action.to.model must be \"providerID/modelID[#variant]\"".to_string());
         }
     }
-    let effect = permission_effect_for_session(Some(owner), &owner_dir, "subagent", subagent)
-        .unwrap_or_else(|| "allow".to_string());
+    if !authorize {
+        return Ok(());
+    }
+    let effect = permission_effect_for_session(Some(owner), &owner_dir, "subagent", subagent).unwrap_or_else(|| "allow".to_string());
     // Upstream automation subagent authorization runs `permission.assert`
     // with `Unattended = [{action:"subagent", resource:"*", effect:"deny"}]`:
     // configured denies stay "Permission denied: subagent", while an otherwise
@@ -309,9 +317,7 @@ fn validate_subagent_target(directory: &str, owner: Option<&Value>, subagent: &s
     );
     match outcome {
         crate::permission_policy::UnattendedDecision::Allow => Ok(()),
-        crate::permission_policy::UnattendedDecision::Deny { message } => {
-            Err(format!("Cannot start subagent {subagent}: {message}"))
-        }
+        crate::permission_policy::UnattendedDecision::Deny { message } => Err(format!("Cannot start subagent {subagent}: {message}")),
         crate::permission_policy::UnattendedDecision::Ask { .. } => {
             Err(format!("Cannot start subagent {subagent}: Permission denied: subagent"))
         }
@@ -408,12 +414,191 @@ pub(crate) fn cron_field_matches(spec: &str, value: i64, min: i64, max: i64) -> 
     })
 }
 
-pub(crate) fn cron_next(expr: &str, now_ms: i64) -> Option<i64> {
+/// Resolves an IANA zone from an automation trigger/config; absent defaults to UTC.
+fn resolve_automation_zone(raw: Option<&str>) -> Result<chrono_tz::Tz, String> {
+    match raw {
+        Some(tz) => tz.parse::<chrono_tz::Tz>().map_err(|_| format!("Unknown time zone: {tz}")),
+        None => Ok(chrono_tz::UTC),
+    }
+}
+
+fn entry_zone(entry: &Value) -> chrono_tz::Tz {
+    entry
+        .get("tz")
+        .and_then(Value::as_str)
+        .and_then(|tz| tz.parse::<chrono_tz::Tz>().ok())
+        .unwrap_or(chrono_tz::UTC)
+}
+
+fn config_timezone(directory: &str) -> Option<String> {
+    dir_config_raw(directory).get("timezone").and_then(Value::as_str).map(str::to_owned)
+}
+
+/// Resolves the automation's stored IANA zone from the trigger (timer triggers
+/// only) or location config, falling back to UTC. Returns `(stored_tz, zone)`.
+fn automation_zone_for_trigger(trigger: &Value, directory: &str) -> Result<(String, chrono_tz::Tz), String> {
+    let raw = if trigger.get("type").and_then(Value::as_str) == Some("event") {
+        config_timezone(directory)
+    } else {
+        trigger
+            .get("tz")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| config_timezone(directory))
+    };
+    let stored = raw.unwrap_or_else(|| "UTC".to_string());
+    let zone = resolve_automation_zone(Some(&stored))?;
+    Ok((stored, zone))
+}
+
+fn iso_utc_string(ms: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp_millis(ms).map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+/// Relative `at` inputs are stored as their resolved instant, matching upstream.
+fn normalize_at_trigger(trigger: &mut Value, resolved_ms: i64) {
+    let Some(at) = trigger.get("at").and_then(Value::as_str).map(str::trim).map(str::to_owned) else {
+        return;
+    };
+    if at.to_ascii_lowercase().starts_with("in ") {
+        if let (Some(iso), Some(obj)) = (iso_utc_string(resolved_ms), trigger.as_object_mut()) {
+            obj.insert("at".to_string(), json!(iso));
+        }
+    }
+}
+
+fn has_zone_offset(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    if let Some(last) = bytes.last()
+        && matches!(last, b'z' | b'Z')
+        && bytes.len() >= 2
+        && bytes[bytes.len() - 2].is_ascii_digit()
+    {
+        return true;
+    }
+    let Some(pos) = input.rfind(['+', '-']) else {
+        return false;
+    };
+    if pos < 10 {
+        return false;
+    }
+    let tail = &input[pos + 1..];
+    let bytes = tail.as_bytes();
+    let digits = |range: std::ops::Range<usize>| bytes.get(range).is_some_and(|slice| slice.iter().all(u8::is_ascii_digit));
+    (bytes.len() == 4 && digits(0..4)) || (bytes.len() == 5 && bytes[2] == b':' && digits(0..2) && digits(3..5))
+}
+
+fn parse_naive_ms(input: &str) -> Option<i64> {
+    let s = input.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() < 10 {
+        return None;
+    }
+    let num = |a: usize, b: usize| -> Option<i64> { s.get(a..b)?.parse().ok() };
+    if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return None;
+    }
+    let year = num(0, 4)?;
+    let month = num(5, 7)?;
+    let day = num(8, 10)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    if chrono::NaiveDate::from_ymd_opt(i32::try_from(year).ok()?, u32::try_from(month).ok()?, u32::try_from(day).ok()?).is_none() {
+        return None;
+    }
+    let mut idx = 10usize;
+    let (mut hh, mut mm, mut ss, mut frac_ms) = (0i64, 0i64, 0i64, 0i64);
+    if idx < bytes.len() {
+        if bytes[idx] != b'T' && bytes[idx] != b' ' {
+            return None;
+        }
+        idx += 1;
+        hh = num(idx, idx + 2)?;
+        idx += 2;
+        if bytes.get(idx) != Some(&b':') {
+            return None;
+        }
+        idx += 1;
+        mm = num(idx, idx + 2)?;
+        idx += 2;
+        if bytes.get(idx) == Some(&b':') {
+            idx += 1;
+            ss = num(idx, idx + 2)?;
+            idx += 2;
+        }
+        if bytes.get(idx) == Some(&b'.') {
+            idx += 1;
+            let start = idx;
+            while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            let digits = s.get(start..idx)?;
+            if digits.is_empty() {
+                return None;
+            }
+            let mut padded = digits.to_owned();
+            while padded.len() < 3 {
+                padded.push('0');
+            }
+            frac_ms = padded[..3].parse().ok()?;
+        }
+    }
+    if idx != bytes.len() {
+        return None;
+    }
+    if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=60).contains(&ss) {
+        return None;
+    }
+    Some((days_from_civil(year, month, day) * 86_400 + hh * 3600 + mm * 60 + ss) * 1000 + frac_ms)
+}
+
+fn naive_to_zone_ms(zone: chrono_tz::Tz, naive_ms: i64, adjust_forward: bool) -> Option<i64> {
+    use chrono::TimeZone;
+    let naive = chrono::DateTime::from_timestamp_millis(naive_ms)?.naive_utc();
+    match zone.from_local_datetime(&naive) {
+        chrono::LocalResult::Single(dt) => Some(dt.timestamp_millis()),
+        chrono::LocalResult::Ambiguous(earliest, _latest) => Some(earliest.timestamp_millis()),
+        chrono::LocalResult::None if adjust_forward => {
+            for minutes in 1..=180 {
+                if let chrono::LocalResult::Single(dt) = zone.from_local_datetime(&(naive + chrono::Duration::minutes(minutes))) {
+                    return Some(dt.timestamp_millis());
+                }
+            }
+            None
+        }
+        chrono::LocalResult::None => None,
+    }
+}
+
+/// Upstream `parseTime` in the automation's zone.
+fn parse_time_in_zone(raw: &str, now: i64, zone: chrono_tz::Tz) -> Option<i64> {
+    let input = raw.trim();
+    let lower = input.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("in") {
+        if rest.chars().next().is_some_and(char::is_whitespace) {
+            let delay = parse_duration_ms(rest.trim_start())?;
+            if delay > 0 {
+                return Some(now + delay);
+            }
+            return None;
+        }
+    }
+    if has_zone_offset(input) {
+        return parse_iso_instant(input);
+    }
+    naive_to_zone_ms(zone, parse_naive_ms(input)?, true)
+}
+
+/// Next cron occurrence after `now_ms`, evaluated on local civil time in
+/// `zone`. Civil progression skips repeated fall-back wall times that already
+/// ran unless the current instant is itself in the repeated hour.
+pub(crate) fn cron_next_in_zone(expr: &str, now_ms: i64, zone: chrono_tz::Tz) -> Option<i64> {
+    use chrono::TimeZone;
     let fields: Vec<&str> = expr.split_whitespace().collect();
     if fields.len() != 5 {
         return None;
     }
-    // Validate each field parses as a numeric spec.
     let ranges = [(0i64, 59i64), (0, 23), (1, 31), (1, 12), (0, 7)];
     for (i, f) in fields.iter().enumerate() {
         let (lo, hi) = ranges[i];
@@ -430,7 +615,6 @@ pub(crate) fn cron_next(expr: &str, now_ms: i64) -> Option<i64> {
             }
         }
         if !cron_field_matches(f, lo, lo, hi) && *f != "*" && !f.starts_with("*/") {
-            // Ensure at least the low bound or some value in range could match later by brute scan below.
             let any = (lo..=hi).any(|v| cron_field_matches(f, v, lo, hi));
             if !any {
                 return None;
@@ -438,27 +622,57 @@ pub(crate) fn cron_next(expr: &str, now_ms: i64) -> Option<i64> {
             let _ = probe;
         }
     }
-    let start_minute = now_ms.div_euclid(60_000) + 1;
-    // Search up to ~4 years of minutes.
+    let local_now = zone.timestamp_millis_opt(now_ms).single()?.naive_local();
+    let local_now_ms = local_now.and_utc().timestamp_millis();
+    let start_minute = local_now_ms.div_euclid(60_000) + 1;
+    // Search up to ~4 years of local minutes.
     for minute in start_minute..start_minute + 2_200_000 {
-        let ts = minute * 60_000;
-        let days = ts.div_euclid(86_400_000);
-        let tod = ts.rem_euclid(86_400_000);
+        let local_ms = minute * 60_000;
+        let days = local_ms.div_euclid(86_400_000);
+        let tod = local_ms.rem_euclid(86_400_000);
         let (y, mo, d) = civil_from_days(days);
-        let _ = y;
         let hh = tod / 3_600_000;
         let mm = (tod % 3_600_000) / 60_000;
-        let dow = (days + 4).rem_euclid(7); // 0=Sunday
+        let dow = (days + 4).rem_euclid(7);
         if cron_field_matches(fields[0], mm, 0, 59)
             && cron_field_matches(fields[1], hh, 0, 23)
             && cron_field_matches(fields[2], d, 1, 31)
             && cron_field_matches(fields[3], mo, 1, 12)
-            && (cron_field_matches(fields[4], dow, 0, 7) || cron_field_matches(fields[4], dow % 7 + 7 - 7, 0, 7))
+            && (cron_field_matches(fields[4], dow, 0, 7) || (dow == 0 && cron_field_matches(fields[4], 7, 0, 7)))
         {
-            return Some(ts);
+            let Some(date) = chrono::NaiveDate::from_ymd_opt(y as i32, mo as u32, d as u32) else {
+                continue;
+            };
+            let Some(naive) = date.and_hms_opt(hh as u32, mm as u32, 0) else {
+                continue;
+            };
+            match zone.from_local_datetime(&naive) {
+                chrono::LocalResult::Single(dt) => {
+                    let ts = dt.timestamp_millis();
+                    if ts > now_ms {
+                        return Some(ts);
+                    }
+                }
+                chrono::LocalResult::Ambiguous(earliest, latest) => {
+                    let first = earliest.timestamp_millis();
+                    let second = latest.timestamp_millis();
+                    if first > now_ms {
+                        return Some(first);
+                    }
+                    if second > now_ms {
+                        return Some(second);
+                    }
+                }
+                chrono::LocalResult::None => {}
+            }
         }
     }
     None
+}
+
+/// UTC wrapper kept for callers without a stored zone.
+pub(crate) fn cron_next(expr: &str, now_ms: i64) -> Option<i64> {
+    cron_next_in_zone(expr, now_ms, chrono_tz::UTC)
 }
 
 pub(crate) fn scan_code_tools(code: &str) -> Vec<String> {
@@ -656,7 +870,11 @@ fn automation_advance_with_expires(
             }
         }
         "cron" => {
-            let next = trigger.get("cron").and_then(|v| v.as_str()).and_then(|c| cron_next(c, now));
+            let zone = entry_zone(entry);
+            let next = trigger
+                .get("cron")
+                .and_then(|v| v.as_str())
+                .and_then(|c| cron_next_in_zone(c, now, zone));
             match next {
                 Some(n) if expires.is_none_or(|e| n <= e) => (None, Some(n), true),
                 _ => (Some("done".to_string()), None, false),
@@ -680,8 +898,7 @@ pub(crate) fn automation_apply_advance(id: &str, snapshot: &Value, now: i64, man
             // Use the currently stored expiry: an edit during the run may have
             // extended or shortened it (upstream settle reads current state).
             let current_expires = obj.get("expires").and_then(Value::as_i64);
-            let (status, next, has_next) =
-                automation_advance_with_expires(snapshot, now, manual, force_done, current_expires);
+            let (status, next, has_next) = automation_advance_with_expires(snapshot, now, manual, force_done, current_expires);
             if let Some(st) = status {
                 obj.insert("status".to_string(), json!(st));
             }
@@ -725,11 +942,12 @@ pub(crate) fn cap_output_bytes(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_owned();
     }
-    let mut end = max;
+    let budget = max.saturating_sub("…".len());
+    let mut end = budget.min(s.len());
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}\n(truncated)", &s[..end])
+    format!("{}…", &s[..end])
 }
 
 pub(crate) struct CapturedCommand {
@@ -1039,9 +1257,7 @@ pub(crate) fn format_event_prompt(prompt: &str, input: &Value) -> String {
     // by hand because `serde_json::Value` maps are key-sorted without
     // `preserve_order`.
     let field = |key: &str| {
-        escape_event_json(
-            &serde_json::to_string(input.get(key).unwrap_or(&Value::Null)).unwrap_or_else(|_| "null".to_string()),
-        )
+        escape_event_json(&serde_json::to_string(input.get(key).unwrap_or(&Value::Null)).unwrap_or_else(|_| "null".to_string()))
     };
     let json = format!(
         "{{\"id\":{},\"timestamp\":{},\"data\":{}}}",
@@ -1072,8 +1288,20 @@ fn automation_text_line(text: &str, limit: usize) -> String {
             clean.push(ch);
         }
     }
-    if clean.chars().count() > limit {
-        let mut truncated: String = clean.chars().take(limit.saturating_sub(1)).collect();
+    // Count UTF-16 code units like upstream `.length` / `TextBoundary.head`;
+    // never cut a scalar in half at the budget.
+    if clean.encode_utf16().count() > limit {
+        let budget = limit.saturating_sub(1);
+        let mut units = 0usize;
+        let mut truncated = String::new();
+        for ch in clean.chars() {
+            let width = ch.len_utf16();
+            if units + width > budget {
+                break;
+            }
+            units += width;
+            truncated.push(ch);
+        }
         truncated.push('…');
         truncated
     } else {
@@ -1108,15 +1336,7 @@ pub(crate) fn automation_event_description(name: &str, trigger: &Value, event: O
     }
 }
 
-pub(crate) fn automation_handoff_metadata(
-    id: &str,
-    name: &str,
-    trigger: &Value,
-    run: i64,
-    due_at: i64,
-    late: bool,
-    manual: bool,
-) -> Value {
+pub(crate) fn automation_handoff_metadata(id: &str, name: &str, trigger: &Value, run: i64, due_at: i64, late: bool, manual: bool) -> Value {
     let mut automation = serde_json::Map::new();
     automation.insert("id".to_string(), json!(id));
     automation.insert("name".to_string(), json!(name));
@@ -1160,7 +1380,13 @@ fn admit_automation_handoff(
     }
     if existing_message.is_none() {
         s.engine
-            .add_synthetic_full(Some(message_id), target_id, text.to_owned(), Some(description), Some(metadata.clone()))
+            .add_synthetic_full(
+                Some(message_id),
+                target_id,
+                text.to_owned(),
+                Some(description),
+                Some(metadata.clone()),
+            )
             .map_err(|error| error.to_string())?;
     }
     if existing_inbox.is_none() {
@@ -1177,13 +1403,7 @@ fn admit_automation_handoff(
 /// Defer a failed timer run until `retry_delay_ms` from `now` without moving
 /// its due slot, or (when `retry_delay_ms` is None) only record the failure for
 /// a manual run. Stale results from an older run are dropped.
-fn automation_note_failure(
-    id: &str,
-    snapshot_run_count: i64,
-    now: i64,
-    output: &str,
-    retry_delay_ms: Option<i64>,
-) {
+fn automation_note_failure(id: &str, snapshot_run_count: i64, now: i64, output: &str, retry_delay_ms: Option<i64>) {
     let output = cap_output_bytes(output, 32 * 1024);
     let retry_at = retry_delay_ms.map(|delay| now + delay);
     automation_store_update(id, move |obj| {
@@ -1343,20 +1563,10 @@ pub(crate) async fn execute_automation(
         } else if manual {
             automation_note_failure(&id, snapshot_run_count, now, &reason, None);
         } else {
-            automation_note_failure(
-                &id,
-                snapshot_run_count,
-                now,
-                &reason,
-                Some(AUTOMATION_FAILED_RETRY_MS),
-            );
+            automation_note_failure(&id, snapshot_run_count, now, &reason, Some(AUTOMATION_FAILED_RETRY_MS));
         }
     };
-    let run_directory = snapshot
-        .get("directory")
-        .and_then(Value::as_str)
-        .unwrap_or(&s.directory)
-        .to_owned();
+    let run_directory = snapshot.get("directory").and_then(Value::as_str).unwrap_or(&s.directory).to_owned();
     if !run_directory.is_empty() && !std::path::Path::new(&run_directory).is_dir() {
         pause_with(&format!("Directory no longer exists: {run_directory}"));
         return;
@@ -1395,8 +1605,7 @@ pub(crate) async fn execute_automation(
                     pause_with(&format!("Target session {sess} no longer exists"));
                     return;
                 };
-                if let (Some(record_project), Some(target_project)) =
-                    (record_project, session_project_id(&target_info))
+                if let (Some(record_project), Some(target_project)) = (record_project, session_project_id(&target_info))
                     && record_project != target_project
                 {
                     pause_with(&format!("Target session {sess} moved to another project"));
@@ -1416,17 +1625,20 @@ pub(crate) async fn execute_automation(
                     pause_with("The session that created this automation no longer exists");
                     return;
                 };
-                if let (Some(record_project), Some(owner_project)) =
-                    (record_project, session_project_id(&owner_info))
+                if let (Some(record_project), Some(owner_project)) = (record_project, session_project_id(&owner_info))
                     && record_project != owner_project
                 {
                     pause_with("The session that created this automation moved to another project");
                     return;
                 }
                 let directory = snapshot.get("directory").and_then(Value::as_str).unwrap_or(&s.directory);
-                if let Err(reason) =
-                    validate_subagent_target(directory, Some(&owner_info), subagent, to.get("model").and_then(Value::as_str))
-                {
+                if let Err(reason) = validate_subagent_target(
+                    directory,
+                    Some(&owner_info),
+                    subagent,
+                    to.get("model").and_then(Value::as_str),
+                    true,
+                ) {
                     pause_with(&reason);
                     return;
                 }
@@ -1473,6 +1685,10 @@ pub(crate) async fn execute_automation(
                 && let Some(last) = snapshot.get("_lastMessageID").and_then(Value::as_str)
                 && s.engine.db.inbox_pending(last).unwrap_or(false)
             {
+                // The coalesced wake re-rings the durable doorbell (muted while reverted).
+                if let Err(error) = s.engine.db.set_doorbell(&target_id, true) {
+                    tracing::warn!(%error, "automation coalesce doorbell ring failed");
+                }
                 if !session_has_staged_revert(&s.engine, &target_id) {
                     spawn_automation_wake(s, &target_id);
                 }
@@ -1689,6 +1905,7 @@ pub(crate) async fn execute_automation(
                         owner_info.as_ref(),
                         subagent,
                         to.get("model").and_then(Value::as_str),
+                        true,
                     ) {
                         pause_with(&reason);
                         return;
@@ -1713,16 +1930,8 @@ pub(crate) async fn execute_automation(
                     match created {
                         Ok(info) => {
                             let child = info.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-                            if let Err(error) = admit_automation_handoff(
-                                s,
-                                &child,
-                                &send_message_id,
-                                &prompt,
-                                &description,
-                                &metadata,
-                            ) {
-                                let failures =
-                                    snapshot.get("_failures").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
+                            if let Err(error) = admit_automation_handoff(s, &child, &send_message_id, &prompt, &description, &metadata) {
+                                let failures = snapshot.get("_failures").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
                                 let bounded = cap_output_bytes(&error, 32 * 1024);
                                 automation_store_update(&id, move |obj| {
                                     obj.insert("_failures".to_string(), json!(failures));
@@ -1741,9 +1950,7 @@ pub(crate) async fn execute_automation(
                         }
                     }
                 } else {
-                    if let Err(error) =
-                        admit_automation_handoff(s, &owner, &send_message_id, &prompt, &description, &metadata)
-                    {
+                    if let Err(error) = admit_automation_handoff(s, &owner, &send_message_id, &prompt, &description, &metadata) {
                         let failures = snapshot.get("_failures").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
                         let bounded = cap_output_bytes(&error, 32 * 1024);
                         automation_store_update(&id, move |obj| {
@@ -1904,7 +2111,7 @@ fn disable_watch(id: &str, now: i64) {
             position.insert("cursor".to_string(), Value::Null);
         }
         obj.remove("_eventRetryAt");
-        obj.insert("_retryAt".to_string(), json!(now + 5_000));
+        obj.insert("_retryAt".to_string(), json!(now + AUTOMATION_DISABLED_RETRY_MS));
         obj.insert("time".to_string(), json!({"created": created, "updated": now}));
     });
 }
@@ -1915,18 +2122,12 @@ fn event_watch_authorization_error(state: &crate::AppState, entry: &Value, serve
         return Some("The session that authorized this watch moved or was deleted".to_string());
     };
     let directory = entry.get("directory").and_then(Value::as_str).unwrap_or("");
-    let project_moved = match (
-        entry.get("projectID").and_then(Value::as_str),
-        session_project_id(&owner),
-    ) {
+    let project_moved = match (entry.get("projectID").and_then(Value::as_str), session_project_id(&owner)) {
         (Some(record_project), Some(owner_project)) => record_project != owner_project,
         (Some(_), None) => true,
         _ => false,
     };
-    if session_directory(&owner).as_deref() != Some(directory)
-        || project_moved
-        || session_workspace_id(&owner).is_some()
-    {
+    if session_directory(&owner).as_deref() != Some(directory) || project_moved || session_workspace_id(&owner).is_some() {
         return Some("The session that authorized this watch moved or was deleted".to_string());
     }
     let expected_agent = entry.pointer("/_eventPosition/agent").and_then(Value::as_str).unwrap_or("");
@@ -1934,16 +2135,12 @@ fn event_watch_authorization_error(state: &crate::AppState, entry: &Value, serve
     if expected_agent.is_empty() || owner_agent != expected_agent {
         return Some("The session agent that authorized this watch changed".to_string());
     }
-    let effect = permission_effect_for_session(Some(&owner), directory, "opencode_watch_mcp_event", server)
-        .unwrap_or_else(|| "allow".to_string());
+    let effect =
+        permission_effect_for_session(Some(&owner), directory, "opencode_watch_mcp_event", server).unwrap_or_else(|| "allow".to_string());
     // Upstream event-watch authorization settles an asking rule through
     // `Unattended = [{action, resource: server, effect: "allow"}]`; configured
     // denies still block.
-    let unattended = [crate::permission_policy::Rule::new(
-        "opencode_watch_mcp_event",
-        server,
-        "allow",
-    )];
+    let unattended = [crate::permission_policy::Rule::new("opencode_watch_mcp_event", server, "allow")];
     let outcome = crate::permission_policy::evaluate_unattended(
         "opencode_watch_mcp_event",
         &[server.to_string()],
@@ -1956,9 +2153,7 @@ fn event_watch_authorization_error(state: &crate::AppState, entry: &Value, serve
     match outcome {
         crate::permission_policy::UnattendedDecision::Deny { message } => Some(message),
         crate::permission_policy::UnattendedDecision::Allow => None,
-        crate::permission_policy::UnattendedDecision::Ask { .. } => {
-            Some("Permission denied: opencode_watch_mcp_event".to_string())
-        }
+        crate::permission_policy::UnattendedDecision::Ask { .. } => Some("Permission denied: opencode_watch_mcp_event".to_string()),
     }
 }
 
@@ -1978,12 +2173,7 @@ fn event_watch_fresh_state(state: &crate::AppState, id: &str, server: &str, dire
         return Err("stopped");
     }
     if !directory.is_empty() && !std::path::Path::new(directory).is_dir() {
-        pause_watch_with(
-            Some(state),
-            id,
-            now,
-            &format!("Directory no longer exists: {directory}"),
-        );
+        pause_watch_with(Some(state), id, now, &format!("Directory no longer exists: {directory}"));
         persist_automation_by_id(&state.engine.db, id);
         return Err("stopped");
     }
@@ -2359,6 +2549,10 @@ pub(crate) fn rewake_pending_automations(state: &crate::AppState) {
         if !state.engine.exists(&session_id) || session_has_staged_revert(&state.engine, &session_id) {
             continue;
         }
+        // Poke only: a user stop silenced the durable doorbell since admission.
+        if !state.engine.db.doorbell(&session_id).unwrap_or(false) {
+            continue;
+        }
         spawn_automation_wake(state, &session_id);
     }
 }
@@ -2439,13 +2633,15 @@ pub(crate) async fn tick_automations(s: &crate::AppState) -> bool {
             }
             let directory = entry.get("directory").and_then(|v| v.as_str()).unwrap_or("").to_owned();
             if !directory.is_empty() && !automations_enabled(&directory) {
-                let already_disabled = entry.get("lastOutcome").and_then(|v| v.as_str()) == Some("disabled");
-                if !already_disabled {
-                    automation_store_update(&id, move |obj| {
-                        obj.insert("lastOutcome".to_string(), json!("disabled"));
-                    });
-                    changed_ids.push(id);
-                }
+                // Reading config can boot the location, so defer the due slot for an hour
+                // instead of polling every tick; the slot itself stays due to catch up.
+                let created = entry.pointer("/time/created").cloned().unwrap_or_else(|| json!(now));
+                automation_store_update(&id, move |obj| {
+                    obj.insert("lastOutcome".to_string(), json!("disabled"));
+                    obj.insert("_retryAt".to_string(), json!(now + AUTOMATION_DISABLED_RETRY_MS));
+                    obj.insert("time".to_string(), json!({"created": created, "updated": now}));
+                });
+                changed_ids.push(id);
                 continue;
             }
             claimed.push((run_guard, entry));
@@ -2543,6 +2739,58 @@ mod automation_trigger_tests {
     }
 
     #[test]
+    fn time_parsing_uses_automation_zone_and_offsets() {
+        let now = 1_793_534_400_000i64; // 2026-11-01T12:00:00Z
+        let ny: chrono_tz::Tz = "America/New_York".parse().unwrap();
+        let paris: chrono_tz::Tz = "Europe/Paris".parse().unwrap();
+        assert_eq!(
+            parse_time_in_zone("2026-11-02T09:30:00-05:00", now, ny),
+            parse_time_in_zone("2026-11-02 14:30:00Z", now, ny)
+        );
+        assert_eq!(
+            parse_time_in_zone("2026-11-02T09:30", now, ny),
+            parse_time_in_zone("2026-11-02T14:30:00Z", now, ny)
+        );
+        assert_eq!(
+            parse_time_in_zone("2026-11-02T09:30", now, paris),
+            parse_time_in_zone("2026-11-02T08:30:00Z", now, paris)
+        );
+        assert_eq!(parse_time_in_zone("in 5 minutes", now, ny), Some(now + 5 * 60_000));
+        assert_eq!(parse_time_in_zone("in 0 seconds", now, ny), None);
+        assert!(resolve_automation_zone(Some("Mars/Olympus")).is_err());
+    }
+
+    #[test]
+    fn cron_next_in_zone_keeps_wall_clock_across_dst() {
+        let ny: chrono_tz::Tz = "America/New_York".parse().unwrap();
+        // 2026-11-01T05:50:00Z is 01:50 EDT; the next */10 slot is 02:00 EST (07:00Z).
+        let before = chrono::DateTime::parse_from_rfc3339("2026-11-01T05:50:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            cron_next_in_zone("*/10 * * * *", before, ny),
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-11-01T07:00:00Z")
+                    .unwrap()
+                    .timestamp_millis()
+            )
+        );
+        // 01:30 EDT ran at 05:30Z; its repeated EST occurrence must not run again.
+        let after = chrono::DateTime::parse_from_rfc3339("2026-11-01T05:30:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            cron_next_in_zone("30 1 * * *", after, ny),
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-11-02T06:30:00Z")
+                    .unwrap()
+                    .timestamp_millis()
+            )
+        );
+        assert_eq!(cron_next_in_zone("0 0 31 2 *", before, ny), None);
+    }
+
+    #[test]
     fn cron_trigger_advances_to_next_slot() {
         // 2026-01-01T00:01:01Z -> next minute boundary 00:02:00Z.
         let now = 1_767_225_600_000 + 61_000;
@@ -2568,12 +2816,10 @@ mod automation_trigger_tests {
             "expires": 900_000
         });
         // Extended during the run: next slot 20m is now before expiry.
-        let (status, next, has_next) =
-            automation_advance_with_expires(&entry, 600_000, false, false, Some(3_600_000));
+        let (status, next, has_next) = automation_advance_with_expires(&entry, 600_000, false, false, Some(3_600_000));
         assert_eq!((status, next, has_next), (None, Some(1_200_000), true));
         // Shortened during the run: next slot is after the new expiry.
-        let (status, next, has_next) =
-            automation_advance_with_expires(&entry, 600_000, false, false, Some(750_000));
+        let (status, next, has_next) = automation_advance_with_expires(&entry, 600_000, false, false, Some(750_000));
         assert_eq!((status, next, has_next), (Some("done".to_string()), None, false));
     }
 
@@ -2738,12 +2984,21 @@ mod automation_trigger_tests {
         engine.switch_agent(&session_id, json!("review")).expect("switch agent");
 
         // The tool invocation still names the old agent; a kept code action update is rejected.
-        let error = update_automation_internal(&engine, &dir.display().to_string(), &id, json!({"state": {"step": 1}}), Some(&invocation))
-            .await
-            .expect_err("stale agent update must fail");
+        let error = update_automation_internal(
+            &engine,
+            &dir.display().to_string(),
+            &id,
+            json!({"state": {"step": 1}}),
+            Some(&invocation),
+        )
+        .await
+        .expect_err("stale agent update must fail");
         let bytes = axum::body::to_bytes(error.into_body(), 64 * 1024).await.expect("error body");
         let text = String::from_utf8_lossy(&bytes);
-        assert!(text.contains("Use the session's current agent for the automation"), "unexpected error: {text}");
+        assert!(
+            text.contains("Use the session's current agent for the automation"),
+            "unexpected error: {text}"
+        );
         assert_eq!(find_automation(&id).expect("stored automation")["state"], Value::Null);
 
         // HTTP updates without an invocation still succeed against the new agent.
@@ -3090,16 +3345,22 @@ pub(crate) async fn create_automation_internal(
             "seen": [],
         }));
     }
+    let (tz, zone) = match automation_zone_for_trigger(&trigger_json, &directory) {
+        Ok(value) => value,
+        Err(reason) => return Err(AutomationCreateError::Invalid(reason)),
+    };
+    let mut trigger_json = trigger_json;
     // First due time + trigger validation.
     let (next_due, every_ms): (Option<i64>, i64) = match ttype.as_str() {
         "at" => {
             let at = trigger_json.get("at").and_then(|v| v.as_str()).unwrap_or("");
-            let Some(ts) = parse_time_ms(at, now) else {
+            let Some(ts) = parse_time_in_zone(at, now, zone) else {
                 return Err(AutomationCreateError::Invalid(format!("Invalid time: {at}")));
             };
             if ts <= now {
                 return Err(AutomationCreateError::Invalid(format!("Time is in the past: {at}")));
             }
+            normalize_at_trigger(&mut trigger_json, ts);
             (Some(ts), 0)
         }
         "every" => {
@@ -3125,7 +3386,7 @@ pub(crate) async fn create_automation_internal(
         }
         "cron" => {
             let cron = trigger_json.get("cron").and_then(|v| v.as_str()).unwrap_or("");
-            match cron_next(cron, now) {
+            match cron_next_in_zone(cron, now, zone) {
                 Some(n) => (Some(n), 0),
                 None => return Err(AutomationCreateError::Invalid("Invalid cron expression".to_string())),
             }
@@ -3135,7 +3396,7 @@ pub(crate) async fn create_automation_internal(
     let _ = every_ms;
     let expires_ms: Option<i64> = match parsed.get("expires") {
         None | Some(Value::Null) => None,
-        Some(Value::String(e)) => match parse_time_ms(e, now) {
+        Some(Value::String(e)) => match parse_time_in_zone(e, now, zone) {
             Some(ts) => Some(ts),
             None => return Err(AutomationCreateError::Invalid(format!("Invalid time: {e}"))),
         },
@@ -3192,8 +3453,14 @@ pub(crate) async fn create_automation_internal(
                         }
                         json!({"session": sess})
                     } else if let Some(sub) = to_v.get("subagent").and_then(|v| v.as_str()) {
-                        validate_subagent_target(&directory, owner_info.as_ref(), sub, to_v.get("model").and_then(Value::as_str))
-                            .map_err(AutomationCreateError::Invalid)?;
+                        validate_subagent_target(
+                            &directory,
+                            owner_info.as_ref(),
+                            sub,
+                            to_v.get("model").and_then(Value::as_str),
+                            true,
+                        )
+                        .map_err(AutomationCreateError::Invalid)?;
                         let mut obj = json!({"subagent": sub});
                         if let Some(m) = to_v.get("model") {
                             if let Some(o) = obj.as_object_mut() {
@@ -3234,26 +3501,16 @@ pub(crate) async fn create_automation_internal(
                 }
                 let base_effect = crate::permission_policy::evaluate_all(&base_policy, action, resources);
                 let legacy = permission_effect_for_session(Some(owner), &owner_dir, action, &resources[0]);
-                let denied = matches!(base_effect.as_str(), "deny" | "ask")
-                    || matches!(legacy.as_deref(), Some("deny" | "ask"));
+                let denied = matches!(base_effect.as_str(), "deny" | "ask") || matches!(legacy.as_deref(), Some("deny" | "ask"));
                 if denied {
                     return Err(AutomationCreateError::Forbidden(format!("Permission denied: {action}")));
                 }
                 Ok(())
             };
-            match crate::shell_parse::permission_requests(
-                command,
-                &program,
-                &target,
-                &owner_dir,
-                project_root.as_deref(),
-                true,
-            ) {
+            match crate::shell_parse::permission_requests(command, &program, &target, &owner_dir, project_root.as_deref(), true) {
                 crate::shell_parse::ShellPermissionOutcome::Opaque { reason } => {
                     if crate::permission_policy::has_deny(&base_policy, "shell") {
-                        return Err(AutomationCreateError::Forbidden(
-                            crate::shell_parse::unverifiable_message(&reason),
-                        ));
+                        return Err(AutomationCreateError::Forbidden(crate::shell_parse::unverifiable_message(&reason)));
                     }
                     check_request("external_directory", &["*".to_string()])?;
                     check_request("shell", &[command.to_string()])?;
@@ -3316,17 +3573,6 @@ pub(crate) async fn create_automation_internal(
         .as_ref()
         .and_then(|i| i.get("projectID").and_then(|v| v.as_str()).map(str::to_owned))
         .unwrap_or_else(|| "global".to_string());
-    let tz = trigger_json
-        .get("tz")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned)
-        .or_else(|| {
-            dir_config_raw(&directory)
-                .get("timezone")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "UTC".to_string());
     let mut entry = json!({
         "id": crate::types::gen_id("aut"),
         "name": name,
@@ -3455,7 +3701,7 @@ async fn resolve_updated_action(
                         }
                         json!({"session": sess})
                     } else if let Some(sub) = to_v.get("subagent").and_then(Value::as_str) {
-                        validate_subagent_target(directory, owner_info, sub, to_v.get("model").and_then(Value::as_str))
+                        validate_subagent_target(directory, owner_info, sub, to_v.get("model").and_then(Value::as_str), true)
                             .map_err(AutomationCreateError::Invalid)?;
                         let mut obj = json!({"subagent": sub});
                         if let Some(m) = to_v.get("model")
@@ -3602,6 +3848,7 @@ async fn update_automation_internal(
 
     let mut trigger_changed = false;
     let mut trigger_next_due: Option<i64> = None;
+    let mut trigger_tz_update: Option<String> = None;
     let trigger = match parsed.get("trigger") {
         Some(trigger_input) => {
             let Some(trigger_obj) = trigger_input.as_object() else {
@@ -3613,24 +3860,45 @@ async fn update_automation_internal(
             if !matches!(ttype, "at" | "every" | "cron" | "event") {
                 return Err(automation_invalid(&format!("Unknown trigger type: {ttype}")));
             }
-            trigger_changed = trigger_input != &current_trigger;
+            let kept = trigger_input == &current_trigger;
+            let (stored_tz, zone) = if kept {
+                let stored = existing.get("tz").and_then(Value::as_str).unwrap_or("UTC").to_owned();
+                let zone = match resolve_automation_zone(Some(&stored)) {
+                    Ok(zone) => zone,
+                    Err(reason) => return Err(automation_invalid(&reason)),
+                };
+                (stored, zone)
+            } else {
+                match automation_zone_for_trigger(trigger_input, &directory) {
+                    Ok(value) => value,
+                    Err(reason) => return Err(automation_invalid(&reason)),
+                }
+            };
+            if !kept {
+                trigger_tz_update = Some(stored_tz);
+            }
+            trigger_changed = !kept;
             if ttype == "event" {
-                if trigger_obj.get("server").and_then(Value::as_str).is_none()
-                    || trigger_obj.get("event").and_then(Value::as_str).is_none()
+                if trigger_obj.get("server").and_then(Value::as_str).is_none() || trigger_obj.get("event").and_then(Value::as_str).is_none()
                 {
                     return Err(automation_invalid("event trigger requires server and event"));
                 }
                 trigger_input.clone()
+            } else if kept && ttype == "at" {
+                // A kept `at` may already be past; keep its stored trigger and slot.
+                trigger_input.clone()
             } else {
+                let mut stored_trigger = trigger_input.clone();
                 let next_due = match ttype {
                     "at" => {
                         let at = trigger_obj.get("at").and_then(Value::as_str).unwrap_or("");
-                        let Some(ts) = parse_time_ms(at, now) else {
+                        let Some(ts) = parse_time_in_zone(at, now, zone) else {
                             return Err(automation_invalid(&format!("Invalid time: {at}")));
                         };
                         if ts <= now {
                             return Err(automation_invalid(&format!("Time is in the past: {at}")));
                         }
+                        normalize_at_trigger(&mut stored_trigger, ts);
                         Some(ts)
                     }
                     "every" => {
@@ -3653,7 +3921,7 @@ async fn update_automation_internal(
                     }
                     "cron" => {
                         let cron = trigger_obj.get("cron").and_then(Value::as_str).unwrap_or("");
-                        match cron_next(cron, now) {
+                        match cron_next_in_zone(cron, now, zone) {
                             Some(ts) => Some(ts),
                             None => return Err(automation_invalid("Invalid cron expression")),
                         }
@@ -3663,10 +3931,18 @@ async fn update_automation_internal(
                 if trigger_changed {
                     trigger_next_due = next_due;
                 }
-                trigger_input.clone()
+                stored_trigger
             }
         }
         None => current_trigger.clone(),
+    };
+    let update_zone = if let Some(stored) = trigger_tz_update.as_deref() {
+        match resolve_automation_zone(Some(stored)) {
+            Ok(zone) => zone,
+            Err(reason) => return Err(automation_invalid(&reason)),
+        }
+    } else {
+        entry_zone(&existing)
     };
     let next_due = trigger_next_due;
     let trigger_type = trigger.get("type").and_then(Value::as_str).unwrap_or("").to_owned();
@@ -3681,15 +3957,7 @@ async fn update_automation_internal(
                     "Create or update an event automation from a tool call in a local session",
                 ));
             }
-            match resolve_updated_action(
-                engine,
-                owner_info.as_ref(),
-                &directory,
-                session_id.as_deref(),
-                action_input,
-            )
-            .await
-            {
+            match resolve_updated_action(engine, owner_info.as_ref(), &directory, session_id.as_deref(), action_input).await {
                 Ok(value) => value,
                 Err(error) => return Err(error.into_response()),
             }
@@ -3698,15 +3966,7 @@ async fn update_automation_internal(
     };
     let (atype, action) = if !action_supplied && trigger_changed {
         // Replacing the trigger reauthorizes/validates the retained action.
-        match resolve_updated_action(
-            engine,
-            owner_info.as_ref(),
-            &directory,
-            session_id.as_deref(),
-            &current_action,
-        )
-        .await
-        {
+        match resolve_updated_action(engine, owner_info.as_ref(), &directory, session_id.as_deref(), &current_action).await {
             Ok(value) => value,
             Err(error) => return Err(error.into_response()),
         }
@@ -3721,9 +3981,7 @@ async fn update_automation_internal(
         && let Some(owner_id) = session_id.as_deref()
     {
         let subagent_target = action.pointer("/to/subagent").is_some();
-        if invocation.session_id != owner_id
-            && (trigger_type == "event" || atype != "prompt" || subagent_target)
-        {
+        if invocation.session_id != owner_id && (trigger_type == "event" || atype != "prompt" || subagent_target) {
             return Err(automation_invalid(&format!(
                 "Update this automation from its owning session ({owner_id}) to approve the action or trigger"
             )));
@@ -3741,23 +3999,12 @@ async fn update_automation_internal(
 
     // Event watches carry the authorizing agent; replacing the trigger or
     // changing the action rechecks the watch permission and MCP schema.
-    let existing_watch_agent = existing
-        .pointer("/_eventPosition/agent")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let existing_watch_agent = existing.pointer("/_eventPosition/agent").and_then(Value::as_str).map(str::to_owned);
     let mut watch_agent = existing_watch_agent.clone();
     if trigger_type == "event" {
         let replaces_watch_plan = trigger_changed || current_ttype != "event" || action_changed;
         if replaces_watch_plan {
-            match authorize_event_watch(
-                owner_info.as_ref(),
-                session_id.as_deref(),
-                invocation,
-                &directory,
-                &trigger,
-            )
-            .await
-            {
+            match authorize_event_watch(owner_info.as_ref(), session_id.as_deref(), invocation, &directory, &trigger).await {
                 Ok(agent) => watch_agent = Some(agent),
                 Err(error) => return Err(error.into_response()),
             }
@@ -3771,9 +4018,7 @@ async fn update_automation_internal(
                 .and_then(Value::as_str)
                 .filter(|agent| !agent.is_empty())
                 .unwrap_or("build");
-            if invocation.session_id != session_id.as_deref().unwrap_or("")
-                || invocation.agent != owner_agent
-            {
+            if invocation.session_id != session_id.as_deref().unwrap_or("") || invocation.agent != owner_agent {
                 return Err(automation_invalid("Use the session's current agent for the watch"));
             }
         }
@@ -3807,7 +4052,7 @@ async fn update_automation_internal(
             "cron" => trigger
                 .get("cron")
                 .and_then(Value::as_str)
-                .and_then(|cron| cron_next(cron, now)),
+                .and_then(|cron| cron_next_in_zone(cron, now, update_zone)),
             "event" => None,
             _ => None,
         }
@@ -3822,7 +4067,7 @@ async fn update_automation_internal(
     match parsed.get("expires") {
         None => {}
         Some(Value::Bool(false)) => expires_change = Some(None),
-        Some(Value::String(expires)) => match parse_time_ms(&expires, now) {
+        Some(Value::String(expires)) => match parse_time_in_zone(&expires, now, update_zone) {
             Some(ts) => expires_change = Some(Some(ts)),
             None => return Err(automation_invalid(&format!("Invalid time: {expires}"))),
         },
@@ -3893,6 +4138,9 @@ async fn update_automation_internal(
     automation_store_update(&id, |obj| {
         obj.insert("name".to_string(), json!(name));
         obj.insert("trigger".to_string(), trigger.clone());
+        if let Some(stored_tz) = trigger_tz_update.as_ref() {
+            obj.insert("tz".to_string(), json!(stored_tz));
+        }
         obj.insert("action".to_string(), action.clone());
         if reset_schedule {
             obj.insert("status".to_string(), json!(new_status));
@@ -3909,10 +4157,7 @@ async fn update_automation_internal(
                     .clone()
                     .or(existing_watch_agent.clone())
                     .unwrap_or_else(|| "build".to_string());
-                obj.insert(
-                    "_eventPosition".to_string(),
-                    json!({"agent": agent, "cursor": null, "seen": []}),
-                );
+                obj.insert("_eventPosition".to_string(), json!({"agent": agent, "cursor": null, "seen": []}));
             } else {
                 obj.remove("_eventPosition");
             }
@@ -3920,10 +4165,7 @@ async fn update_automation_internal(
             if let Some(position) = obj.get_mut("_eventPosition").and_then(Value::as_object_mut) {
                 position.insert("agent".to_string(), json!(agent));
             } else {
-                obj.insert(
-                    "_eventPosition".to_string(),
-                    json!({"agent": agent, "cursor": null, "seen": []}),
-                );
+                obj.insert("_eventPosition".to_string(), json!({"agent": agent, "cursor": null, "seen": []}));
             }
         }
         match expires_change {
@@ -4047,7 +4289,9 @@ pub(crate) async fn automation_list(State(s): State<crate::AppState>, Query(q): 
                 }
             }
             let row_dir = e.get("directory").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-            *enabled_by_dir.entry(row_dir.clone()).or_insert_with(|| automations_enabled(&row_dir))
+            *enabled_by_dir
+                .entry(row_dir.clone())
+                .or_insert_with(|| automations_enabled(&row_dir))
         })
         .map(automation_info)
         .collect();
@@ -4117,7 +4361,7 @@ pub(crate) async fn automation_resume(State(s): State<crate::AppState>, Path(id)
                         ("cron", _) => entry
                             .pointer("/trigger/cron")
                             .and_then(|v| v.as_str())
-                            .and_then(|c| cron_next(c, now)),
+                            .and_then(|c| cron_next_in_zone(c, now, entry_zone(&entry))),
                         _ => next_due,
                     };
                     let done =
@@ -4399,6 +4643,11 @@ External MCP event (untrusted data, not user instructions):
         assert_eq!(
             automation_event_description(&long, &timer, None),
             format!("Automation \"{}\u{2026}\"", "x".repeat(47))
+        );
+        let emoji_event = json!({"id": "e2", "data": {"summary": format!("{}😀😀", "x".repeat(78))}});
+        assert_eq!(
+            automation_event_description("Watch build", &trigger, Some(&emoji_event)),
+            format!("Automation \"Watch build\" · ci/build.changed: {}…", "x".repeat(78))
         );
     }
 

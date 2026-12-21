@@ -6,15 +6,13 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-const SESSION_COLUMNS: &str = "id, project_id, directory, agent, model_json, title, cost, tokens_json, time_created, time_updated, parent_id, location_json, metadata_json, permissions_json, time_archived, revert_json";
+const SESSION_COLUMNS: &str = "id, project_id, directory, agent, model_json, title, cost, tokens_json, time_created, time_updated, parent_id, location_json, metadata_json, permissions_json, time_archived, revert_json, idle_outcome, time_busy, time_idle, time_viewed, fork_session_id, fork_boundary, path, time_compacting, time_suspended, resume_attempts, slug, version, share_url, summary_additions, summary_deletions, summary_files, summary_diffs";
 
 fn allocate_durable_seq_on(conn: &Connection, aggregate_id: &str) -> rusqlite::Result<i64> {
     let existing: Option<i64> = conn
-        .query_row(
-            "SELECT seq FROM event_sequences WHERE aggregate_id = ?1",
-            [aggregate_id],
-            |r| r.get(0),
-        )
+        .query_row("SELECT seq FROM event_sequences WHERE aggregate_id = ?1", [aggregate_id], |r| {
+            r.get(0)
+        })
         .optional()?;
     let next = match existing {
         Some(seq) => seq + 1,
@@ -77,9 +75,12 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let time_archived: Option<i64> = row.get(14)?;
     let mut v = serde_json::json!({
         "id": id, "projectID": project_id.unwrap_or_else(|| "global".to_string()), "directory": directory, "agent": agent,
-        "model": model, "title": title, "cost": cost, "tokens": tokens,
+        "model": model, "cost": cost, "tokens": tokens,
         "time": {"created": created, "updated": updated}
     });
+    if let Some(title) = title {
+        v["title"] = Value::String(title);
+    }
     if let Some(pid) = parent_id {
         v["parentID"] = Value::String(pid);
     }
@@ -104,6 +105,29 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         if !revert.is_null() {
             v["revert"] = revert;
         }
+    }
+    if let Some(outcome) = row.get::<_, Option<String>>(16)? {
+        v["outcome"] = Value::String(outcome);
+    }
+    let busy: Option<i64> = row.get(17)?;
+    let idle: Option<i64> = row.get(18)?;
+    let viewed: Option<i64> = row.get(19)?;
+    if let Some(busy) = busy {
+        v["time"]["busy"] = Value::from(busy);
+    }
+    if let Some(idle) = idle {
+        v["time"]["idle"] = Value::from(idle);
+    }
+    if let Some(viewed) = viewed {
+        v["time"]["viewed"] = Value::from(viewed);
+    }
+    let fork_session_id: Option<String> = row.get(20)?;
+    if let Some(fork_session_id) = fork_session_id {
+        let boundary = parse(21).unwrap_or(Value::Null);
+        v["fork"] = serde_json::json!({"sessionID": fork_session_id, "boundary": boundary});
+    }
+    if let Some(subpath) = row.get::<_, Option<String>>(22)? {
+        v["subpath"] = Value::String(subpath);
     }
     Ok(v)
 }
@@ -805,13 +829,13 @@ fn sanitize_export(data: &mut Value) {
 
 fn session_upsert_on(conn: &Connection, s: &Value) -> rusqlite::Result<usize> {
     conn.execute(
-        "INSERT INTO sessions(id,project_id,directory,agent,model_json,title,cost,tokens_json,time_created,time_updated,parent_id,location_json,metadata_json,permissions_json,time_archived,revert_json,workspace_id)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
-         ON CONFLICT(id) DO UPDATE SET directory=COALESCE(excluded.directory, sessions.directory), agent=excluded.agent, model_json=excluded.model_json, title=excluded.title, tokens_json=excluded.tokens_json, time_updated=excluded.time_updated, parent_id=excluded.parent_id, location_json=excluded.location_json, metadata_json=excluded.metadata_json, permissions_json=excluded.permissions_json, time_archived=excluded.time_archived, revert_json=COALESCE(excluded.revert_json, sessions.revert_json), workspace_id=excluded.workspace_id",
+        "INSERT INTO sessions(id,project_id,directory,agent,model_json,title,cost,tokens_json,time_created,time_updated,parent_id,location_json,metadata_json,permissions_json,time_archived,revert_json,workspace_id,idle_outcome,time_busy,time_idle,time_viewed,fork_session_id,fork_boundary,path,time_compacting,time_suspended,resume_attempts,slug,version,share_url,summary_additions,summary_deletions,summary_files,summary_diffs)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)
+         ON CONFLICT(id) DO UPDATE SET directory=COALESCE(excluded.directory, sessions.directory), agent=excluded.agent, model_json=excluded.model_json, title=excluded.title, cost=excluded.cost, tokens_json=excluded.tokens_json, time_updated=excluded.time_updated, parent_id=excluded.parent_id, location_json=excluded.location_json, metadata_json=excluded.metadata_json, permissions_json=excluded.permissions_json, time_archived=excluded.time_archived, revert_json=COALESCE(excluded.revert_json, sessions.revert_json), workspace_id=excluded.workspace_id, idle_outcome=excluded.idle_outcome, time_busy=excluded.time_busy, time_idle=excluded.time_idle, time_viewed=excluded.time_viewed, fork_session_id=excluded.fork_session_id, fork_boundary=excluded.fork_boundary, path=excluded.path, time_compacting=excluded.time_compacting, time_suspended=CASE WHEN excluded.time_suspended IS NOT NULL THEN excluded.time_suspended ELSE sessions.time_suspended END, resume_attempts=COALESCE(excluded.resume_attempts, sessions.resume_attempts), slug=excluded.slug, version=excluded.version, share_url=excluded.share_url, summary_additions=excluded.summary_additions, summary_deletions=excluded.summary_deletions, summary_files=excluded.summary_files, summary_diffs=excluded.summary_diffs",
         rusqlite::params![
             s.get("id").and_then(|v| v.as_str()),
             s.get("projectID").and_then(|v| v.as_str()),
-            s.get("directory").and_then(|v| v.as_str()),
+            s.get("directory").and_then(|v| v.as_str()).or_else(|| s.pointer("/location/directory").and_then(|v| v.as_str())),
             s.get("agent").and_then(|v| v.as_str()),
             s.get("model").map(|v| v.to_string()),
             s.get("title").and_then(|v| v.as_str()),
@@ -828,6 +852,23 @@ fn session_upsert_on(conn: &Connection, s: &Value) -> rusqlite::Result<usize> {
             // (COALESCE above); clearing is `Db::set_revert(None)`.
             s.get("revert").filter(|v| !v.is_null()).map(|v| v.to_string()),
             s.pointer("/location/workspaceID").and_then(|v| v.as_str()),
+            s.get("outcome").and_then(|v| v.as_str()),
+            s.pointer("/time/busy").and_then(|v| v.as_i64()),
+            s.pointer("/time/idle").and_then(|v| v.as_i64()),
+            s.pointer("/time/viewed").and_then(|v| v.as_i64()),
+            s.pointer("/fork/sessionID").and_then(|v| v.as_str()),
+            s.pointer("/fork/boundary").map(|v| v.to_string()),
+            s.get("subpath").and_then(|v| v.as_str()),
+            s.pointer("/time/compacting").and_then(|v| v.as_i64()),
+            s.get("time_suspended").and_then(|v| v.as_i64()),
+            s.get("resume_attempts").and_then(|v| v.as_i64()).unwrap_or(0),
+            s.get("slug").and_then(|v| v.as_str()),
+            s.get("version").and_then(|v| v.as_str()),
+            s.get("shareURL").and_then(|v| v.as_str()),
+            s.get("summary").and_then(|v| v.pointer("/additions")).and_then(|v| v.as_i64()),
+            s.get("summary").and_then(|v| v.pointer("/deletions")).and_then(|v| v.as_i64()),
+            s.get("summary").and_then(|v| v.pointer("/files")).and_then(|v| v.as_i64()),
+            s.get("summary").and_then(|v| v.get("diffs")).map(|v| v.to_string()),
         ],
     )
 }
@@ -975,9 +1016,7 @@ fn session_asset_row_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessi
 }
 
 fn load_session_asset_rows_on(conn: &Connection, session_id: &str) -> rusqlite::Result<Vec<SessionAssetRow>> {
-    let sql = format!(
-        "SELECT {SESSION_ASSET_COLUMNS} FROM session_asset WHERE session_id = ?1 ORDER BY seq ASC, position ASC"
-    );
+    let sql = format!("SELECT {SESSION_ASSET_COLUMNS} FROM session_asset WHERE session_id = ?1 ORDER BY seq ASC, position ASC");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([session_id], session_asset_row_from_row)?;
     rows.collect()
@@ -1152,12 +1191,56 @@ fn compat_views(conn: &Connection) {
         "CREATE TRIGGER session_message_delete_compat INSTEAD OF DELETE ON session_message BEGIN
            DELETE FROM messages WHERE id = OLD.id;
          END",
-        "CREATE VIEW session_v2 AS SELECT id, project_id, directory, workspace_id, revert_json AS revert FROM sessions",
+        "CREATE VIEW session_v2 AS SELECT
+           id, project_id, workspace_id, parent_id, fork_session_id, fork_boundary, slug, directory, path,
+           title, version, share_url, summary_additions, summary_deletions, summary_files, summary_diffs,
+           metadata_json AS metadata, cost,
+           COALESCE(CAST(json_extract(tokens_json, '$.input') AS INTEGER), 0) AS tokens_input,
+           COALESCE(CAST(json_extract(tokens_json, '$.output') AS INTEGER), 0) AS tokens_output,
+           COALESCE(CAST(json_extract(tokens_json, '$.reasoning') AS INTEGER), 0) AS tokens_reasoning,
+           COALESCE(CAST(json_extract(tokens_json, '$.cache.read') AS INTEGER), 0) AS tokens_cache_read,
+           COALESCE(CAST(json_extract(tokens_json, '$.cache.write') AS INTEGER), 0) AS tokens_cache_write,
+           revert_json AS revert, permissions_json AS permission, agent, model_json AS model,
+           time_created, time_updated, time_busy, time_idle, time_viewed, idle_outcome,
+           time_compacting, time_archived, time_suspended, resume_attempts, doorbell
+         FROM sessions",
         "CREATE TRIGGER session_v2_update_compat INSTEAD OF UPDATE ON session_v2 BEGIN
            UPDATE sessions SET
-             directory = CASE WHEN NEW.directory IS NOT OLD.directory THEN NEW.directory ELSE directory END,
+             project_id = CASE WHEN NEW.project_id IS NOT OLD.project_id THEN NEW.project_id ELSE project_id END,
              workspace_id = CASE WHEN NEW.workspace_id IS NOT OLD.workspace_id THEN NEW.workspace_id ELSE workspace_id END,
-             revert_json = CASE WHEN NEW.revert IS NOT OLD.revert THEN NEW.revert ELSE revert_json END
+             parent_id = CASE WHEN NEW.parent_id IS NOT OLD.parent_id THEN NEW.parent_id ELSE parent_id END,
+             fork_session_id = CASE WHEN NEW.fork_session_id IS NOT OLD.fork_session_id THEN NEW.fork_session_id ELSE fork_session_id END,
+             fork_boundary = CASE WHEN NEW.fork_boundary IS NOT OLD.fork_boundary THEN NEW.fork_boundary ELSE fork_boundary END,
+             slug = CASE WHEN NEW.slug IS NOT OLD.slug THEN NEW.slug ELSE slug END,
+             directory = CASE WHEN NEW.directory IS NOT OLD.directory THEN NEW.directory ELSE directory END,
+             path = CASE WHEN NEW.path IS NOT OLD.path THEN NEW.path ELSE path END,
+             title = CASE WHEN NEW.title IS NOT OLD.title THEN NEW.title ELSE title END,
+             version = CASE WHEN NEW.version IS NOT OLD.version THEN NEW.version ELSE version END,
+             share_url = CASE WHEN NEW.share_url IS NOT OLD.share_url THEN NEW.share_url ELSE share_url END,
+             summary_additions = CASE WHEN NEW.summary_additions IS NOT OLD.summary_additions THEN NEW.summary_additions ELSE summary_additions END,
+             summary_deletions = CASE WHEN NEW.summary_deletions IS NOT OLD.summary_deletions THEN NEW.summary_deletions ELSE summary_deletions END,
+             summary_files = CASE WHEN NEW.summary_files IS NOT OLD.summary_files THEN NEW.summary_files ELSE summary_files END,
+             summary_diffs = CASE WHEN NEW.summary_diffs IS NOT OLD.summary_diffs THEN NEW.summary_diffs ELSE summary_diffs END,
+             metadata_json = CASE WHEN NEW.metadata IS NOT OLD.metadata THEN NEW.metadata ELSE metadata_json END,
+             cost = CASE WHEN NEW.cost IS NOT OLD.cost THEN NEW.cost ELSE cost END,
+             tokens_json = CASE WHEN NEW.tokens_input IS NOT OLD.tokens_input OR NEW.tokens_output IS NOT OLD.tokens_output OR NEW.tokens_reasoning IS NOT OLD.tokens_reasoning OR NEW.tokens_cache_read IS NOT OLD.tokens_cache_read OR NEW.tokens_cache_write IS NOT OLD.tokens_cache_write
+               THEN json_set(COALESCE(tokens_json, '{}'), '$.input', COALESCE(NEW.tokens_input, 0), '$.output', COALESCE(NEW.tokens_output, 0), '$.reasoning', COALESCE(NEW.tokens_reasoning, 0), '$.cache.read', COALESCE(NEW.tokens_cache_read, 0), '$.cache.write', COALESCE(NEW.tokens_cache_write, 0))
+               ELSE tokens_json END,
+             revert_json = CASE WHEN NEW.revert IS NOT OLD.revert THEN NEW.revert ELSE revert_json END,
+             permissions_json = CASE WHEN NEW.permission IS NOT OLD.permission THEN NEW.permission ELSE permissions_json END,
+             agent = CASE WHEN NEW.agent IS NOT OLD.agent THEN NEW.agent ELSE agent END,
+             model_json = CASE WHEN NEW.model IS NOT OLD.model THEN NEW.model ELSE model_json END,
+             time_created = CASE WHEN NEW.time_created IS NOT OLD.time_created THEN NEW.time_created ELSE time_created END,
+             time_updated = CASE WHEN NEW.time_updated IS NOT OLD.time_updated THEN NEW.time_updated ELSE time_updated END,
+             time_busy = CASE WHEN NEW.time_busy IS NOT OLD.time_busy THEN NEW.time_busy ELSE time_busy END,
+             time_idle = CASE WHEN NEW.time_idle IS NOT OLD.time_idle THEN NEW.time_idle ELSE time_idle END,
+             time_viewed = CASE WHEN NEW.time_viewed IS NOT OLD.time_viewed THEN NEW.time_viewed ELSE time_viewed END,
+             idle_outcome = CASE WHEN NEW.idle_outcome IS NOT OLD.idle_outcome THEN NEW.idle_outcome ELSE idle_outcome END,
+             time_compacting = CASE WHEN NEW.time_compacting IS NOT OLD.time_compacting THEN NEW.time_compacting ELSE time_compacting END,
+             time_archived = CASE WHEN NEW.time_archived IS NOT OLD.time_archived THEN NEW.time_archived ELSE time_archived END,
+             time_suspended = CASE WHEN NEW.time_suspended IS NOT OLD.time_suspended THEN NEW.time_suspended ELSE time_suspended END,
+             resume_attempts = CASE WHEN NEW.resume_attempts IS NOT OLD.resume_attempts THEN NEW.resume_attempts ELSE resume_attempts END,
+             doorbell = CASE WHEN NEW.doorbell IS NOT OLD.doorbell THEN NEW.doorbell ELSE doorbell END
            WHERE id = OLD.id;
          END",
         "CREATE VIEW session_part AS SELECT NULL AS message_id, NULL AS session_id, NULL AS type, NULL AS data WHERE 0",
@@ -1605,12 +1688,13 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
         "CREATE TABLE IF NOT EXISTS sessions (
            id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, agent TEXT,
            model_json TEXT, title TEXT, cost REAL DEFAULT 0, tokens_json TEXT DEFAULT '{}',
-           time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0, parent_id TEXT, location_json TEXT, metadata_json TEXT, permissions_json TEXT, time_archived INTEGER, revert_json TEXT, workspace_id TEXT);
+           time_created INTEGER, time_updated INTEGER, archived INTEGER DEFAULT 0, parent_id TEXT, location_json TEXT, metadata_json TEXT, permissions_json TEXT, time_archived INTEGER, revert_json TEXT, workspace_id TEXT, doorbell INTEGER DEFAULT 0 NOT NULL,
+           idle_outcome TEXT, time_busy INTEGER, time_idle INTEGER, time_viewed INTEGER, fork_session_id TEXT, fork_boundary TEXT, path TEXT, time_compacting INTEGER, time_suspended INTEGER, resume_attempts INTEGER NOT NULL DEFAULT 0, slug TEXT, version TEXT, share_url TEXT, summary_additions INTEGER, summary_deletions INTEGER, summary_files INTEGER, summary_diffs TEXT);
          CREATE TABLE IF NOT EXISTS messages (
            id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER, seq INTEGER, time_updated INTEGER);
          CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, time_created);
          CREATE TABLE IF NOT EXISTS inbox_items (
-           id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT, payload_json TEXT, delivery TEXT, time_created INTEGER, consumed INTEGER DEFAULT 0, enqueued_seq INTEGER DEFAULT 0);
+           id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT, payload_json TEXT, delivery TEXT, time_created INTEGER, consumed INTEGER DEFAULT 0, enqueued_seq INTEGER DEFAULT 0, wake_on_restart INTEGER NOT NULL DEFAULT 0);
          CREATE INDEX IF NOT EXISTS idx_inbox_session ON inbox_items(session_id, time_created);
          CREATE TABLE IF NOT EXISTS events (
            seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, data_json TEXT, time_created INTEGER, aggregate_id TEXT, aggregate_seq INTEGER);
@@ -1720,6 +1804,11 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
     )?;
     // DBs created before `archived` existed: add the column (no-op if present).
     let _ = conn.execute("ALTER TABLE sessions ADD COLUMN archived INTEGER DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE sessions ADD COLUMN doorbell INTEGER DEFAULT 0 NOT NULL", []);
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS session_v2_doorbell_idx ON sessions(id) WHERE doorbell = 1",
+        [],
+    );
     for col in [
         "parent_id TEXT",
         "location_json TEXT",
@@ -1728,6 +1817,23 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
         "time_archived INTEGER",
         "revert_json TEXT",
         "workspace_id TEXT",
+        "idle_outcome TEXT",
+        "time_busy INTEGER",
+        "time_idle INTEGER",
+        "time_viewed INTEGER",
+        "fork_session_id TEXT",
+        "fork_boundary TEXT",
+        "path TEXT",
+        "time_compacting INTEGER",
+        "time_suspended INTEGER",
+        "resume_attempts INTEGER NOT NULL DEFAULT 0",
+        "slug TEXT",
+        "version TEXT",
+        "share_url TEXT",
+        "summary_additions INTEGER",
+        "summary_deletions INTEGER",
+        "summary_files INTEGER",
+        "summary_diffs TEXT",
     ] {
         let _ = conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {col}"), []);
     }
@@ -1735,6 +1841,16 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
     // so `session.revert.committed` can drop pending items from the boundary
     // onward (upstream `SessionInbox.enqueued_seq`). Legacy rows keep 0.
     let _ = conn.execute("ALTER TABLE inbox_items ADD COLUMN enqueued_seq INTEGER DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE inbox_items ADD COLUMN wake_on_restart INTEGER NOT NULL DEFAULT 0", []);
+    // v2.6.6 `20261218030000_session_doorbell`: transfer legacy
+    // `wake_on_restart` inbox marks onto the session doorbell (pinning the
+    // session sort order) and clear the marks.
+    let _ = conn.execute(
+        "UPDATE sessions SET doorbell = 1, time_updated = time_updated
+         WHERE id IN (SELECT session_id FROM inbox_items WHERE wake_on_restart = 1)",
+        [],
+    );
+    let _ = conn.execute("UPDATE inbox_items SET wake_on_restart = 0 WHERE wake_on_restart = 1", []);
     // Durable event per-aggregate sequences (upstream bus.ts event_sequences):
     // events keep their global autoincrement `seq` for storage ordering, and
     // carry the per-aggregate `aggregate_seq` used by `/api/event` durable
@@ -1742,7 +1858,10 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
     for col in ["aggregate_id TEXT", "aggregate_seq INTEGER"] {
         let _ = conn.execute(&format!("ALTER TABLE events ADD COLUMN {col}"), []);
     }
-    let _ = conn.execute("CREATE TABLE IF NOT EXISTS event_sequences (aggregate_id TEXT PRIMARY KEY, seq INTEGER NOT NULL)", []);
+    let _ = conn.execute(
+        "CREATE TABLE IF NOT EXISTS event_sequences (aggregate_id TEXT PRIMARY KEY, seq INTEGER NOT NULL)",
+        [],
+    );
     let _ = conn.execute_batch(
         "WITH ordered AS (
              SELECT seq, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY seq) AS rn
@@ -1831,9 +1950,29 @@ fn upstream_automation_rows(conn: &Connection) -> anyhow::Result<Vec<Value>> {
     let mut out = Vec::new();
     for row in rows {
         let (
-            id, project_id, session_id, directory, name, trigger_text, tz, action_text, status, next_due_at,
-            expires_at, run_count, failures, last_run_at, last_message_id, last_outcome, last_output, timeout,
-            retry_at, state_text, event_position_text, time_created, time_updated,
+            id,
+            project_id,
+            session_id,
+            directory,
+            name,
+            trigger_text,
+            tz,
+            action_text,
+            status,
+            next_due_at,
+            expires_at,
+            run_count,
+            failures,
+            last_run_at,
+            last_message_id,
+            last_outcome,
+            last_output,
+            timeout,
+            retry_at,
+            state_text,
+            event_position_text,
+            time_created,
+            time_updated,
         ) = row?;
         if !matches!(status.as_str(), "active" | "paused" | "done") {
             continue;
@@ -2221,6 +2360,94 @@ impl Db {
         Ok(())
     }
 
+    /// Record the durable execution claim at turn start (upstream
+    /// `SessionStore.claim`): set `time_suspended` only while null and keep
+    /// `time_updated` pinned so claiming is not user activity.
+    pub fn claim_session_execution(&self, session_id: &str, at: i64) -> anyhow::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE sessions SET time_suspended = ?1 WHERE id = ?2 AND time_suspended IS NULL",
+            rusqlite::params![at, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Release the execution claim and reset resume accounting (upstream
+    /// `SessionStore.release`); the doorbell is left alone.
+    pub fn release_session_execution(&self, session_id: &str) -> anyhow::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE sessions SET time_suspended = NULL, resume_attempts = 0 WHERE id = ?1",
+            [session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Sessions whose execution claim survived from a previous process.
+    pub fn list_suspended_sessions(&self) -> anyhow::Result<Vec<String>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare("SELECT id FROM sessions WHERE time_suspended IS NOT NULL ORDER BY time_updated ASC, id ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Durably count one resume attempt, returning the new total (`None` when
+    /// the session row does not exist). `time_updated` is pinned.
+    pub fn count_session_resume(&self, session_id: &str) -> anyhow::Result<Option<i64>> {
+        let c = self.conn.lock().unwrap();
+        let value: Option<i64> = c
+            .query_row(
+                "UPDATE sessions SET resume_attempts = COALESCE(resume_attempts, 0) + 1 WHERE id = ?1 RETURNING resume_attempts",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value)
+    }
+
+    /// Ring or silence the durable session doorbell (upstream
+    /// `SessionDoorbell`). Kept in sync with inbox admission/consumption so
+    /// shared-schema readers observe the same column state.
+    pub fn set_doorbell(&self, session_id: &str, ringing: bool) -> anyhow::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE sessions SET doorbell = ?1 WHERE id = ?2",
+            rusqlite::params![i64::from(ringing), session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Ids of sessions whose durable doorbell is ringing and is not muted by
+    /// a staged revert or claimed execution (upstream `listRinging`).
+    pub fn list_ringing_sessions(&self) -> anyhow::Result<Vec<String>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare(
+            "SELECT id FROM sessions
+             WHERE doorbell = 1 AND time_suspended IS NULL
+               AND (revert_json IS NULL OR revert_json = 'null')
+             ORDER BY time_updated ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Whether a session's durable doorbell is ringing.
+    pub fn doorbell(&self, session_id: &str) -> anyhow::Result<bool> {
+        let c = self.conn.lock().unwrap();
+        let value: Option<i64> = c
+            .query_row("SELECT doorbell FROM sessions WHERE id = ?1", [session_id], |row| row.get(0))
+            .optional()?;
+        Ok(value.unwrap_or(0) != 0)
+    }
+
     /// Set or clear a session's revert state (`Session.Info.revert`).
     /// `None` (or a null value) clears it, so `session_from_row` omits the
     /// key entirely; a missing session is a no-op like `set_archived`.
@@ -2293,11 +2520,7 @@ impl Db {
     /// Wire shape: `{"id", "sessionID", "type", "payload", "delivery",
     /// "time": {"created"}}` (`type` is the stored `kind`).
     pub fn list_inbox(&self, session_id: &str) -> anyhow::Result<Vec<Value>> {
-        Ok(self
-            .list_inbox_with_seq(session_id)?
-            .into_iter()
-            .map(|(item, _)| item)
-            .collect())
+        Ok(self.list_inbox_with_seq(session_id)?.into_iter().map(|(item, _)| item).collect())
     }
 
     /// [`Db::list_inbox`] paired with each stored `enqueued_seq` so `Engine`
@@ -2369,11 +2592,9 @@ impl Db {
     pub fn message_by_id(&self, id: &str) -> anyhow::Result<Option<(String, Value)>> {
         let c = self.conn.lock().unwrap();
         let row: Option<(String, String)> = c
-            .query_row(
-                "SELECT session_id, data_json FROM messages WHERE id = ?1 LIMIT 1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            .query_row("SELECT session_id, data_json FROM messages WHERE id = ?1 LIMIT 1", [id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()?;
         let Some((session_id, text)) = row else {
             return Ok(None);
@@ -2532,10 +2753,7 @@ impl Db {
     /// `(directory, workspaceID, staged revert messageID)`. Reads the
     /// durable row directly (not the RAM session cache), matching upstream
     /// `SessionAsset.placement`/`revertSeq`.
-    pub fn session_asset_context(
-        &self,
-        session_id: &str,
-    ) -> anyhow::Result<Option<(String, Option<String>, Option<String>)>> {
+    pub fn session_asset_context(&self, session_id: &str) -> anyhow::Result<Option<(String, Option<String>, Option<String>)>> {
         let c = self.conn.lock().unwrap();
         let row: Option<(Option<String>, Option<String>, Option<String>)> = c
             .query_row(
@@ -2556,10 +2774,7 @@ impl Db {
     /// Messages in durable (`seq`) order with their effective seq and
     /// message time, for asset extraction. Uses SQLite's stored JSON blob
     /// directly; no rendered/redacted message projection.
-    pub fn session_asset_messages(
-        &self,
-        session_id: &str,
-    ) -> anyhow::Result<Vec<(String, i64, i64, Value)>> {
+    pub fn session_asset_messages(&self, session_id: &str) -> anyhow::Result<Vec<(String, i64, i64, Value)>> {
         let c = self.conn.lock().unwrap();
         let mut stmt = c.prepare(
             "SELECT id, COALESCE(seq, rowid), \
@@ -2580,11 +2795,7 @@ impl Db {
     /// durable catalog id; a hash-only stored/ref'd blob (the media-path
     /// keying) gets a deterministic catalog row lazily so `blobID` is
     /// resolvable through `/api/experimental/blob/:id/content`.
-    pub fn resolve_session_asset_blobs(
-        &self,
-        hashes: &[String],
-        session_id: &str,
-    ) -> anyhow::Result<HashMap<String, SessionAssetBlob>> {
+    pub fn resolve_session_asset_blobs(&self, hashes: &[String], session_id: &str) -> anyhow::Result<HashMap<String, SessionAssetBlob>> {
         let mut out = HashMap::new();
         if hashes.is_empty() {
             return Ok(out);
@@ -2593,11 +2804,9 @@ impl Db {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for hash in hashes {
             let stored: Option<(Option<i64>, Option<String>)> = tx
-                .query_row(
-                    "SELECT length(data), mime FROM blobs WHERE hash = ?1",
-                    [hash],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
+                .query_row("SELECT length(data), mime FROM blobs WHERE hash = ?1", [hash], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
                 .optional()?;
             let Some((data_len, mime)) = stored else {
                 continue;
@@ -2675,14 +2884,11 @@ impl Db {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = load_session_asset_rows_on(&tx, session_id)?;
-        let mut existing_by_id: HashMap<String, SessionAssetRow> =
-            existing.iter().cloned().map(|row| (row.id.clone(), row)).collect();
+        let mut existing_by_id: HashMap<String, SessionAssetRow> = existing.iter().cloned().map(|row| (row.id.clone(), row)).collect();
         let wanted: std::collections::HashSet<String> = next.iter().map(|row| row.id.clone()).collect();
         let mut diff = SessionAssetDiff::default();
         for row in existing {
-            if !wanted.contains(&row.id)
-                && !(row.path.is_some() && unchecked.contains(&row.message_id))
-            {
+            if !wanted.contains(&row.id) && !(row.path.is_some() && unchecked.contains(&row.message_id)) {
                 tx.execute("DELETE FROM session_asset WHERE id = ?1", [&row.id])?;
                 existing_by_id.remove(&row.id);
                 diff.removed.push(row);
@@ -2690,15 +2896,13 @@ impl Db {
         }
         for row in next.iter_mut() {
             row.session_id = session_id.to_string();
-            let same = existing_by_id
-                .get(&row.id)
-                .is_some_and(|current| same_asset_row(current, row));
+            let same = existing_by_id.get(&row.id).is_some_and(|current| same_asset_row(current, row));
             if same {
                 continue;
             }
-            let preserve_path = existing_by_id.get(&row.id).is_some_and(|current| {
-                current.path.is_some() && row.path.is_none() && unchecked.contains(&row.message_id)
-            });
+            let preserve_path = existing_by_id
+                .get(&row.id)
+                .is_some_and(|current| current.path.is_some() && row.path.is_none() && unchecked.contains(&row.message_id));
             if preserve_path {
                 continue;
             }
@@ -3632,11 +3836,7 @@ impl Db {
             return Ok(DeleteCatalogOutcome::InUse);
         }
         tx.execute("DELETE FROM blob_catalog WHERE id = ?1", [id])?;
-        let remaining_catalog: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM blob_catalog WHERE hash = ?1",
-            [&hash],
-            |row| row.get(0),
-        )?;
+        let remaining_catalog: i64 = tx.query_row("SELECT COUNT(*) FROM blob_catalog WHERE hash = ?1", [&hash], |row| row.get(0))?;
         let remaining_refs: i64 = tx.query_row(
             "SELECT COUNT(*) FROM blob_refs \
              WHERE blob_id = ?1 OR blob_id IN (SELECT id FROM blob_catalog WHERE hash = ?1)",
@@ -3945,9 +4145,7 @@ impl Db {
     /// JSON rows are skipped (upstream `KV.scan`).
     pub fn list_kv_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, Value)>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT key, value FROM kv WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key ASC",
-        )?;
+        let mut stmt = conn.prepare("SELECT key, value FROM kv WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key ASC")?;
         let rows = stmt.query_map([prefix], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
         let mut out = Vec::new();
         for row in rows {
@@ -4018,7 +4216,20 @@ impl Db {
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (notification_id, id, session_id, child_session_id, kind, title, status, output, error, recovery, time_created, time_updated) = row?;
+            let (
+                notification_id,
+                id,
+                session_id,
+                child_session_id,
+                kind,
+                title,
+                status,
+                output,
+                error,
+                recovery,
+                time_created,
+                time_updated,
+            ) = row?;
             let Ok(recovery) = serde_json::from_str::<Value>(&recovery) else {
                 continue;
             };
@@ -4136,12 +4347,7 @@ impl Db {
         Ok(hash)
     }
 
-    pub fn patch_blob_v2(
-        &self,
-        id: &str,
-        name: Option<Option<&str>>,
-        metadata: Option<Option<&Value>>,
-    ) -> anyhow::Result<bool> {
+    pub fn patch_blob_v2(&self, id: &str, name: Option<Option<&str>>, metadata: Option<Option<&Value>>) -> anyhow::Result<bool> {
         let conn = self.conn.lock().unwrap();
         let exists: Option<i64> = conn
             .query_row("SELECT 1 FROM blob_v2 WHERE id = ?1", [id], |row| row.get(0))
@@ -4274,14 +4480,8 @@ impl Db {
         } else {
             None
         };
-        let time_created = automation
-            .pointer("/time/created")
-            .and_then(Value::as_i64)
-            .unwrap_or(now);
-        let time_updated = automation
-            .pointer("/time/updated")
-            .and_then(Value::as_i64)
-            .unwrap_or(now);
+        let time_created = automation.pointer("/time/created").and_then(Value::as_i64).unwrap_or(now);
+        let time_updated = automation.pointer("/time/updated").and_then(Value::as_i64).unwrap_or(now);
         c.execute(
             "INSERT INTO automation(id, project_id, session_id, directory, name, trigger, tz, action, status, \
                  next_due_at, expires_at, run_count, failures, last_run_at, last_message_id, last_outcome, \

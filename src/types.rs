@@ -267,14 +267,7 @@ pub(crate) fn gen_uuid_v4() -> String {
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
 }
 
 /// Bare upstream error body: `{_tag, message, ...extra}` (never wrapped in `{data}`).
@@ -1260,7 +1253,7 @@ pub fn raw_context_wire(session_id: &str, through_seq: i64, source: &str, measur
 /// `data.sessionID` when `data` is an object carrying that string (else `""`),
 /// and `version` is `2` for the five v2 session events (`session.tool.success`,
 /// `session.tool.failed`, `session.instructions.updated`, `session.forked`,
-/// `session.deleted`) and `1` for all other session types (44 of 49 durable
+/// `session.deleted`) and `1` for all other session types (45 of 50 durable
 /// variants in the spec). The `log.synced` marker instead emits its exact
 /// shape `{type, aggregateID, seq}` (`aggregateID` from `data.aggregateID`,
 /// else `data.sessionID`, else `""`); `data`/`created` are then unused.
@@ -1291,7 +1284,7 @@ pub fn log_entry_wire(seq: i64, ty: &str, data: Value, created: i64) -> Value {
     })
 }
 
-/// The 48 `V2Event` members whose schema requires a `durable`
+/// The 50 `V2Event` members whose schema requires a `durable`
 /// `{aggregateID, seq, version}` object (verified against
 /// `docs/spec/openapi.json`; transient deltas/progress/status/idle are
 /// intentionally absent).
@@ -1306,6 +1299,8 @@ pub const DURABLE_EVENT_TYPES: &[&str] = &[
     "session.viewed",
     "session.archived",
     "session.unarchived",
+    "session.message.content.updated",
+    "session.usage.recorded",
     "session.deleted",
     "session.forked",
     "session.inbox.delivered",

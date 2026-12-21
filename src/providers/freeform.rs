@@ -20,11 +20,21 @@ pub(crate) enum FreeformFormat {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OptionField {
+    pub name: String,
+    pub schema: Value,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CustomTool {
     pub name: String,
     pub field: String,
     pub description: String,
     pub format: FreeformFormat,
+    pub options: Vec<OptionField>,
+    pub options_description: Option<String>,
+    pub options_grammar: Option<String>,
 }
 
 pub(crate) type CustomTools = HashMap<String, CustomTool>;
@@ -64,29 +74,214 @@ fn freeform_field(tool: &ToolDef) -> Option<String> {
     let freeform = tool.freeform.as_ref()?.as_object()?;
     let schema = tool.parameters.as_object()?;
     let properties = schema.get("properties").and_then(Value::as_object)?;
-    if properties.len() != 1 {
+    let named = freeform.get("field").and_then(Value::as_str);
+    if named.is_none() && properties.len() != 1 {
         return None;
     }
-    let (only_name, only_schema) = properties.iter().next()?;
-    if only_schema.get("type").and_then(Value::as_str) != Some("string") {
-        return None;
-    }
-    if let Some(named) = freeform.get("field").and_then(Value::as_str)
-        && named != only_name
-    {
+    let wanted = named.or_else(|| properties.keys().next().map(|s| s.as_str()))?;
+    let property = properties.get(wanted)?;
+    if property.get("type").and_then(Value::as_str) != Some("string") {
         return None;
     }
     let required = schema.get("required").and_then(Value::as_array)?;
-    if !required.iter().any(|value| value.as_str() == Some(only_name.as_str())) {
+    if !required.iter().any(|value| value.as_str() == Some(wanted)) {
         return None;
     }
-    Some(only_name.clone())
+    Some(wanted.to_string())
+}
+
+fn value_rule(schema: &Value) -> Option<String> {
+    if let Some(items) = schema.get("enum").and_then(Value::as_array) {
+        if items.is_empty() {
+            return None;
+        }
+        let values: Vec<String> = items
+            .iter()
+            .map(|item| serde_json::to_string(item).unwrap_or_else(|_| "null".to_string()))
+            .collect();
+        return Some(format!("({})", values.join(" | ")));
+    }
+    match schema.get("type").and_then(Value::as_str) {
+        Some("boolean") => Some("(\"true\" | \"false\")".to_string()),
+        Some("number") => Some("/-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/".to_string()),
+        Some("string") => Some("/\"(?:[^\"\\\\\\x00-\\x1f]|\\\\[\"\\\\\\/bfnrt]|\\\\u[0-9a-fA-F]{4})*\"/".to_string()),
+        Some("integer") => {
+            let minimum = schema
+                .get("minimum")
+                .and_then(Value::as_f64)
+                .or_else(|| schema.get("exclusiveMinimum").and_then(Value::as_f64).map(|value| value + 1.0))
+                .unwrap_or(f64::NEG_INFINITY);
+            if minimum >= 1.0 {
+                Some("/[1-9][0-9]*/".to_string())
+            } else if minimum >= 0.0 {
+                Some("/0|[1-9][0-9]*/".to_string())
+            } else {
+                Some("/-?(?:0|[1-9][0-9]*)/".to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn lark_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn not_starting_with(prefix: &str) -> String {
+    let chars: Vec<char> = prefix.chars().collect();
+    let escape_regex = |ch: char| {
+        if matches!(
+            ch,
+            '\\' | '^' | '$' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/'
+        ) {
+            format!("\\{ch}")
+        } else {
+            ch.to_string()
+        }
+    };
+    let escape_class = |ch: char| {
+        if matches!(ch, '\\' | ']' | '^' | '-' | '/') {
+            format!("\\{ch}")
+        } else {
+            ch.to_string()
+        }
+    };
+    let head = |end: usize| chars[..end].iter().map(|ch| escape_regex(*ch)).collect::<String>();
+    let mut alternatives: Vec<String> = Vec::new();
+    for (index, ch) in chars.iter().enumerate() {
+        alternatives.push(format!("{}[^{}]", head(index), escape_class(*ch)));
+    }
+    let mut joined = format!("(?:{})[\\s\\S]*", alternatives.join("|"));
+    for end in 1..chars.len() {
+        joined.push('|');
+        joined.push_str(&head(end));
+    }
+    joined
+}
+
+fn line_grammar(fields: &[OptionField], rules: &[String], format: &FreeformFormat) -> String {
+    let (body, plain) = match format {
+        FreeformFormat::Text => ("ff_body", "ff_plain"),
+        _ => ("fb_start", "fb_start"),
+    };
+    let required = fields.iter().any(|field| field.required);
+    let pair_rules: Vec<String> = fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            format!(
+                "{} \" *\" \":\" \" *\" {}",
+                lark_string(&serde_json::to_string(&field.name).unwrap_or_else(|_| "\"\"".to_string())),
+                rules[index]
+            )
+        })
+        .collect();
+    let mut lines = vec![
+        format!(
+            "start: ff_line {body}{}",
+            if required { String::new() } else { format!(" | {plain}") }
+        ),
+        format!(
+            "ff_line: {} \" *\" \"{{{{\" \" *\" ff_pair (\" *\" \",\" \" *\" ff_pair)* \" *\" \"}}}}\" \"\\n\"",
+            lark_string("// @options:")
+        ),
+        format!("ff_pair: {}", pair_rules.join(" | ")),
+    ];
+    match format {
+        FreeformFormat::Text => {
+            lines.push("ff_body: /[\\s\\S]+/".to_string());
+            lines.push(format!("ff_plain: /{}/", not_starting_with("// @options:")));
+        }
+        FreeformFormat::Regex(pattern) => {
+            let escaped = pattern.replace('/', "\\/");
+            lines.push(format!("fb_start: /{escaped}/"));
+        }
+        FreeformFormat::Lark(grammar) => {
+            let renamed = grammar.replacen("start:", "fb_start:", 1);
+            lines.push(renamed);
+        }
+    }
+    lines.join("\n")
+}
+
+fn describe_options(field: &str, fields: &[OptionField]) -> String {
+    let required: Vec<&OptionField> = fields.iter().filter(|field| field.required).collect();
+    let example: Vec<&OptionField> = if required.is_empty() {
+        vec![
+            fields
+                .iter()
+                .find(|field| field.schema.get("type").and_then(Value::as_str) == Some("boolean"))
+                .unwrap_or(&fields[0]),
+        ]
+    } else {
+        required.clone()
+    };
+    let mut lines = vec![if required.is_empty() {
+        format!(
+            "To set the parameters below, start with a `// @options:` line holding a JSON object of them, then write `{field}` from the next line. Leave the line out to use the defaults."
+        )
+    } else {
+        format!("Start with a `// @options:` line holding a JSON object of the parameters below, then write `{field}` from the next line.")
+    }];
+    for item in fields {
+        let schema_type = if item.schema.get("enum").and_then(Value::as_array).is_some() {
+            let values: Vec<String> = item
+                .schema
+                .get("enum")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().map(|value| serde_json::to_string(value).unwrap_or_default()).collect())
+                .unwrap_or_default();
+            format!("one of {}", values.join(", "))
+        } else {
+            item.schema.get("type").and_then(Value::as_str).unwrap_or("string").to_string()
+        };
+        let required_suffix = if item.required { ", required" } else { "" };
+        let description = item
+            .schema
+            .get("description")
+            .and_then(Value::as_str)
+            .map(|text| format!(": {text}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "- `{}` ({}{}{}){}",
+            item.name, schema_type, required_suffix, "", description
+        ));
+    }
+    lines.push("For example:".to_string());
+    let sample = |schema: &Value| -> Value {
+        if let Some(first) = schema.get("enum").and_then(Value::as_array).and_then(|items| items.first()) {
+            return first.clone();
+        }
+        match schema.get("type").and_then(Value::as_str) {
+            Some("boolean") => json!(true),
+            Some("string") => json!("..."),
+            Some("integer") | Some("number") => {
+                let min = schema.get("minimum").and_then(Value::as_f64).unwrap_or(1.0).max(1.0);
+                json!(min as i64)
+            }
+            _ => json!(null),
+        }
+    };
+    let sample_pairs: Vec<String> = example
+        .iter()
+        .map(|field| {
+            format!(
+                "{}: {}",
+                serde_json::to_string(&field.name).unwrap_or_default(),
+                serde_json::to_string(&sample(&field.schema)).unwrap_or_default()
+            )
+        })
+        .collect();
+    lines.push(format!("// @options: {{{}}}", sample_pairs.join(", ")));
+    lines.push(format!("<{field}>"));
+    lines.join("\n")
 }
 
 pub(crate) fn resolve_custom_tool(model: &ModelInfo, tool: &ToolDef) -> Option<CustomTool> {
     let freeform = tool.freeform.as_ref()?.as_object()?;
     let format_type = freeform.get("type").and_then(Value::as_str)?;
-    if !model_freeform_formats(model).iter().any(|accepted| accepted == format_type) {
+    let formats = model_freeform_formats(model);
+    if !formats.iter().any(|accepted| accepted == format_type) {
         return None;
     }
     let field = freeform_field(tool)?;
@@ -96,11 +291,39 @@ pub(crate) fn resolve_custom_tool(model: &ModelInfo, tool: &ToolDef) -> Option<C
         "lark" => FreeformFormat::Lark(freeform.get("grammar").and_then(Value::as_str)?.to_owned()),
         _ => return None,
     };
+    let schema = tool.parameters.as_object()?;
+    let properties = schema.get("properties").and_then(Value::as_object)?;
+    let required = schema.get("required").and_then(Value::as_array).cloned().unwrap_or_default();
+    let options: Vec<OptionField> = properties
+        .iter()
+        .filter(|(name, _)| name.as_str() != field.as_str())
+        .map(|(name, property)| OptionField {
+            name: name.clone(),
+            schema: property.clone(),
+            required: required.iter().any(|value| value.as_str() == Some(name.as_str())),
+        })
+        .collect();
+    let lark = formats.iter().any(|format| format == "lark");
+    let (options_description, options_grammar) = if options.is_empty() {
+        (None, None)
+    } else {
+        let rules: Vec<Option<String>> = options.iter().map(|item| value_rule(&item.schema)).collect();
+        if rules.iter().any(Option::is_none) || (!lark && format_type != "text") {
+            return None;
+        }
+        let rules: Vec<String> = rules.into_iter().flatten().collect();
+        let description = describe_options(&field, &options);
+        let grammar = lark.then(|| line_grammar(&options, &rules, &format));
+        (Some(description), grammar)
+    };
     Some(CustomTool {
         name: tool.name.clone(),
         field,
         description: tool.description.clone(),
         format,
+        options,
+        options_description,
+        options_grammar,
     })
 }
 
@@ -144,14 +367,35 @@ fn responses_format(format: &FreeformFormat) -> Value {
 
 /// OpenAI Chat Completions tool entry: custom tool when resolved, otherwise
 /// the existing wrapped function shape.
+fn custom_description(custom: &CustomTool) -> String {
+    match &custom.options_description {
+        Some(options) => format!("{}\n\n{}", custom.description, options),
+        None => custom.description.clone(),
+    }
+}
+
+fn custom_chat_format(custom: &CustomTool) -> Value {
+    if let Some(grammar) = &custom.options_grammar {
+        return json!({"type": "grammar", "grammar": {"syntax": "lark", "definition": grammar}});
+    }
+    chat_format(&custom.format)
+}
+
+fn custom_responses_format(custom: &CustomTool) -> Value {
+    if let Some(grammar) = &custom.options_grammar {
+        return json!({"type": "grammar", "syntax": "lark", "definition": grammar});
+    }
+    responses_format(&custom.format)
+}
+
 pub(crate) fn chat_tool(tool: &ToolDef, custom: Option<&CustomTool>) -> Value {
     if let Some(custom) = custom {
         json!({
             "type": "custom",
             "custom": {
                 "name": custom.name,
-                "description": custom.description,
-                "format": chat_format(&custom.format),
+                "description": custom_description(custom),
+                "format": custom_chat_format(custom),
             },
         })
     } else {
@@ -173,8 +417,8 @@ pub(crate) fn responses_tool(tool: &ToolDef, custom: Option<&CustomTool>) -> Val
         json!({
             "type": "custom",
             "name": custom.name,
-            "description": custom.description,
-            "format": responses_format(&custom.format),
+            "description": custom_description(custom),
+            "format": custom_responses_format(custom),
         })
     } else {
         json!({
@@ -191,9 +435,58 @@ pub(crate) fn responses_tool(tool: &ToolDef, custom: Option<&CustomTool>) -> Val
 /// the field passes through; anything else replays as compact JSON.
 pub(crate) fn raw_input(custom: &CustomTool, input: &Value) -> String {
     match input.get(&custom.field).and_then(Value::as_str) {
-        Some(raw) => raw.to_owned(),
+        Some(raw) => {
+            if custom.options.is_empty() {
+                return raw.to_owned();
+            }
+            let mut options = Map::new();
+            if let Some(object) = input.as_object() {
+                for field in &custom.options {
+                    if let Some(value) = object.get(&field.name).filter(|value| !value.is_null()) {
+                        options.insert(field.name.clone(), value.clone());
+                    }
+                }
+            }
+            if options.is_empty() {
+                raw.to_owned()
+            } else {
+                format!("// @options: {}\n{}", Value::Object(options), raw)
+            }
+        }
         None => serde_json::to_string(input).unwrap_or_else(|_| "{}".to_owned()),
     }
+}
+
+/// Decode a custom call's raw `// @options: {...}` first line into the tool
+/// input object whenever the tool declares a freeform string field.
+pub(crate) fn decode_raw_arguments(tool: &ToolDef, input: Value) -> Value {
+    let Some(field) = freeform_field(tool) else {
+        return input;
+    };
+    let Some(object) = input.as_object() else {
+        return input;
+    };
+    let Some(raw) = object.get(&field).and_then(Value::as_str) else {
+        return input;
+    };
+    if !raw.starts_with("// @options:") {
+        return input;
+    }
+    let Some((header, body)) = raw.split_once('\n') else {
+        return input;
+    };
+    let options_text = header["// @options:".len()..].trim();
+    let Ok(Value::Object(options)) = serde_json::from_str::<Value>(options_text) else {
+        return input;
+    };
+    let mut merged = options;
+    for (key, value) in object {
+        if key != &field {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    merged.insert(field, Value::String(body.to_string()));
+    Value::Object(merged)
 }
 
 fn call_name(call: &Value) -> Option<&str> {

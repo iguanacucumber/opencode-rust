@@ -3025,6 +3025,24 @@ fn builtin_agents() -> Vec<Value> {
     };
     let plan_allow = format!("{}/*", plan_dir.to_string_lossy().trim_end_matches(['/', '\\']));
     plan_permissions.push(permission_rule("edit", &plan_allow, "allow"));
+    let mut general_permissions = default_agent_permissions();
+    general_permissions.push(permission_rule("question", "*", "deny"));
+    let explore_permissions = vec![
+        permission_rule("*", "*", "deny"),
+        permission_rule("shell", "*", "allow"),
+        permission_rule("grep", "*", "allow"),
+        permission_rule("glob", "*", "allow"),
+        permission_rule("webfetch", "*", "allow"),
+        permission_rule("websearch", "*", "allow"),
+        permission_rule("read", "*", "allow"),
+        permission_rule("read", "*.env", "ask"),
+        permission_rule("read", "*.env.*", "ask"),
+        permission_rule("read", "*.env.example", "allow"),
+        permission_rule("subagent", "*", "deny"),
+        permission_rule("external_directory", "*", "allow"),
+        permission_rule("execute", "*", "allow"),
+    ];
+    let deny_all = vec![permission_rule("*", "*", "deny")];
     vec![
         json!({
             "id": "build",
@@ -3033,6 +3051,45 @@ fn builtin_agents() -> Vec<Value> {
             "mode": "primary",
             "hidden": false,
             "permissions": build_permissions
+        }),
+        json!({
+            "id": "general",
+            "name": "General",
+            "description": "General-purpose agent for researching complex questions and executing multi-step tasks. Use this agent to execute multiple units of work in parallel.",
+            "mode": "subagent",
+            "hidden": false,
+            "permissions": general_permissions
+        }),
+        json!({
+            "id": "explore",
+            "name": "Explore",
+            "description": "Read-only search agent for broad searches, when an answer means looking across many files, directories, or naming conventions and you only need the conclusion, not the file contents. It works from excerpts rather than whole files, so it finds code but doesn't review or audit it.",
+            "mode": "subagent",
+            "hidden": false,
+            "permissions": explore_permissions,
+            "system": "You are a file search specialist. You excel at thoroughly navigating and exploring codebases.\n\nGuidelines:\n- Your role is EXCLUSIVELY to search and analyze\n- Parallelize independent tool calls to searches and reads whenever possible\n- Read the relevant parts of files (search matches and targeted line ranges) rather than whole files\n- Return file paths as absolute paths in your final response\n- You MUST NOT create, modify, delete, move, or copy files, including temporary files or reports\n- Shell commands MUST be read-only. NEVER run commands that write files or change system state\n\nComplete the user's search request efficiently and report your findings clearly."
+        }),
+        json!({
+            "id": "compaction",
+            "name": "Compaction",
+            "mode": "primary",
+            "hidden": true,
+            "permissions": default_agent_permissions()
+        }),
+        json!({
+            "id": "title",
+            "name": "Title",
+            "mode": "primary",
+            "hidden": true,
+            "permissions": deny_all,
+            "system": crate::session::title::TITLE_SYSTEM_PROMPT
+        }),
+        json!({
+            "id": "summary",
+            "name": "Summary",
+            "mode": "primary",
+            "hidden": true,
+            "permissions": deny_all
         }),
         json!({
             "id": "plan",

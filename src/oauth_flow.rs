@@ -38,6 +38,9 @@ pub enum OAuthCallbackPlan {
     None,
     /// Bind `127.0.0.1:0`, use the assigned ephemeral port in `redirect_uri`.
     Ephemeral { path: String },
+    /// Prefer the loopback port an earlier registered client names, falling
+    /// back to an ephemeral port when it is taken (`62331`).
+    EphemeralPreferred { path: String, port: u16 },
     /// OpenAI browser flow: fixed callback ports with stale-server cancel,
     /// bounded retry, and fallback (`openai.ts:122-178`).
     OpenAi { path: String, ports: Vec<u16> },
@@ -62,6 +65,28 @@ pub struct OAuthProviderConfig {
     /// Explicit redirect URI when no local listener is used.
     pub redirect_uri: Option<String>,
     pub callback: OAuthCallbackPlan,
+    /// Configured MCP server headers, sent only to that server's own origin.
+    pub server_headers: Vec<(String, String)>,
+    /// Canonical origin of the configured MCP server, when any.
+    pub server_origin: Option<String>,
+    /// Configured remote MCP server URL (OAuth target identity), when any.
+    pub server_url: Option<String>,
+    /// Configured authorization server metadata document URL
+    /// (`oauth.auth_server_metadata_url`), when any.
+    pub configured_metadata_url: Option<String>,
+    /// Explicit authorize/token endpoints configured outside discovery; skips
+    /// dynamic MCP OAuth discovery when true.
+    pub explicit_endpoints: bool,
+    /// RFC 8707 resource indicator sent on authorize/token requests.
+    pub resource: Option<String>,
+    /// Discovered authorization-server issuer stored on the credential.
+    pub issuer: Option<String>,
+    /// Discovered `{authorizationServer, resource}` stored on the credential.
+    pub discovery: Option<Value>,
+    /// Registered/configured client information stored on the credential.
+    pub client_metadata: Option<Value>,
+    /// Redirect URIs registered during dynamic client registration.
+    pub registered_redirect_uris: Vec<String>,
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -223,6 +248,16 @@ fn openai_std_config(
         scope,
         redirect_uri,
         callback,
+        server_headers: Vec::new(),
+        server_origin: None,
+        server_url: None,
+        configured_metadata_url: None,
+        explicit_endpoints: true,
+        resource: None,
+        issuer: None,
+        discovery: None,
+        client_metadata: None,
+        registered_redirect_uris: Vec::new(),
     }
 }
 
@@ -242,8 +277,7 @@ fn configured_mcp_oauth(directory: &str, integration_id: &str, mcp_name: Option<
                     else {
                         return false;
                     };
-                    let hash = crate::storage::sha256_hex(format!("{name}\u{0}{url}").as_bytes());
-                    format!("mcp_{}", &hash[..16]) == integration_id
+                    crate::routes_misc::mcp_integration_id(name, url) == integration_id
                 })
                 .cloned()
         } else {
@@ -278,7 +312,7 @@ fn generic_config(integration_id: &str, method_id: &str, directory: &str, mcp_na
         .and_then(|(server, _)| server.get("url"))
         .and_then(Value::as_str)
         .map(|url| url.trim_end_matches('/').to_owned());
-    let authorize_url = env_override(
+    let explicit_authorize = env_override(
         integration_id,
         method_id,
         &["_AUTHORIZE_URL", "_AUTHORIZATION_URL", "_AUTHORIZE_ENDPOINT", "_AUTH_URL"],
@@ -288,11 +322,14 @@ fn generic_config(integration_id: &str, method_id: &str, directory: &str, mcp_na
             oauth_object,
             &["authorize_url", "authorization_url", "authorize_endpoint", "auth_url"],
         )
-    })
-    .or_else(|| server_url.as_ref().map(|url| format!("{url}/oauth/authorize")))
-    .ok_or_else(|| format!("OAuth is not configured for integration method: {integration_id}/{method_id}"))?;
-    let token_url = env_override(integration_id, method_id, &["_TOKEN_URL", "_TOKEN_ENDPOINT"])
-        .or_else(|| string_field(oauth_object, &["token_url", "token_endpoint"]))
+    });
+    let explicit_token = env_override(integration_id, method_id, &["_TOKEN_URL", "_TOKEN_ENDPOINT"])
+        .or_else(|| string_field(oauth_object, &["token_url", "token_endpoint"]));
+    let explicit_endpoints = explicit_authorize.is_some() && explicit_token.is_some();
+    let authorize_url = explicit_authorize
+        .or_else(|| server_url.as_ref().map(|url| format!("{url}/oauth/authorize")))
+        .ok_or_else(|| format!("OAuth is not configured for integration method: {integration_id}/{method_id}"))?;
+    let token_url = explicit_token
         .or_else(|| server_url.as_ref().map(|url| format!("{url}/oauth/token")))
         .ok_or_else(|| format!("OAuth is not configured for integration method: {integration_id}/{method_id}"))?;
     let refresh_url = env_override(integration_id, method_id, &["_REFRESH_URL", "_REFRESH_ENDPOINT"])
@@ -300,7 +337,13 @@ fn generic_config(integration_id: &str, method_id: &str, directory: &str, mcp_na
         .unwrap_or_else(|| token_url.clone());
     let client_id = env_override(integration_id, method_id, &["_CLIENT_ID"])
         .or_else(|| string_field(oauth_object, &["client_id", "clientId"]))
-        .unwrap_or_else(|| integration_id.to_owned());
+        .unwrap_or_else(|| {
+            if server_url.is_some() {
+                String::new()
+            } else {
+                integration_id.to_owned()
+            }
+        });
     let client_secret = env_override(integration_id, method_id, &["_CLIENT_SECRET"])
         .or_else(|| string_field(oauth_object, &["client_secret", "clientSecret"]));
     let scope = env_override(integration_id, method_id, &["_SCOPE"])
@@ -318,6 +361,20 @@ fn generic_config(integration_id: &str, method_id: &str, directory: &str, mcp_na
                 .and_then(|port| u16::try_from(port).ok())
                 .filter(|port| *port > 0)
         });
+    let server_headers: Vec<(String, String)> = configured
+        .as_ref()
+        .and_then(|(server, _)| server.get("headers"))
+        .and_then(Value::as_object)
+        .map(|headers| {
+            headers
+                .iter()
+                .filter_map(|(name, value)| value.as_str().map(|value| (name.clone(), value.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let server_origin = server_url.as_deref().and_then(url_origin);
+    let configured_metadata_url = env_override(integration_id, method_id, &["_AUTH_SERVER_METADATA_URL", "_METADATA_URL"])
+        .or_else(|| string_field(oauth_object, &["auth_server_metadata_url", "authServerMetadataUrl"]));
     let mode_override = env_override(integration_id, method_id, &["_MODE"]);
     let (mode, paste, callback, redirect_uri) = if mode_override.as_deref() == Some("code") {
         (
@@ -371,10 +428,533 @@ fn generic_config(integration_id: &str, method_id: &str, directory: &str, mcp_na
         scope,
         redirect_uri,
         callback,
+        server_headers,
+        server_origin,
+        server_url,
+        configured_metadata_url,
+        explicit_endpoints,
+        resource: None,
+        issuer: None,
+        discovery: None,
+        client_metadata: None,
+        registered_redirect_uris: Vec::new(),
     })
 }
 
+const MCP_CLIENT_METADATA_URL: &str = "https://opencode.ai/oauth/opencode/client.json";
+
+fn extract_www_auth_param(header: &str, key: &str) -> Option<String> {
+    let lower = header.to_ascii_lowercase();
+    let key_lower = key.to_ascii_lowercase();
+    let mut offset = 0usize;
+    while let Some(index) = lower[offset..].find(&key_lower) {
+        let start = offset + index;
+        let before_ok = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric() && lower.as_bytes()[start - 1] != b'_';
+        let mut cursor = start + key_lower.len();
+        let bytes = header.as_bytes();
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        let after_ok = cursor < bytes.len() && bytes[cursor] == b'=';
+        if before_ok && after_ok {
+            cursor += 1;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor < bytes.len() && bytes[cursor] == b'"' {
+                cursor += 1;
+                let value_start = cursor;
+                while cursor < bytes.len() && bytes[cursor] != b'"' {
+                    cursor += 1;
+                }
+                return Some(header[value_start..cursor].to_string());
+            }
+            let value_start = cursor;
+            while cursor < bytes.len() && bytes[cursor] != b',' && !bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            let value = &header[value_start..cursor];
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+        offset = start + key_lower.len();
+    }
+    None
+}
+
+fn parse_www_authenticate(header: &str) -> (Option<String>, Option<String>) {
+    (
+        extract_www_auth_param(header, "resource_metadata"),
+        extract_www_auth_param(header, "scope"),
+    )
+}
+
+fn tenant_template(expected: &str, received: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(expected) else {
+        return false;
+    };
+    if url.scheme() != "https" && url.scheme() != "http" {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+        return false;
+    }
+    let segments: Vec<&str> = url.path().split('/').collect();
+    if segments.len() < 2 || segments[1].is_empty() {
+        return false;
+    }
+    let mut suffix = String::from("/{tenantid}");
+    for segment in &segments[2..] {
+        suffix.push('/');
+        suffix.push_str(segment);
+    }
+    format!("{}{}", url.origin().ascii_serialization(), suffix) == received
+}
+
+fn issuers_match(expected: &str, received: &str) -> bool {
+    let trim_slash = |value: &str| value.trim_end_matches('/').to_string();
+    trim_slash(expected) == trim_slash(received) || tenant_template(expected, received)
+}
+
+fn parse_authorization_server_metadata(value: &Value) -> Result<Value, String> {
+    let Some(object) = value.as_object() else {
+        return Err("authorization server metadata was not a JSON object".to_owned());
+    };
+    for key in ["issuer", "authorization_endpoint", "token_endpoint"] {
+        if !object.get(key).and_then(Value::as_str).is_some_and(|text| !text.is_empty()) {
+            return Err(format!("authorization server metadata is missing `{key}`"));
+        }
+    }
+    Ok(value.clone())
+}
+
+fn canonical_resource_url(raw: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(raw).ok()?;
+    url.set_fragment(None);
+    Some(url.to_string())
+}
+
+fn resource_covers(requested: &str, configured: &str) -> bool {
+    let (Ok(requested), Ok(configured)) = (reqwest::Url::parse(requested), reqwest::Url::parse(configured)) else {
+        return false;
+    };
+    if requested.origin() != configured.origin() {
+        return false;
+    }
+    let wanted = configured.path().trim_end_matches('/');
+    let actual = requested.path().trim_end_matches('/');
+    wanted.is_empty() || actual == wanted || actual.starts_with(&format!("{wanted}/"))
+}
+
+fn without_dial_params(resource: &str, configured: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(resource).ok()?;
+    let configured = reqwest::Url::parse(configured).ok()?;
+    let configured_has_codemode = configured.query_pairs().any(|(key, _)| key == "codemode");
+    let result_has_codemode = url.query_pairs().any(|(key, _)| key == "codemode");
+    if url.origin() == configured.origin() && url.path() == configured.path() && !configured_has_codemode && result_has_codemode {
+        let pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(key, _)| key != "codemode")
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        url.set_query(None);
+        if !pairs.is_empty() {
+            let mut query = url.query_pairs_mut();
+            for (key, value) in pairs {
+                query.append_pair(&key, &value);
+            }
+        }
+    }
+    Some(url.to_string())
+}
+
+fn select_resource(configured_url: &str, published: Option<&str>) -> Result<String, String> {
+    let Some(published) = published.filter(|value| !value.is_empty()) else {
+        return canonical_resource_url(configured_url).ok_or_else(|| format!("Invalid MCP server URL: {configured_url}"));
+    };
+    let mut requested = reqwest::Url::parse(configured_url).map_err(|_| format!("Invalid MCP server URL: {configured_url}"))?;
+    requested.set_fragment(None);
+    let requested_text = requested.to_string();
+    if !resource_covers(&requested_text, published) {
+        return Err(format!("Protected resource {published} does not cover {requested_text}"));
+    }
+    without_dial_params(published, &requested_text).ok_or_else(|| format!("Protected resource {published} is not a valid URL"))
+}
+
+fn mcp_registered_redirects(provider: &OAuthProviderConfig, redirect_uri: &str) -> Vec<String> {
+    if let Some(explicit) = provider.redirect_uri.as_deref().filter(|value| !value.is_empty()) {
+        return vec![explicit.to_owned()];
+    }
+    let localhost = redirect_uri.replacen("http://127.0.0.1:", "http://localhost:", 1);
+    if localhost != redirect_uri {
+        vec![redirect_uri.to_owned(), localhost]
+    } else {
+        vec![redirect_uri.to_owned()]
+    }
+}
+
+fn existing_client_for_issuer(existing: Option<&Value>, issuer: &str, registered: &[String]) -> Option<Value> {
+    let object = existing?.as_object()?;
+    let client_id = object.get("client_id").and_then(Value::as_str).filter(|value| !value.is_empty())?;
+    if let Some(client_issuer) = object.get("issuer").and_then(Value::as_str) {
+        if !issuers_match(issuer, client_issuer) {
+            return None;
+        }
+    }
+    if let Some(redirect_uris) = object.get("redirect_uris").and_then(Value::as_array) {
+        let listed: Vec<&str> = redirect_uris.iter().filter_map(Value::as_str).collect();
+        if !registered.iter().all(|uri| listed.contains(&uri.as_str())) {
+            return None;
+        }
+    }
+    let mut client = object.clone();
+    client.insert("client_id".to_owned(), Value::String(client_id.to_owned()));
+    Some(Value::Object(client))
+}
+
+async fn discover_get_json(client: &reqwest::Client, provider: &OAuthProviderConfig, url: &str) -> Result<(u16, Option<Value>), String> {
+    let mut request = client.get(url).header(reqwest::header::ACCEPT, "application/json");
+    for (name, value) in oauth_request_headers(provider, url) {
+        request = request.header(name, value);
+    }
+    let response = request.send().await.map_err(|_| format!("request failed for {url}"))?;
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap_or_default();
+    Ok((status, serde_json::from_str::<Value>(&text).ok()))
+}
+
+async fn discover_authorization_server_metadata(
+    client: &reqwest::Client,
+    provider: &OAuthProviderConfig,
+    auth_server_url: &str,
+) -> Result<(Value, String), String> {
+    let parsed = reqwest::Url::parse(auth_server_url).map_err(|_| format!("Invalid authorization server URL: {auth_server_url}"))?;
+    let origin = parsed.origin().ascii_serialization();
+    let path = parsed.path().trim_end_matches('/').to_string();
+    let encoded_path = if path.is_empty() && parsed.path() == "/" {
+        String::new()
+    } else {
+        path.clone()
+    };
+    let mut candidates = vec![format!("{origin}/.well-known/oauth-authorization-server{encoded_path}")];
+    if encoded_path.is_empty() {
+        candidates.push(format!("{origin}/.well-known/openid-configuration"));
+    } else {
+        candidates.push(format!("{origin}{encoded_path}/.well-known/openid-configuration"));
+        candidates.push(format!("{origin}/.well-known/openid-configuration{encoded_path}"));
+    }
+    let mut last_status = None;
+    for candidate in candidates {
+        match discover_get_json(client, provider, &candidate).await {
+            Ok((200, Some(value))) => {
+                let metadata = parse_authorization_server_metadata(&value)?;
+                let issuer = metadata.get("issuer").and_then(Value::as_str).unwrap_or_default().to_string();
+                if !issuers_match(auth_server_url, &issuer) {
+                    return Err(format!("Issuer mismatch: expected {auth_server_url}, received {issuer}"));
+                }
+                return Ok((metadata, auth_server_url.to_owned()));
+            }
+            Ok((status, _)) => last_status = Some(status),
+            Err(_) => last_status = Some(0),
+        }
+    }
+    Err(match last_status {
+        Some(status) if status != 0 => format!("Failed to discover authorization server metadata: HTTP {status}"),
+        _ => "Failed to discover authorization server metadata".to_owned(),
+    })
+}
+
+async fn probe_mcp_challenge(
+    client: &reqwest::Client,
+    provider: &OAuthProviderConfig,
+    server_url: &str,
+) -> (Option<String>, Option<String>) {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "opencode"}
+        }
+    })
+    .to_string();
+    let mut request = client
+        .post(server_url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+        .body(body);
+    for (name, value) in oauth_request_headers(provider, server_url) {
+        request = request.header(name, value);
+    }
+    let fut = async move {
+        let response = request.send().await.ok()?;
+        response
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    let header: Option<String> = tokio::time::timeout(Duration::from_secs(5), fut).await.ok().flatten();
+    header.map(|value| parse_www_authenticate(&value)).unwrap_or((None, None))
+}
+
+async fn discover_protected_resource(
+    client: &reqwest::Client,
+    provider: &OAuthProviderConfig,
+    server_url: &str,
+    challenge_resource_metadata: Option<&str>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut explicit_challenge = false;
+    if let Some(url) = challenge_resource_metadata.filter(|value| !value.is_empty()) {
+        candidates.push(url.to_owned());
+        explicit_challenge = true;
+    } else if let Ok(parsed) = reqwest::Url::parse(server_url) {
+        let origin = parsed.origin().ascii_serialization();
+        let path = parsed.path().trim_end_matches('/');
+        if !path.is_empty() {
+            candidates.push(format!("{origin}/.well-known/oauth-protected-resource{path}"));
+        }
+        candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
+    }
+    let mut last_status = None;
+    for candidate in candidates {
+        match discover_get_json(client, provider, &candidate).await {
+            Ok((200, Some(value))) if value.is_object() => {
+                let resource = value.get("resource").and_then(Value::as_str).map(str::to_owned);
+                let authorization_server = value
+                    .get("authorization_servers")
+                    .and_then(Value::as_array)
+                    .and_then(|servers| servers.first())
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                return Ok((resource, authorization_server));
+            }
+            Ok((status, _)) => {
+                last_status = Some(status);
+                if explicit_challenge && status != 200 {
+                    return Err(format!("Failed to fetch protected resource metadata: HTTP {status}"));
+                }
+            }
+            Err(error) => {
+                if explicit_challenge {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    if explicit_challenge {
+        return Err(match last_status {
+            Some(status) => format!("Failed to fetch protected resource metadata: HTTP {status}"),
+            None => "Failed to fetch protected resource metadata".to_owned(),
+        });
+    }
+    Ok((None, None))
+}
+
+async fn register_mcp_client(
+    client: &reqwest::Client,
+    provider: &OAuthProviderConfig,
+    metadata: &Value,
+    redirect_uri: &str,
+    registered_redirects: &[String],
+) -> Result<(String, Option<String>, Value), String> {
+    let registration_endpoint = metadata
+        .get("registration_endpoint")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Authorization server does not support dynamic client registration".to_owned())?;
+    let mut body = serde_json::json!({
+        "client_name": "opencode",
+        "client_uri": "https://opencode.ai",
+        "logo_uri": "https://opencode.ai/web-app-manifest-512x512.png",
+        "redirect_uris": registered_redirects,
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    });
+    if !provider.scope.is_empty() {
+        body["scope"] = Value::String(provider.scope.clone());
+    }
+    let mut request = client
+        .post(registration_endpoint)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body.to_string());
+    for (name, value) in oauth_request_headers(provider, registration_endpoint) {
+        request = request.header(name, value);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|_| "dynamic client registration request failed".to_owned())?;
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap_or_default();
+    if status != 200 && status != 201 {
+        return Err(format!("dynamic client registration failed: HTTP {status}"));
+    }
+    let value: Value = serde_json::from_str(&text).map_err(|_| "dynamic client registration returned invalid JSON".to_owned())?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "dynamic client registration response was not an object".to_owned())?;
+    let client_id = object
+        .get("client_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "dynamic client registration missing client_id".to_owned())?
+        .to_owned();
+    let client_secret = object
+        .get("client_secret")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let mut stored = object.clone();
+    stored.insert("client_id".to_owned(), Value::String(client_id.clone()));
+    let _ = registered_redirects;
+    let _ = redirect_uri;
+    Ok((client_id, client_secret, Value::Object(stored)))
+}
+
 impl OAuthProviderConfig {
+    /// Resolve dynamic MCP OAuth metadata, client registration and resource
+    /// indicator once the callback listener has chosen `redirect_uri`
+    /// (upstream `McpOAuth.authorize`: challenge probe, RFC 9728 protected
+    /// resource metadata, RFC 8414/OIDC authorization server metadata with
+    /// trailing-slash and Entra `{tenantid}` issuer tolerance, CIMD/DCR).
+    pub async fn resolve_mcp_discovery(&mut self, redirect_uri: &str, existing_client: Option<&Value>) -> Result<(), String> {
+        let Some(server_url) = self.server_url.clone() else {
+            return Ok(());
+        };
+        if self.explicit_endpoints {
+            return Ok(());
+        }
+        let client = oauth_http_client();
+        // Probe the MCP endpoint's 401 challenge for `resource_metadata` and
+        // requested scope; unreachable/unauthenticated endpoints are tolerated.
+        let challenge_header = probe_mcp_challenge(&client, self, &server_url).await;
+        let challenge_scope = challenge_header.1.clone();
+        let (published_resource, auth_server_option, metadata, auth_server_url, configured_metadata) =
+            if let Some(metadata_url) = self.configured_metadata_url.clone() {
+                let (status, value) = discover_get_json(&client, self, &metadata_url).await?;
+                if status != 200 {
+                    return Err(format!("HTTP {status} trying to load OAuth authorization server metadata"));
+                }
+                let metadata = parse_authorization_server_metadata(
+                    value
+                        .as_ref()
+                        .ok_or_else(|| "authorization server metadata was not valid JSON".to_owned())?,
+                )?;
+                let issuer = metadata.get("issuer").and_then(Value::as_str).unwrap_or_default().to_owned();
+                (None, None, metadata, issuer, true)
+            } else {
+                let (published_resource, authorization_server) =
+                    discover_protected_resource(&client, self, &server_url, challenge_header.0.as_deref()).await?;
+                let auth_server = authorization_server.unwrap_or_else(|| {
+                    reqwest::Url::parse(&server_url)
+                        .map(|url| format!("{}/", url.origin().ascii_serialization()))
+                        .unwrap_or_else(|_| server_url.clone())
+                });
+                let (metadata, auth_server_url) = match discover_authorization_server_metadata(&client, self, &auth_server).await {
+                    Ok(found) => found,
+                    Err(error) => return Err(error),
+                };
+                (published_resource, Some(auth_server), metadata, auth_server_url, false)
+            };
+        let resource = select_resource(&server_url, published_resource.as_deref())?;
+        let issuer = metadata.get("issuer").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let authorize_url = metadata
+            .get("authorization_endpoint")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let token_url = metadata
+            .get("token_endpoint")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if let Ok(parsed) = reqwest::Url::parse(&authorize_url) {
+            if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                return Err(format!(
+                    "MCP server \"{server_url}\" returned a {}: authorization URL; only http and https are supported",
+                    parsed.scheme()
+                ));
+            }
+        } else {
+            return Err(format!("MCP server \"{server_url}\" returned an invalid authorization URL"));
+        }
+
+        let registered = mcp_registered_redirects(self, redirect_uri);
+        self.registered_redirect_uris = registered.clone();
+        if self.client_id.is_empty() {
+            if let Some(client) = existing_client_for_issuer(existing_client, &issuer, &registered) {
+                if let Some(client_id) = client.get("client_id").and_then(Value::as_str) {
+                    self.client_id = client_id.to_owned();
+                }
+                if self.client_secret.is_none() {
+                    self.client_secret = client.get("client_secret").and_then(Value::as_str).map(str::to_owned);
+                }
+                self.client_metadata = Some(client);
+            } else {
+                let supports_none = metadata
+                    .get("token_endpoint_auth_methods_supported")
+                    .and_then(Value::as_array)
+                    .is_some_and(|methods| methods.iter().any(|method| method.as_str() == Some("none")));
+                let cimd_supported = metadata.get("client_id_metadata_document_supported").and_then(Value::as_bool) == Some(true);
+                if self.redirect_uri.is_none() && cimd_supported && supports_none {
+                    self.client_id = MCP_CLIENT_METADATA_URL.to_owned();
+                    self.client_metadata = Some(serde_json::json!({
+                        "client_id": MCP_CLIENT_METADATA_URL,
+                        "issuer": issuer,
+                    }));
+                } else {
+                    let (client_id, client_secret, mut stored) =
+                        register_mcp_client(&client, self, &metadata, redirect_uri, &registered).await?;
+                    if let Some(object) = stored.as_object_mut() {
+                        object.insert("issuer".to_owned(), Value::String(issuer.clone()));
+                    }
+                    self.client_id = client_id;
+                    self.client_secret = client_secret;
+                    self.client_metadata = Some(stored);
+                }
+            }
+        }
+
+        let mut scope = if self.scope.trim().is_empty() {
+            challenge_scope.clone().unwrap_or_default()
+        } else {
+            self.scope.clone()
+        };
+        let supports_offline = metadata
+            .get("scopes_supported")
+            .and_then(Value::as_array)
+            .is_some_and(|scopes| scopes.iter().any(|scope| scope == "offline_access"));
+        if supports_offline && !scope.split_whitespace().any(|item| item == "offline_access") {
+            if scope.is_empty() {
+                scope = "offline_access".to_owned();
+            } else {
+                scope.push_str(" offline_access");
+            }
+        }
+        self.scope = scope;
+        self.authorize_url = authorize_url;
+        self.token_url = token_url.clone();
+        self.refresh_url = token_url;
+        self.resource = Some(resource.clone());
+        self.issuer = Some(issuer);
+        self.discovery = if configured_metadata {
+            None
+        } else {
+            Some(serde_json::json!({
+                "authorizationServer": auth_server_option.unwrap_or(auth_server_url),
+                "resource": resource,
+            }))
+        };
+        Ok(())
+    }
+
     /// Resolve provider settings for a validated OAuth method.
     ///
     /// # Errors
@@ -427,6 +1007,16 @@ impl OAuthProviderConfig {
                     scope,
                     redirect_uri,
                     callback,
+                    server_headers: Vec::new(),
+                    server_origin: None,
+                    server_url: None,
+                    configured_metadata_url: None,
+                    explicit_endpoints: true,
+                    resource: None,
+                    issuer: None,
+                    discovery: None,
+                    client_metadata: None,
+                    registered_redirect_uris: Vec::new(),
                 })
             }
             ("openai", "chatgpt-browser") => Ok(openai_std_config(
@@ -489,6 +1079,9 @@ pub fn build_exchange_form(provider: &OAuthProviderConfig, code: &str, verifier:
     if let Some(secret) = provider.client_secret.as_deref().filter(|secret| !secret.is_empty()) {
         fields.push(("client_secret", secret.to_owned()));
     }
+    if let Some(resource) = provider.resource.as_deref().filter(|value| !value.is_empty()) {
+        fields.push(("resource", resource.to_owned()));
+    }
     form_encode_owned(&fields)
 }
 
@@ -504,6 +1097,12 @@ pub fn build_refresh_form(provider: &OAuthProviderConfig, refresh_token: &str) -
     }
     if let Some(secret) = provider.client_secret.as_deref().filter(|secret| !secret.is_empty()) {
         fields.push(("client_secret", secret.to_owned()));
+    }
+    if provider.integration_id.starts_with("mcp_") && !provider.scope.is_empty() {
+        fields.push(("scope", provider.scope.clone()));
+    }
+    if let Some(resource) = provider.resource.as_deref().filter(|value| !value.is_empty()) {
+        fields.push(("resource", resource.to_owned()));
     }
     form_encode_owned(&fields)
 }
@@ -577,9 +1176,18 @@ pub fn build_authorize_url(provider: &OAuthProviderConfig, redirect_uri: &str, c
         if !provider.scope.is_empty() {
             params.push(("scope", &provider.scope));
         }
+        if let Some(resource) = provider.resource.as_deref().filter(|value| !value.is_empty()) {
+            params.push(("resource", resource));
+        }
         params.push(("code_challenge", code_challenge));
         params.push(("code_challenge_method", "S256"));
         params.push(("state", state));
+        let google_offline = reqwest::Url::parse(&provider.authorize_url)
+            .ok()
+            .is_some_and(|url| url.host_str() == Some("accounts.google.com") && !url.query_pairs().any(|(key, _)| key == "access_type"));
+        if google_offline {
+            params.push(("access_type", "offline"));
+        }
         crate::oauth_callback::authorize_url_with_params(&provider.authorize_url, &params)
     }
 }
@@ -761,8 +1369,32 @@ fn oauth_http_client() -> reqwest::Client {
         .unwrap_or_default()
 }
 
+fn url_origin(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
+fn oauth_request_headers<'a>(provider: &'a OAuthProviderConfig, url: &str) -> Vec<(&'a str, &'a str)> {
+    let same_origin = provider
+        .server_origin
+        .as_deref()
+        .is_some_and(|origin| url_origin(url).as_deref() == Some(origin));
+    if !same_origin {
+        return Vec::new();
+    }
+    provider
+        .server_headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect()
+}
+
 async fn post_token_form(
     client: &reqwest::Client,
+    provider: &OAuthProviderConfig,
     token_url: &str,
     form: String,
     fallback_refresh: Option<&str>,
@@ -771,10 +1403,26 @@ async fn post_token_form(
     if token_url.trim().is_empty() {
         return Err("token endpoint is not configured".to_owned());
     }
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (name, value) in oauth_request_headers(provider, token_url) {
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            headers.insert(name, value);
+        }
+    }
+    headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/x-www-form-urlencoded"),
+    );
     let response = client
         .post(token_url)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .headers(headers)
         .body(form)
         .send()
         .await
@@ -807,7 +1455,33 @@ pub async fn exchange_code(
     let form = build_exchange_form(provider, code, verifier, redirect_uri);
     let client_secret = provider.client_secret.as_deref().unwrap_or("");
     let secrets = [code, verifier, client_secret];
-    post_token_form(client, &provider.token_url, form, None, &secrets).await
+    let mut tokens = post_token_form(client, provider, &provider.token_url, form, None, &secrets).await?;
+    enrich_oauth_tokens(provider, &mut tokens);
+    Ok(tokens)
+}
+
+fn enrich_oauth_tokens(provider: &OAuthProviderConfig, tokens: &mut OAuthTokens) {
+    if !tokens.metadata.is_object() {
+        tokens.metadata = serde_json::json!({});
+    }
+    let Some(metadata) = tokens.metadata.as_object_mut() else {
+        return;
+    };
+    if let Some(server_url) = provider.server_url.as_deref().filter(|value| !value.is_empty()) {
+        metadata.entry("serverUrl".to_owned()).or_insert_with(|| json!(server_url));
+    }
+    if let Some(issuer) = provider.issuer.as_deref().filter(|value| !value.is_empty()) {
+        metadata.insert("issuer".to_owned(), json!(issuer));
+    }
+    if let Some(discovery) = &provider.discovery {
+        metadata.insert("discovery".to_owned(), discovery.clone());
+    }
+    if let Some(client) = &provider.client_metadata {
+        metadata.insert("client".to_owned(), client.clone());
+    }
+    if provider.integration_id.starts_with("mcp_") && !provider.scope.is_empty() && !metadata.contains_key("scope") {
+        metadata.insert("scope".to_owned(), json!(provider.scope));
+    }
 }
 
 /// Refresh an access token at the provider refresh endpoint, preserving the
@@ -820,7 +1494,156 @@ pub async fn refresh_token(client: &reqwest::Client, provider: &OAuthProviderCon
     let form = build_refresh_form(provider, refresh_token);
     let client_secret = provider.client_secret.as_deref().unwrap_or("");
     let secrets = [refresh_token, client_secret];
-    post_token_form(client, &provider.refresh_url, form, Some(refresh_token), &secrets).await
+    post_token_form(client, provider, &provider.refresh_url, form, Some(refresh_token), &secrets).await
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum RefreshCredentialError {
+    /// No client registration/secret information is stored; an active OAuth
+    /// credential in this state cannot refresh and must be discarded on 401.
+    NoClient,
+    /// The authorization server rejected the refresh token or client
+    /// (`invalid_grant`/`invalid_client`); the credential must be removed.
+    Revoked,
+    /// Transport, HTTP 5xx, timeout, malformed response, or issuer mismatch:
+    /// keep the stored credential.
+    Unavailable,
+}
+
+/// Refresh an MCP credential value using its saved discovery/client/scope
+/// metadata (upstream `McpOAuth.connectProvider` token refresh v2.6.6).
+/// Refreshes through the authorization server metadata discovered from the
+/// stored `discovery.authorizationServer`, falling back to the stored issuer.
+/// `server_headers` are sent only to the MCP target's own origin by the
+/// existing OAuth request-header helper.
+pub(crate) async fn refresh_mcp_credential(
+    credential_value: &Value,
+    server_url: &str,
+    server_headers: &[(String, String)],
+) -> Result<OAuthTokens, RefreshCredentialError> {
+    let refresh = credential_value
+        .get("refresh")
+        .and_then(Value::as_str)
+        .filter(|refresh| !refresh.is_empty())
+        .ok_or(RefreshCredentialError::NoClient)?;
+    let metadata = credential_value
+        .get("metadata")
+        .filter(|metadata| metadata.is_object())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let client = metadata.get("client").filter(|client| client.is_object());
+    let client_id = client
+        .and_then(|client| client.get("client_id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or(RefreshCredentialError::NoClient)?
+        .to_owned();
+    let client_secret = client
+        .and_then(|client| client.get("client_secret"))
+        .and_then(Value::as_str)
+        .filter(|secret| !secret.is_empty())
+        .map(str::to_owned);
+    let discovery = metadata.get("discovery").filter(|value| value.is_object());
+    let auth_server = discovery
+        .and_then(|value| value.get("authorizationServer"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            metadata
+                .get("issuer")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            reqwest::Url::parse(server_url)
+                .ok()
+                .map(|url| format!("{}/", url.origin().ascii_serialization()))
+        })
+        .ok_or(RefreshCredentialError::Unavailable)?;
+    let resource = discovery
+        .and_then(|value| value.get("resource"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            metadata
+                .get("resource")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        });
+    let scope = match metadata.get("scope") {
+        Some(Value::String(scope)) => scope.clone(),
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
+        _ => String::new(),
+    };
+    let provider = OAuthProviderConfig {
+        integration_id: "mcp_refresh".to_owned(),
+        method_id: credential_value
+            .get("methodID")
+            .and_then(Value::as_str)
+            .unwrap_or("oauth")
+            .to_owned(),
+        mode: "code",
+        paste: false,
+        instructions: String::new(),
+        authorize_url: String::new(),
+        token_url: String::new(),
+        refresh_url: String::new(),
+        client_id,
+        client_secret,
+        scope,
+        redirect_uri: None,
+        callback: OAuthCallbackPlan::None,
+        server_headers: server_headers.to_vec(),
+        server_origin: url_origin(server_url),
+        server_url: Some(server_url.to_owned()),
+        configured_metadata_url: None,
+        explicit_endpoints: false,
+        resource,
+        issuer: metadata.get("issuer").and_then(Value::as_str).map(str::to_owned),
+        discovery: metadata.get("discovery").cloned(),
+        client_metadata: metadata.get("client").cloned(),
+        registered_redirect_uris: Vec::new(),
+    };
+    let client = oauth_http_client();
+    let (server_metadata, _) = discover_authorization_server_metadata(&client, &provider, &auth_server)
+        .await
+        .map_err(|_| RefreshCredentialError::Unavailable)?;
+    let discovered_issuer = server_metadata.get("issuer").and_then(Value::as_str).unwrap_or_default();
+    if let Some(stored_issuer) = metadata.get("issuer").and_then(Value::as_str).filter(|value| !value.is_empty()) {
+        if !issuers_match(discovered_issuer, stored_issuer) && !issuers_match(stored_issuer, discovered_issuer) {
+            return Err(RefreshCredentialError::Unavailable);
+        }
+    }
+    let token_url = server_metadata
+        .get("token_endpoint")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or(RefreshCredentialError::Unavailable)?;
+    let mut provider = provider;
+    provider.token_url = token_url.to_owned();
+    provider.refresh_url = token_url.to_owned();
+    let secrets = [refresh, provider.client_secret.as_deref().unwrap_or("")];
+    let form = build_refresh_form(&provider, refresh);
+    match post_token_form(&client, &provider, token_url, form, Some(refresh), &secrets).await {
+        Ok(mut tokens) => {
+            if !tokens.metadata.is_object() {
+                tokens.metadata = serde_json::json!({});
+            }
+            Ok(tokens)
+        }
+        Err(error) => {
+            let lower = error.to_ascii_lowercase();
+            if lower.contains("invalid_grant") || lower.contains("invalid_client") || lower.contains("unauthorized_client") {
+                Err(RefreshCredentialError::Revoked)
+            } else {
+                Err(RefreshCredentialError::Unavailable)
+            }
+        }
+    }
 }
 
 /// Convenience exchange using a fresh bounded client.
@@ -838,6 +1661,10 @@ pub async fn exchange_code_default(
 pub async fn refresh_token_default(provider: &OAuthProviderConfig, current_refresh: &str) -> Result<OAuthTokens, String> {
     let client = oauth_http_client();
     refresh_token(&client, provider, current_refresh).await
+}
+
+pub(crate) fn percent_decode_pub(input: &str, plus_as_space: bool) -> String {
+    percent_decode(input, plus_as_space)
 }
 
 fn percent_decode(input: &str, plus_as_space: bool) -> String {
@@ -964,6 +1791,16 @@ mod tests {
             scope: "openid profile".to_owned(),
             redirect_uri: None,
             callback: OAuthCallbackPlan::None,
+            server_headers: Vec::new(),
+            server_origin: None,
+            server_url: None,
+            configured_metadata_url: None,
+            explicit_endpoints: true,
+            resource: None,
+            issuer: None,
+            discovery: None,
+            client_metadata: None,
+            registered_redirect_uris: Vec::new(),
         }
     }
 
@@ -1204,5 +2041,173 @@ mod tests {
         assert!(request.contains("grant_type=refresh_token"));
         assert!(request.contains("refresh_token=refresh-old"));
         assert!(request.contains("client_id=client-1"));
+    }
+    #[test]
+    fn issuer_tolerance_matches_only_trailing_slash_and_entra_template() {
+        assert!(issuers_match("https://login.example/as", "https://login.example/as/"));
+        assert!(issuers_match(
+            "http://127.0.0.1:9/organizations/v2.0",
+            "http://127.0.0.1:9/{tenantid}/v2.0"
+        ));
+        for bad in [
+            "http://127.0.0.1:9/other/v2.0",
+            "http://127.0.0.1:9/{tenant}/v2.0",
+            "http://127.0.0.1:9/{tenantid}/v1.0",
+            "http://127.0.0.1:9/{tenantid}",
+            "http://127.0.0.1:9/{tenantid}/v2.0/",
+            "http://127.0.0.1:9/{tenantid}/v2.0?x=1",
+            "http://127.0.0.1:9/{tenantid}/v2.0#x",
+            "https://login.example/{tenantid}/v2.0",
+            "http://user@127.0.0.1:9/{tenantid}/v2.0",
+        ] {
+            assert!(
+                !issuers_match("http://127.0.0.1:9/organizations/v2.0", bad),
+                "unexpectedly accepted {bad}"
+            );
+        }
+        assert!(!issuers_match("http://127.0.0.1:9/", "http://127.0.0.1:9/{tenantid}"));
+        assert!(select_resource("http://127.0.0.1:9/mcp?oauth=initialize", Some("http://127.0.0.1:9/mcp")).is_ok());
+        assert!(select_resource("http://127.0.0.1:9/mcp", Some("http://127.0.0.1:9/")).is_ok());
+        assert!(select_resource("http://127.0.0.1:9/mcp", Some("http://127.0.0.1:9/other")).is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_discovery_registers_client_and_sends_resource_scope() {
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex as StdMutex};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind discovery mock");
+        let port = listener.local_addr().unwrap().port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let captured = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let sink = captured.clone();
+        let origin_thread = origin.clone();
+        std::thread::spawn(move || {
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let Ok(read) = stream.read(&mut buf) else { break };
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..read]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&raw[..pos]).to_string();
+                        let len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                sink.lock().unwrap().push(text.clone());
+                let first = text.lines().next().unwrap_or("").to_string();
+                let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                let path = path.split('?').next().unwrap_or("").to_string();
+                let (status, extra_headers, body) = match (first.split_whitespace().next().unwrap_or(""), path.as_str()) {
+                    ("POST", "/mcp") => (
+                        401,
+                        vec![(
+                            "WWW-Authenticate",
+                            format!("Bearer resource_metadata=\"{origin_thread}/prm\", scope=\"read\""),
+                        )],
+                        String::new(),
+                    ),
+                    ("GET", "/prm") => (
+                        200,
+                        vec![],
+                        json!({
+                            "resource": format!("{origin_thread}/mcp"),
+                            "authorization_servers": [format!("{origin_thread}/as")]
+                        })
+                        .to_string(),
+                    ),
+                    ("GET", "/.well-known/oauth-authorization-server/as") => (
+                        200,
+                        vec![],
+                        json!({
+                            "issuer": format!("{origin_thread}/as"),
+                            "authorization_endpoint": format!("{origin_thread}/as/authorize"),
+                            "token_endpoint": format!("{origin_thread}/as/token"),
+                            "registration_endpoint": format!("{origin_thread}/as/register"),
+                            "response_types_supported": ["code"],
+                            "token_endpoint_auth_methods_supported": ["client_secret_post"],
+                            "scopes_supported": ["read", "offline_access"]
+                        })
+                        .to_string(),
+                    ),
+                    ("POST", "/as/register") => (200, vec![], json!({"client_id": "registered", "redirect_uris": []}).to_string()),
+                    ("POST", "/as/token") => (
+                        200,
+                        vec![],
+                        json!({"access_token": "a2", "token_type": "Bearer", "refresh_token": "r2", "expires_in": 3600}).to_string(),
+                    ),
+                    _ => (404, vec![], String::new()),
+                };
+                let mut response = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (name, value) in extra_headers {
+                    response.push_str(&format!("{name}: {value}\r\n"));
+                }
+                response.push_str("\r\n");
+                response.push_str(&body);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let mut provider = test_provider("mcp_test", "oauth");
+        provider.client_id.clear();
+        provider.server_url = Some(format!("{origin}/mcp"));
+        provider.server_origin = Some(origin.clone());
+        provider.explicit_endpoints = false;
+        provider.scope = "read".to_owned();
+        provider
+            .resolve_mcp_discovery("http://127.0.0.1:1234/callback", None)
+            .await
+            .expect("discovery");
+        assert_eq!(provider.authorize_url, format!("{origin}/as/authorize"));
+        assert_eq!(provider.token_url, format!("{origin}/as/token"));
+        assert_eq!(provider.resource.as_deref(), Some(format!("{origin}/mcp").as_str()));
+        assert_eq!(provider.issuer.as_deref(), Some(format!("{origin}/as").as_str()));
+        assert_eq!(provider.scope, "read offline_access");
+        assert_eq!(provider.client_id, "registered");
+        assert_eq!(
+            provider.discovery,
+            Some(json!({"authorizationServer": format!("{origin}/as"), "resource": format!("{origin}/mcp")}))
+        );
+        let url = build_authorize_url(&provider, "http://127.0.0.1:1234/callback", "challenge", "state");
+        assert!(
+            url.contains(&format!("resource={}", form_encode(&format!("{origin}/mcp")))),
+            "url: {url}"
+        );
+        assert!(url.contains("scope=read%20offline_access"), "url: {url}");
+
+        let client = oauth_http_client();
+        let tokens = exchange_code(&client, &provider, "code", "verifier", "http://127.0.0.1:1234/callback")
+            .await
+            .expect("exchange");
+        assert_eq!(tokens.metadata["issuer"], json!(format!("{origin}/as")));
+        assert_eq!(tokens.metadata["client"]["client_id"], json!("registered"));
+        assert_eq!(tokens.metadata["scope"], json!("read offline_access"));
+        assert_eq!(tokens.metadata["serverUrl"], json!(format!("{origin}/mcp")));
+        let requests = captured.lock().unwrap().clone();
+        let token_request = requests.last().expect("token request captured");
+        assert!(
+            token_request.contains("resource=http%3A%2F%2F127.0.0.1"),
+            "token request: {token_request}"
+        );
     }
 }

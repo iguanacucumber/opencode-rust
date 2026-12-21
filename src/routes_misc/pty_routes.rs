@@ -299,11 +299,7 @@ pub(crate) async fn pty_connect_token(
     let header_ok = header_str(&headers, "x-opencode-ticket").as_deref() == Some("1");
     let origin_ok = match header_str(&headers, "origin") {
         None => true,
-        Some(origin) => crate::is_allowed_request_origin_in(
-            &origin,
-            header_str(&headers, "host").as_deref(),
-            &s.directory,
-        ),
+        Some(origin) => crate::is_allowed_request_origin_in(&origin, header_str(&headers, "host").as_deref(), &s.directory),
     };
     if !header_ok || !origin_ok {
         return err_status(
@@ -894,9 +890,59 @@ pub(crate) fn persist_all_pty_metas(s: &crate::AppState) {
     }
 }
 
+/// Resolve the `shell` config for a location, mirroring upstream
+/// `ShellSelect.resolve({priority:"config"})` for persistent terminals.
+fn configured_shell_for_location(directory: &str) -> Option<String> {
+    if !std::path::Path::new(directory).is_dir() {
+        return None;
+    }
+    let configured = crate::config::load(directory)
+        .raw
+        .get("shell")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())?
+        .to_string();
+    let path = PathBuf::from(&configured);
+    if path.is_absolute() {
+        return path.is_file().then_some(configured);
+    }
+    if configured.contains('/') || configured.contains('\\') {
+        return None;
+    }
+    crate::pty_ws::find_on_path(&configured).map(|p| p.display().to_string())
+}
+
+fn configured_shell_from_body_request(
+    s: &crate::AppState,
+    session_id: Option<&str>,
+    pairs: &[(String, String)],
+    headers: &HeaderMap,
+) -> String {
+    // An existing Session's Location wins; otherwise use the request Location
+    // (`location[directory]` query or `x-opencode-directory` header), matching
+    // upstream `configuredShell(locations, session?.location ?? requestRef)`.
+    let session_dir = session_id.and_then(|id| s.engine.get(id)).and_then(|info| {
+        info.pointer("/location/directory")
+            .and_then(Value::as_str)
+            .or_else(|| info.get("directory").and_then(Value::as_str))
+            .map(str::to_owned)
+    });
+    let request_dir = crate::query_one(pairs, "location[directory]")
+        .or_else(|| {
+            headers
+                .get("x-opencode-directory")
+                .and_then(|v| v.to_str().ok())
+                .map(crate::percent_decode_or_raw)
+        })
+        .unwrap_or_else(|| s.directory.clone());
+    configured_shell_for_location(session_dir.as_deref().unwrap_or(&request_dir)).unwrap_or_else(default_ordinary_shell)
+}
+
 pub(crate) async fn persistent_create_impl(
     s: &crate::AppState,
     session_from_path: Option<String>,
+    pairs: &[(String, String)],
+    headers: &HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
     let parsed: Value = if body.is_empty() {
@@ -922,17 +968,19 @@ pub(crate) async fn persistent_create_impl(
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
         .unwrap_or_default();
-    let command = parsed
+    let explicit_command = parsed
         .get("command")
         .and_then(|v| v.as_str())
         .filter(|c| !c.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            std::env::var("SHELL")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| "/bin/sh".to_string())
-        });
+        .map(str::to_owned);
+    let session_id = session_from_path
+        .clone()
+        .filter(|v| !v.is_empty())
+        .or_else(|| parsed.get("sessionID").and_then(|v| v.as_str()).map(str::to_owned))
+        .or_else(|| parsed.get("sessionId").and_then(|v| v.as_str()).map(str::to_owned))
+        .unwrap_or_default();
+    let command = explicit_command
+        .unwrap_or_else(|| configured_shell_from_body_request(s, (!session_id.is_empty()).then_some(session_id.as_str()), pairs, headers));
     let title = parsed.get("title").and_then(|v| v.as_str()).unwrap_or("").to_owned();
     let (cols, rows) = match persistent_size(&parsed) {
         Ok(Some(sz)) => sz,
@@ -962,11 +1010,6 @@ pub(crate) async fn persistent_create_impl(
         .into_response();
     }
     let cwd_string = cwd_path.display().to_string();
-    let session_id = session_from_path
-        .filter(|v| !v.is_empty())
-        .or_else(|| parsed.get("sessionID").and_then(|v| v.as_str()).map(str::to_owned))
-        .or_else(|| parsed.get("sessionId").and_then(|v| v.as_str()).map(str::to_owned))
-        .unwrap_or_default();
     let mut cmd = vec![command.clone()];
     cmd.extend(args.iter().cloned());
     // R25-2 detached-daemon mode (`OPENCODE_RUST_PTY_ROOT` set): a
@@ -1133,16 +1176,27 @@ pub(crate) async fn persistent_create_impl(
     Json(json!({"data": info})).into_response()
 }
 
-pub(crate) async fn persistent_create_no_session(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
-    persistent_create_impl(&s, None, body).await.into_response()
+pub(crate) async fn persistent_create_no_session(
+    State(s): State<crate::AppState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    persistent_create_impl(&s, None, &pairs, &headers, body).await.into_response()
 }
 
 pub(crate) async fn persistent_create_session(
     State(s): State<crate::AppState>,
     Path(session_id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    persistent_create_impl(&s, Some(session_id), body).await.into_response()
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    persistent_create_impl(&s, Some(session_id), &pairs, &headers, body)
+        .await
+        .into_response()
 }
 
 pub(crate) fn persistent_list_infos(s: &crate::AppState, session_filter: Option<&str>) -> Vec<Value> {
@@ -1678,9 +1732,7 @@ pub(crate) async fn persistent_connect_token(
     // (non-browser fetch) is allowed, matching upstream tests.
     let header_ok = header_str(&headers, "x-opencode-ticket").as_deref() == Some("1");
     let origin_ok = match (header_str(&headers, "origin"), header_str(&headers, "host")) {
-        (Some(origin), Some(host)) => {
-            origin.contains(&host) || crate::is_allowed_cors_origin_in(&origin, &s.directory)
-        }
+        (Some(origin), Some(host)) => origin.contains(&host) || crate::is_allowed_cors_origin_in(&origin, &s.directory),
         _ => true,
     };
     if !header_ok || !origin_ok {
@@ -1932,6 +1984,16 @@ pub(crate) fn handoff_snapshot() -> HandoffSnapshot {
     let mut state = lock_handoff();
     handoff_expire_locked(&mut state, now_ms);
     handoff_snapshot_of(&state, now_ms)
+}
+
+/// Whether a server handoff is currently in flight (upstream
+/// `ServerHandoff.active()`): Code Mode refuses to start new full scripts
+/// while this is true.
+pub(crate) fn handoff_active() -> bool {
+    let now_ms = crate::types::now_ms();
+    let mut state = lock_handoff();
+    handoff_expire_locked(&mut state, now_ms);
+    now_ms < state.active_until_ms
 }
 
 /// Upstream `reset` (uninterruptible): clear the signal BEFORE discarding

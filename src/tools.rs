@@ -333,6 +333,24 @@ It is important to remember:
             }),
             freeform: None,
         },
+        crate::codemode::execute_tool_def(false, false, true),
+        ToolDef {
+            name: "cancel".into(),
+            description: "Cancel background work by the id from its <background-result> tag or the call that started it. A cancelled job sends no <background-result>; this call's result is the last word on it.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "ids": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string"},
+                        "description": "Ids of the background work to cancel."
+                    }
+                },
+                "required": ["ids"]
+            }),
+            freeform: None,
+        },
     ]
 }
 
@@ -895,6 +913,83 @@ pub fn shell_workdir_string(args: &Value) -> Option<String> {
 }
 
 /// Truncate at `max` bytes on a char boundary (plain `str::truncate` panics mid-char).
+/// Sniff an ingestible media MIME type from leading bytes (upstream
+/// `Mime.detectMedia` + `MEDIA_MIMES`/`Mime.audioVideo`).
+pub(crate) fn detect_read_media_mime(bytes: &[u8]) -> Option<&'static str> {
+    fn starts(bytes: &[u8], prefix: &[u8]) -> bool {
+        bytes.starts_with(prefix)
+    }
+    if starts(bytes, &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return Some("image/png");
+    }
+    if starts(bytes, &[0xff, 0xd8, 0xff]) {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 18 && starts(bytes, &[0x42, 0x4d]) {
+        let pixels = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
+        let dib = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+        if matches!(dib, 12 | 16 | 40 | 52 | 56 | 64 | 108 | 124) && pixels >= 14 + dib {
+            return Some("image/bmp");
+        }
+    }
+    if starts(bytes, b"%PDF-") {
+        return Some("application/pdf");
+    }
+    if bytes.len() >= 12 && starts(bytes, b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 12 && starts(bytes, b"RIFF") && &bytes[8..12] == b"WAVE" {
+        return Some("audio/wav");
+    }
+    if starts(bytes, b"ID3") || (bytes.len() >= 2 && bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0) {
+        return Some("audio/mpeg");
+    }
+    if starts(bytes, b"OggS") {
+        return Some("audio/ogg");
+    }
+    if starts(bytes, b"fLaC") {
+        return Some("audio/flac");
+    }
+    if starts(bytes, b"FORM") && bytes.len() >= 12 && &bytes[8..12] == b"AIFF" {
+        return Some("audio/aiff");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if brand == b"M4A " || brand == b"M4B " {
+            return Some("audio/mp4");
+        }
+        if brand == b"avif" || brand == b"avis" {
+            return Some("image/avif");
+        }
+        if brand == b"heic" || brand == b"heix" || brand == b"mif1" {
+            return Some("image/heic");
+        }
+        if brand == b"qt  " {
+            return Some("video/quicktime");
+        }
+        return Some("video/mp4");
+    }
+    if starts(bytes, &[0x1a, 0x45, 0xdf, 0xa3]) {
+        return Some("video/webm");
+    }
+    None
+}
+
+fn read_media_kind(mime: &str) -> &'static str {
+    if mime == "application/pdf" {
+        "PDF"
+    } else if mime.starts_with("audio/") {
+        "Audio"
+    } else if mime.starts_with("video/") {
+        "Video"
+    } else {
+        "Image"
+    }
+}
+
 fn cap_bytes(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_owned();
@@ -1016,8 +1111,34 @@ fn combine_stdout_stderr(stdout: &[u8], stderr: &[u8]) -> String {
 }
 
 fn format_bash_output(stdout: &[u8], stderr: &[u8], code: i32) -> String {
-    let out = cap_bytes(&combine_stdout_stderr(stdout, stderr), MAX_OUTPUT_BYTES);
+    let out = combine_stdout_stderr(stdout, stderr);
     format!("{out}\n(exit {code})")
+}
+
+/// Non-interactive defaults for pipe-backed shell commands so pagers,
+/// prompts, ANSI styling, and progress bars do not hang or pollute captured
+/// output (upstream `shell.ts` `NON_INTERACTIVE_ENV`). Interactive PTYs keep
+/// their own terminal settings.
+pub(crate) fn apply_non_interactive_env(command: &mut Command) {
+    const DEFAULTS: &[(&str, &str)] = &[
+        ("TERM", "dumb"),
+        ("NO_COLOR", "1"),
+        ("COLORTERM", ""),
+        ("PAGER", "cat"),
+        ("GIT_PAGER", "cat"),
+        ("GH_PAGER", "cat"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_EDITOR", "false"),
+        ("GIT_SEQUENCE_EDITOR", "false"),
+        ("DEBIAN_FRONTEND", "noninteractive"),
+        ("CARGO_TERM_PROGRESS_WHEN", "never"),
+        ("PIP_NO_INPUT", "1"),
+        ("PIP_PROGRESS_BAR", "off"),
+        ("OPENCODE_TERMINAL", "1"),
+    ];
+    for (key, value) in DEFAULTS {
+        command.env(key, value);
+    }
 }
 
 fn run_bash(cmd: &str, cwd: &Path, timeout_ms: u64) -> String {
@@ -1036,6 +1157,7 @@ fn run_bash(cmd: &str, cwd: &Path, timeout_ms: u64) -> String {
         // (`plugin/shell.ts:568-571`); `AI_AGENT` keeps an existing value.
         .env("AGENT", "1")
         .env("OPENCODE", "1");
+    apply_non_interactive_env(&mut command);
     if std::env::var_os("AI_AGENT").is_none() {
         command.env("AI_AGENT", "opencode");
     }
@@ -1101,7 +1223,6 @@ fn run_bash(cmd: &str, cwd: &Path, timeout_ms: u64) -> String {
                 }
                 out.push_str(&err);
             }
-            let out = cap_bytes(&out, MAX_OUTPUT_BYTES);
             if out.is_empty() {
                 format!("(timeout after {timeout_ms}ms, killed)\n(exit -1)")
             } else if out.ends_with('\n') {
@@ -1133,15 +1254,15 @@ pub fn run_shell_capture(command: &str, cwd: &Path) -> Result<(String, i32), Str
 /// Like [`run_shell_capture`], reporting the spawned child pid right after
 /// spawn so callers can cancel it (session shell jobs).
 pub fn run_shell_capture_with_pid<F: FnOnce(u32)>(command: &str, cwd: &Path, on_pid: F) -> Result<(String, i32), String> {
-    let mut child = Command::new("bash")
-        .arg("-c")
+    let mut cmd = Command::new("bash");
+    cmd.arg("-c")
         .arg(command)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .stderr(Stdio::piped());
+    apply_non_interactive_env(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     on_pid(child.id());
     let stdout_buf = Arc::new(Mutex::new(Vec::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::new()));
@@ -1989,7 +2110,7 @@ pub fn tool_permission_action(name: &str) -> &str {
 /// path. A URL with credentials or whitespace in its site, or with `*`/`?`
 /// wildcards anywhere, gets no fixed origin: it saves only itself (or
 /// nothing, when it contains a wildcard).
-fn permission_site(url: &str) -> Vec<String> {
+pub(crate) fn permission_site(url: &str) -> Vec<String> {
     let lower = url.to_ascii_lowercase();
     let scheme_len = if lower.starts_with("https://") {
         Some(8)
@@ -2078,21 +2199,24 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
     // the tool's own validation error.
     if name == "opencode_list_mcp_events" {
         let server = non_empty_str_arg(args, "server").unwrap_or("").to_string();
-        return ToolPermissionRequest { metadata: serde_json::json!({}),
+        return ToolPermissionRequest {
+            metadata: serde_json::json!({}),
             action: "opencode_list_mcp_events".to_string(),
             resources: if server.is_empty() { Vec::new() } else { vec![server.clone()] },
             save: if server.is_empty() { Vec::new() } else { vec![server] },
         };
     }
     if let Some(canonical) = canonical_machine_tool_name(name) {
-        let empty = |action: &str| ToolPermissionRequest { metadata: serde_json::json!({}),
+        let empty = |action: &str| ToolPermissionRequest {
+            metadata: serde_json::json!({}),
             action: action.to_string(),
             resources: Vec::new(),
             save: Vec::new(),
         };
         return match canonical {
             "machine_copy" | "machine_move" => match machine_transfer_pair(args, cwd) {
-                Some((source, _)) => ToolPermissionRequest { metadata: serde_json::json!({}),
+                Some((source, _)) => ToolPermissionRequest {
+                    metadata: serde_json::json!({}),
                     action: "read".to_string(),
                     resources: vec![source.resource.clone()],
                     save: vec![machine_always_resource(&source)],
@@ -2105,7 +2229,8 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
                         "{}:{} {}:{}",
                         forward.from_machine, forward.from_port, forward.to_machine, forward.to_port
                     );
-                    ToolPermissionRequest { metadata: serde_json::json!({}),
+                    ToolPermissionRequest {
+                        metadata: serde_json::json!({}),
                         action: "machine_forward".to_string(),
                         resources: vec![resource.clone()],
                         save: vec![resource],
@@ -2172,21 +2297,24 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
         },
         "patch" => {
             let Some(patch_text) = non_empty_str_arg(args, "patchText") else {
-                return ToolPermissionRequest { metadata: serde_json::json!({}),
+                return ToolPermissionRequest {
+                    metadata: serde_json::json!({}),
                     action,
                     resources: Vec::new(),
                     save: Vec::new(),
                 };
             };
             let Ok(hunks) = crate::patch_tool::parse(patch_text) else {
-                return ToolPermissionRequest { metadata: serde_json::json!({}),
+                return ToolPermissionRequest {
+                    metadata: serde_json::json!({}),
                     action,
                     resources: Vec::new(),
                     save: Vec::new(),
                 };
             };
             if hunks.is_empty() {
-                return ToolPermissionRequest { metadata: serde_json::json!({}),
+                return ToolPermissionRequest {
+                    metadata: serde_json::json!({}),
                     action,
                     resources: Vec::new(),
                     save: Vec::new(),
@@ -2211,11 +2339,21 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
                 }
             }
             let save = if resources.is_empty() { Vec::new() } else { vec!["*".to_string()] };
-            return ToolPermissionRequest { metadata: serde_json::json!({}), action, resources, save };
+            return ToolPermissionRequest {
+                metadata: serde_json::json!({}),
+                action,
+                resources,
+                save,
+            };
         }
         _ => (Vec::new(), Vec::new()),
     };
-    ToolPermissionRequest { metadata: serde_json::json!({}), action, resources, save }
+    ToolPermissionRequest {
+        metadata: serde_json::json!({}),
+        action,
+        resources,
+        save,
+    }
 }
 
 /// Outcome of managed-policy evaluation for one tool call, mirroring
@@ -2301,7 +2439,9 @@ pub fn decide_tool_policy(directory: &str, request: &ToolPermissionRequest) -> T
         && (crate::routes_misc::opaque_shell_denied(directory, "tool.use")
             || crate::routes_misc::opaque_shell_denied(directory, "experimental.tool.auto"))
     {
-        return ToolPolicyDecision::Ask { save_denied: decision.save_denied() };
+        return ToolPolicyDecision::Ask {
+            save_denied: decision.save_denied(),
+        };
     }
     decision
 }
@@ -2332,14 +2472,7 @@ pub fn shell_tool_permission_requests(
     let cwd_text = cwd.to_string_lossy().to_string();
     let target = crate::shell_parse::resolve_shell_cwd(&cwd_text, shell_workdir_string(args).as_deref());
     let project_root = crate::routes_misc::git_toplevel(&cwd_text);
-    match crate::shell_parse::permission_requests(
-        &command,
-        "bash",
-        &target,
-        &cwd_text,
-        project_root.as_deref(),
-        false,
-    ) {
+    match crate::shell_parse::permission_requests(&command, "bash", &target, &cwd_text, project_root.as_deref(), false) {
         crate::shell_parse::ShellPermissionOutcome::Opaque { reason } => {
             if crate::permission_policy::has_deny(base_policy, "shell") {
                 Err(crate::shell_parse::unverifiable_message(&reason))
@@ -2391,7 +2524,8 @@ pub fn shell_tool_permission_requests(
 pub fn filter_denied_tool_defs_with<F: Fn(&str, &str) -> Option<String>>(defs: Vec<ToolDef>, match_effect: F) -> Vec<ToolDef> {
     defs.into_iter()
         .filter(|def| {
-            let request = ToolPermissionRequest { metadata: serde_json::json!({}),
+            let request = ToolPermissionRequest {
+                metadata: serde_json::json!({}),
                 action: tool_permission_action(&def.name).to_string(),
                 resources: vec!["*".to_string()],
                 save: Vec::new(),
@@ -2415,15 +2549,45 @@ pub fn visible_tool_defs(directory: &str) -> Vec<ToolDef> {
     let machines_on = crate::routes_misc::machines_enabled(directory);
     let automations_on = crate::routes_misc::automations_enabled(directory);
     let todo_on = crate::config::feature_flag_enabled(directory, "todo");
-    let defs = tool_defs()
+    let full_codemode = crate::config::feature_flag_enabled(directory, "full_codemode");
+    let codemode_repl = crate::config::feature_flag_enabled(directory, "codemode_repl");
+    let codemode_wait = crate::config::feature_flag_enabled(directory, "codemode_wait");
+    let mut defs: Vec<ToolDef> = tool_defs()
         .into_iter()
         .filter(|def| machines_on || !is_machine_tool(&def.name))
         .filter(|def| automations_on || !is_automation_tool(&def.name))
         .filter(|def| todo_on || def.name != "todowrite")
+        .filter(|def| full_codemode || def.name != "cancel")
+        .map(|def| {
+            if def.name == crate::codemode::TOOL_NAME {
+                crate::codemode::execute_tool_def(full_codemode, codemode_repl, codemode_wait)
+            } else {
+                def
+            }
+        })
         .collect();
+    if wait_offered(directory) {
+        defs.push(ToolDef {
+            name: "wait".into(),
+            description: "Pause until a background job you started finishes. Call it only when you have no other work. It returns as soon as a job finishes, with that job's result, when a user message or automation arrives, or right away if nothing is running. After about 4.5 minutes it returns with the jobs still running and how long each has run; call it again to keep waiting. A result returned here isn't sent again as a <background-result>.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            freeform: None,
+        });
+    }
     filter_denied_tool_defs_with(defs, |action, resource| {
         crate::routes_misc::policy_match_effect(directory, action, resource)
     })
+}
+
+/// Whether the top-level `wait` tool is offered (upstream `waitOffered`).
+pub(crate) fn wait_offered(directory: &str) -> bool {
+    crate::config::feature_flag_enabled(directory, "full_codemode")
+        && crate::config::feature_flag_enabled(directory, "codemode_wait")
+        && !crate::config::feature_flag_enabled(directory, "subagent_join")
 }
 
 // --- Machine tools (round46 P3, upstream `tool/plugin/machine.ts`) ---
@@ -2832,24 +2996,28 @@ pub fn machine_tool_permission_requests(name: &str, args: &Value, cwd: &Path) ->
                     }
                     seen
                 };
-                requests.push(ToolPermissionRequest { metadata: serde_json::json!({}),
+                requests.push(ToolPermissionRequest {
+                    metadata: serde_json::json!({}),
                     action: "external_directory".to_string(),
                     resources: externals.clone(),
                     save: externals,
                 });
             }
-            requests.push(ToolPermissionRequest { metadata: serde_json::json!({}),
+            requests.push(ToolPermissionRequest {
+                metadata: serde_json::json!({}),
                 action: "read".to_string(),
                 resources: vec![source.resource.clone()],
                 save: vec![machine_always_resource(&source)],
             });
-            requests.push(ToolPermissionRequest { metadata: serde_json::json!({}),
+            requests.push(ToolPermissionRequest {
+                metadata: serde_json::json!({}),
                 action: "edit".to_string(),
                 resources: vec![target.resource.clone()],
                 save: vec![machine_always_resource(&target)],
             });
             if canonical == "machine_move" {
-                requests.push(ToolPermissionRequest { metadata: serde_json::json!({}),
+                requests.push(ToolPermissionRequest {
+                    metadata: serde_json::json!({}),
                     action: "edit".to_string(),
                     resources: vec![source.resource.clone()],
                     save: vec![machine_always_resource(&source)],
@@ -2863,7 +3031,8 @@ pub fn machine_tool_permission_requests(name: &str, args: &Value, cwd: &Path) ->
                     "{}:{} {}:{}",
                     forward.from_machine, forward.from_port, forward.to_machine, forward.to_port
                 );
-                vec![ToolPermissionRequest { metadata: serde_json::json!({}),
+                vec![ToolPermissionRequest {
+                    metadata: serde_json::json!({}),
                     action: "machine_forward".to_string(),
                     resources: vec![resource.clone()],
                     save: vec![resource],
@@ -3256,6 +3425,56 @@ async fn relay_machine_copy(source: &ResolvedMachinePath, target: &ResolvedMachi
 }
 
 pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
+    execute_with_metadata(name, args, cwd).0
+}
+
+/// Execute a toolkit tool and return its model-facing text plus any
+/// structured metadata (truncation info, patch/skill metadata, ...).
+pub fn execute_with_metadata(name: &str, args: &Value, cwd: &Path) -> (String, Option<Value>) {
+    let (text, metadata, _) = execute_with_content(name, args, cwd);
+    (text, metadata)
+}
+
+/// Execute a toolkit tool and return model-facing text, structured metadata,
+/// and (when the tool produced rich parts, e.g. `read` media) the exact
+/// `Tool.Content[]` parts for persistence and event publication.
+pub fn execute_with_content(name: &str, args: &Value, cwd: &Path) -> (String, Option<Value>, Option<Vec<Value>>) {
+    if name == "bash" || name == "shell" {
+        let Some(cmd) = shell_command_string(args) else {
+            return ("Error: command is required".to_string(), None, None);
+        };
+        let workdir = shell_workdir_string(args);
+        let effective_cwd = match validate_workdir(cwd, workdir.as_deref().unwrap_or("")) {
+            Ok(p) => p,
+            Err(e) => return (e, None, None),
+        };
+        let timeout_ms = timeout_number_arg(args, "timeout")
+            .filter(|ms| *ms > 0)
+            .unwrap_or(DEFAULT_BASH_TIMEOUT_MS);
+        let raw = run_bash(&cmd, &effective_cwd, timeout_ms);
+        let (body, suffix) = match raw.rfind('\n') {
+            Some(pos) if raw[pos + 1..].starts_with("(exit ") && raw.ends_with(')') => (&raw[..pos], &raw[pos..]),
+            _ => (raw.as_str(), ""),
+        };
+        let truncated = crate::tool_output::truncate(body, &cwd.display().to_string());
+        let metadata = truncated.metadata();
+        return (format!("{}{}", truncated.text, suffix), Some(metadata), None);
+    }
+    let mut content: Option<Vec<Value>> = None;
+    let text = execute_text(name, args, cwd, &mut content);
+    let (text, metadata) = crate::tool_output::apply_to_metadata(text, &cwd.display().to_string(), None);
+    if let Some(parts) = content.as_mut() {
+        if let Some(first_text) = parts
+            .iter_mut()
+            .find(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+        {
+            first_text["text"] = Value::String(text.clone());
+        }
+    }
+    (text, metadata, content)
+}
+
+fn execute_text(name: &str, args: &Value, cwd: &Path, content: &mut Option<Vec<Value>>) -> String {
     match name {
         "read" => {
             let Some(file_path) = file_path_arg(args) else {
@@ -3324,6 +3543,23 @@ pub fn execute(name: &str, args: &Value, cwd: &Path) -> String {
             }
             match std::fs::read(&path) {
                 Ok(bytes) => {
+                    if let Some(mime) = detect_read_media_mime(&bytes) {
+                        if bytes.len() > 20 * 1024 * 1024 {
+                            return format!("Media exceeds {} byte ingestion limit: {resource}", 20 * 1024 * 1024);
+                        }
+                        let text = format!("{} read successfully: {} [{}]", read_media_kind(mime), file_path, mime);
+                        let encoded = crate::pty_ws::base64_encode(&bytes);
+                        *content = Some(vec![
+                            serde_json::json!({"type": "text", "text": text.clone()}),
+                            serde_json::json!({
+                                "type": "file",
+                                "uri": format!("data:{mime};base64,{encoded}"),
+                                "mime": mime,
+                                "name": file_path,
+                            }),
+                        ]);
+                        return text;
+                    }
                     // Byte offset just past each physical line's newline
                     // (the upstream `consumed` watermark for the NUL scan).
                     let mut line_ends: Vec<usize> = Vec::new();
@@ -4195,7 +4431,8 @@ mod tests {
         let req = |name: &str, args: Value| tool_permission_request(name, &args, &dir);
         assert_eq!(
             req("read", json!({"filePath": "a.txt"})),
-            ToolPermissionRequest { metadata: serde_json::json!({}),
+            ToolPermissionRequest {
+                metadata: serde_json::json!({}),
                 action: "read".into(),
                 resources: vec!["a.txt".into()],
                 save: vec!["*".into()]
@@ -4203,7 +4440,8 @@ mod tests {
         );
         assert_eq!(
             req("write", json!({"path": "src/b.txt", "content": "x"})),
-            ToolPermissionRequest { metadata: serde_json::json!({}),
+            ToolPermissionRequest {
+                metadata: serde_json::json!({}),
                 action: "edit".into(),
                 resources: vec!["src/b.txt".into()],
                 save: vec!["src/b.txt".into()]
@@ -4215,7 +4453,8 @@ mod tests {
                 "patch",
                 json!({"patchText": "*** Begin Patch\n*** Add File: nested/new.txt\n+created\n*** Update File: update.txt\n@@\n-before\n+after\n*** Delete File: remove.txt\n*** End Patch"})
             ),
-            ToolPermissionRequest { metadata: serde_json::json!({}),
+            ToolPermissionRequest {
+                metadata: serde_json::json!({}),
                 action: "edit".into(),
                 resources: vec!["nested/new.txt".into(), "update.txt".into(), "remove.txt".into()],
                 save: vec!["*".into()]
@@ -4223,7 +4462,8 @@ mod tests {
         );
         assert_eq!(
             req("bash", json!({"command": "rm -rf build"})),
-            ToolPermissionRequest { metadata: serde_json::json!({}),
+            ToolPermissionRequest {
+                metadata: serde_json::json!({}),
                 action: "shell".into(),
                 resources: vec!["rm -rf build".into()],
                 save: vec!["rm *".into()]
@@ -4232,7 +4472,8 @@ mod tests {
         assert_eq!(req("shell", json!({"command": "ls"})).action, "shell");
         assert_eq!(
             req("list", json!({"path": "src"})),
-            ToolPermissionRequest { metadata: serde_json::json!({}),
+            ToolPermissionRequest {
+                metadata: serde_json::json!({}),
                 action: "read".into(),
                 resources: vec!["src".into()],
                 save: vec!["*".into()]
@@ -4241,7 +4482,8 @@ mod tests {
         assert_eq!(req("list", json!({})).resources, vec![".".to_string()]);
         assert_eq!(
             req("grep", json!({"pattern": "foo.*"})),
-            ToolPermissionRequest { metadata: serde_json::json!({}),
+            ToolPermissionRequest {
+                metadata: serde_json::json!({}),
                 action: "grep".into(),
                 resources: vec!["foo.*".into()],
                 save: vec!["*".into()]
@@ -4250,7 +4492,8 @@ mod tests {
         assert_eq!(req("glob", json!({"pattern": "**/*.rs"})).resources, vec!["**/*.rs".to_string()]);
         assert_eq!(
             req("skill", json!({"id": "local-skill"})),
-            ToolPermissionRequest { metadata: serde_json::json!({}),
+            ToolPermissionRequest {
+                metadata: serde_json::json!({}),
                 action: "skill".into(),
                 resources: vec!["local-skill".into()],
                 save: vec!["local-skill".into()]
@@ -4283,7 +4526,8 @@ mod tests {
 
     #[test]
     fn tool_policy_decision_tool_use_deny_outranks_auto_deny_and_allow() {
-        let request = ToolPermissionRequest { metadata: serde_json::json!({}),
+        let request = ToolPermissionRequest {
+            metadata: serde_json::json!({}),
             action: "shell".into(),
             resources: vec!["rm -rf build".into()],
             save: vec!["rm -rf build".into()],
@@ -4322,7 +4566,8 @@ mod tests {
 
     #[test]
     fn tool_policy_decision_save_denied_via_resource_or_save_candidate() {
-        let request = ToolPermissionRequest { metadata: serde_json::json!({}),
+        let request = ToolPermissionRequest {
+            metadata: serde_json::json!({}),
             action: "read".into(),
             resources: vec!["a.txt".into()],
             save: vec!["*".into()],
@@ -4386,13 +4631,8 @@ mod tests {
         let outside = temp_root("shell-perm-outside");
         let base = crate::permission_policy::from_rules(vec![crate::permission_policy::Rule::new("*", "*", "allow")]);
 
-        let requests = shell_tool_permission_requests(
-            "bash",
-            &json!({"command": "printf ok && git status > output"}),
-            &dir,
-            &base,
-        )
-        .expect("parsed shell request");
+        let requests = shell_tool_permission_requests("bash", &json!({"command": "printf ok && git status > output"}), &dir, &base)
+            .expect("parsed shell request");
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].action, "shell");
         assert_eq!(requests[0].resources, vec!["printf ok", "git status > output"]);
@@ -4400,8 +4640,8 @@ mod tests {
         assert_eq!(requests[0].metadata, json!({}));
 
         let command = format!("cd '{}' && pwd", outside.display());
-        let requests = shell_tool_permission_requests("bash", &json!({"command": command}), &dir, &base)
-            .expect("external directory request");
+        let requests =
+            shell_tool_permission_requests("bash", &json!({"command": command}), &dir, &base).expect("external directory request");
         assert_eq!(requests.len(), 2, "{requests:?}");
         assert_eq!(requests[0].action, "external_directory");
         assert_eq!(requests[0].resources, vec![format!("{}/*", outside.display())]);
@@ -4424,8 +4664,7 @@ mod tests {
         // Opaque command: external_directory "*" then exact shell command
         // with metadata.reason and no save candidate.
         let opaque_command = "alias p=true; printf hello > marker";
-        let opaque = shell_tool_permission_requests("bash", &json!({"command": opaque_command}), &dir, &base)
-            .expect("opaque requests");
+        let opaque = shell_tool_permission_requests("bash", &json!({"command": opaque_command}), &dir, &base).expect("opaque requests");
         assert_eq!(opaque.len(), 2);
         assert_eq!(opaque[0].action, "external_directory");
         assert_eq!(opaque[0].resources, vec!["*"]);
@@ -4441,9 +4680,11 @@ mod tests {
             crate::permission_policy::Rule::new("*", "*", "allow"),
             crate::permission_policy::Rule::new("shell", "rm *", "deny"),
         ]);
-        let error = shell_tool_permission_requests("bash", &json!({"command": opaque_command}), &dir, &deny)
-            .expect_err("unverifiable");
-        assert!(error.contains("Portable shell scanner cannot analyze command: dynamic-execution"), "{error}");
+        let error = shell_tool_permission_requests("bash", &json!({"command": opaque_command}), &dir, &deny).expect_err("unverifiable");
+        assert!(
+            error.contains("Portable shell scanner cannot analyze command: dynamic-execution"),
+            "{error}"
+        );
         assert!(error.contains("A shell deny rule is configured"), "{error}");
         cleanup(&dir);
         cleanup(&outside);

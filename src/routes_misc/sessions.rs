@@ -51,9 +51,6 @@ pub(crate) fn spawn_session_run(
         let result = engine.run_prompt_supervised(&id, text, Vec::new(), Vec::new()).await;
         running_clear(&id);
         crate::job::finish_subagent(&engine, &jobs, &engine.bus, &id, result.is_ok());
-        if let Err(e) = result {
-            engine.emit_session_event(&id, "session.execution.failed", json!({"error": e.to_string()}));
-        }
     });
 }
 
@@ -205,6 +202,16 @@ pub(crate) async fn session_command(
     let text = text.to_owned();
     let dir = session_directory(&info).unwrap_or_else(|| s.directory.clone());
     let delivery = parsed.get("delivery").and_then(Value::as_str).unwrap_or("steer");
+    if name == "goal" {
+        return match crate::goal::handle_command(&s, &id, &parsed, &text, delivery) {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(message) => err_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::types::err_body("CommandExecutionError", &message, vec![("command", json!(name))]),
+            )
+            .into_response(),
+        };
+    }
     // Plugin commands (ctx.command.transform) take precedence over
     // config/markdown templates when a command with the same name exists.
     let invocation = json!({
@@ -396,11 +403,9 @@ pub(crate) fn add_usage_to_session(s: &crate::AppState, id: &str, tokens: &Value
 pub(crate) async fn session_generate(
     State(s): State<crate::AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    let Some(info) = session_info(&s, &id) else {
-        return session_not_found_resp(&id).into_response();
-    };
     let parsed = body_json(&body);
     let Some(prompt) = parsed.get("prompt").and_then(Value::as_str) else {
         return err_status(
@@ -409,45 +414,67 @@ pub(crate) async fn session_generate(
         )
         .into_response();
     };
-    let prompt = prompt.to_owned();
-    let session_model = info.get("model").and_then(|m| {
-        let pid = m.get("providerID").and_then(Value::as_str)?.to_string();
-        let mid = m.get("id").and_then(Value::as_str)?.to_string();
-        if pid.is_empty() || mid.is_empty() { None } else { Some((pid, mid)) }
-    });
-    let (pid, mid) = session_model.unwrap_or_else(|| s.engine.default_model());
-    let model = match s.registry.model(&pid, &mid) {
-        Some(m) if m.model_type.eq_ignore_ascii_case("chat") => m,
-        _ => return generate_unavailable("No model specified and no supported model is available").into_response(),
-    };
-    if !has_any_credential() {
-        return generate_unavailable("Generation credentials are unavailable").into_response();
-    }
-    let context: Vec<String> = s
-        .engine
-        .context_messages(&id)
-        .iter()
-        .map(msg_text_of)
-        .filter(|t| !t.trim().is_empty())
-        .collect();
-    let full_prompt = if context.is_empty() {
-        prompt
-    } else {
-        format!("{}\n\n{prompt}", context.join("\n\n"))
-    };
-    let reference = format!("{}/{}", model.provider_id, model.model_id);
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        crate::providers::generate_text(&s.registry, &reference, &full_prompt, None),
-    )
-    .await;
-    match result {
-        Ok(Ok((text, usage))) => {
-            let (tokens, cost) = usage_tokens_and_cost(&usage);
-            add_usage_to_session(&s, &id, &tokens, cost);
-            Json(json!({"data": {"text": text, "tokens": tokens, "cost": cost}})).into_response()
+    let files = match parsed.get("files") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::invalid_request_wire("files must be an array", &[("field", json!("files"))]),
+            )
+            .into_response();
         }
-        _ => generate_unavailable("Generation is unavailable from the session model provider").into_response(),
+    };
+    let skills = match parsed.get("skills") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::invalid_request_wire("skills must be an array", &[("field", json!("skills"))]),
+            )
+            .into_response();
+        }
+    };
+    let trace = crate::providers::traceparent_headers(&headers);
+    match crate::session::generate::generate(&s.engine, &id, prompt, &files, &skills, &trace).await {
+        Ok(outcome) => Json(json!({
+            "data": {
+                "text": outcome.text,
+                "tokens": outcome.tokens,
+                "cost": outcome.cost,
+            }
+        }))
+        .into_response(),
+        Err(crate::session::generate::GenerateFailure::NotFound(id)) => session_not_found_resp(&id).into_response(),
+        Err(crate::session::generate::GenerateFailure::InvalidRequest { message, field }) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::invalid_request_wire(&message, &[("field", json!(field))]),
+        )
+        .into_response(),
+        Err(crate::session::generate::GenerateFailure::SkillLoad { skill, message }) => err_status(
+            StatusCode::BAD_GATEWAY,
+            crate::types::err_body("SkillLoadError", &message, vec![("skill", json!(skill))]),
+        )
+        .into_response(),
+        Err(crate::session::generate::GenerateFailure::ServiceUnavailable(message)) => err_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::types::err_body("ServiceUnavailableError", &message, Vec::new()),
+        )
+        .into_response(),
+        Err(crate::session::generate::GenerateFailure::Provider {
+            provider_id,
+            message,
+            reason,
+        }) => err_status(
+            StatusCode::BAD_GATEWAY,
+            crate::types::err_body(
+                "ProviderRequestError",
+                &message,
+                vec![("providerID", json!(provider_id)), ("reason", json!(reason))],
+            ),
+        )
+        .into_response(),
     }
 }
 
@@ -977,9 +1004,7 @@ pub(crate) async fn client_mcp_token(
     // (non-browser) passes the origin leg only.
     let header_ok = header_str(&headers, "x-opencode-ticket").as_deref() == Some("1");
     let origin_ok = match (header_str(&headers, "origin"), header_str(&headers, "host")) {
-        (Some(origin), Some(host)) => {
-            origin.contains(&host) || crate::is_allowed_cors_origin_in(&origin, &s.directory)
-        }
+        (Some(origin), Some(host)) => origin.contains(&host) || crate::is_allowed_cors_origin_in(&origin, &s.directory),
         _ => true,
     };
     if !header_ok || !origin_ok {
@@ -1029,8 +1054,7 @@ pub(crate) async fn client_mcp_attach(
                 !expected.is_empty()
                     && !presented.is_empty()
                     && username == "opencode"
-                    && (crate::pairing::tokens_match(presented, expected)
-                        || crate::pairing::verify_session(presented, expected))
+                    && (crate::pairing::tokens_match(presented, expected) || crate::pairing::verify_session(presented, expected))
             };
             let decode_credential = |encoded: &str| {
                 base64_decode(encoded.trim())

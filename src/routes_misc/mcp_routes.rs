@@ -314,7 +314,8 @@ pub(crate) async fn mcp_app_call(
     let mapped = mcp_mapped_tool_name(&server, &tool_name);
     let policy = crate::tools::decide_tool_policy(
         &s.directory,
-        &crate::tools::ToolPermissionRequest { metadata: serde_json::json!({}),
+        &crate::tools::ToolPermissionRequest {
+            metadata: serde_json::json!({}),
             action: mapped,
             resources: vec!["*".to_string()],
             save: Vec::new(),

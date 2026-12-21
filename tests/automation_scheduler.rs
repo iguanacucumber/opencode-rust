@@ -262,7 +262,7 @@ fn scheduler_fires_due_at_automation_without_http_tick() {
 
 #[test]
 fn scheduler_skips_automations_in_disabled_directory() {
-    let server = start_server();
+    let mut server = start_server();
     server.write_config("{\"automations\":true}");
     let session_id = create_session(server.port);
     let id = create_shell_automation(
@@ -280,15 +280,39 @@ fn scheduler_skips_automations_in_disabled_directory() {
     let (status, body) = http_request(server.port, "GET", &format!("/api/experimental/automation/{id}"), None);
     assert_eq!(status, 403, "disabled automation get body: {body}");
 
-    // Re-enabling lets the still-due automation catch up and finish.
+    // Re-enabling does not immediately boot the location again: the due slot
+    // is deferred for an hour after the disabled attempt (upstream
+    // `DISABLED_RETRY`), then catches up once the retry time has passed.
     server.write_config("{\"automations\":true}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !marker.exists(),
+        "automation retried during the hourly disabled-location deferral"
+    );
+    let conn = rusqlite::Connection::open(&server.db_path).expect("open db to expire disabled retry");
+    let text: String = conn
+        .query_row("SELECT data_json FROM automations WHERE id = ?1", [&id], |row| row.get(0))
+        .expect("automation row exists");
+    let mut record: serde_json::Value = serde_json::from_str(&text).expect("automation json");
+    assert_eq!(record["lastOutcome"], "disabled", "disabled outcome before retry: {record}");
+    record["_retryAt"] = serde_json::json!(0);
+    conn.execute(
+        "UPDATE automations SET data_json = ?2 WHERE id = ?1",
+        rusqlite::params![&id, record.to_string()],
+    )
+    .expect("expire disabled retry");
+    drop(conn);
+    server.restart();
     assert!(
         wait_for_file(&marker, Duration::from_secs(5)),
-        "automation did not run after directory was re-enabled"
+        "automation did not run after the disabled retry elapsed"
     );
     let current = poll_until_done(server.port, &id, Instant::now() + Duration::from_secs(5));
-    assert_eq!(current["runCount"], 1, "automation runCount after re-enable: {current}");
-    assert_eq!(current["lastOutcome"], "fired", "automation outcome after re-enable: {current}");
+    assert_eq!(current["runCount"], 1, "automation runCount after retry: {current}");
+    assert!(
+        matches!(current["lastOutcome"].as_str(), Some("fired" | "late")),
+        "automation outcome after retry: {current}"
+    );
 }
 
 /// Regression: the scheduler must not hold its global tick lock across a long
@@ -393,6 +417,8 @@ fn seed_synthetic_message_and_inbox(db_path: &Path, session_id: &str, message_id
         rusqlite::params![message_id, session_id, payload.to_string(), now, seq],
     )
     .expect("insert synthetic inbox row");
+    conn.execute("UPDATE sessions SET doorbell = 1 WHERE id = ?1", [session_id])
+        .expect("ring doorbell for seeded admission");
 }
 
 #[test]

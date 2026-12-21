@@ -4,8 +4,7 @@ pub mod go;
 pub mod openrouter;
 
 use crate::types::{
-    ChatMessage, ModelInfo, Provider, ProviderInfo, StreamEvent, TranscriptionInput, TranscriptionOutput,
-    TranscriptionTiming,
+    ChatMessage, ModelInfo, Provider, ProviderInfo, StreamEvent, TranscriptionInput, TranscriptionOutput, TranscriptionTiming,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -76,6 +75,87 @@ pub fn retry_delay(attempt: u8, retry_after: Option<u64>, policy: &RetryPolicy) 
     let backoff = policy.base_delay_ms.saturating_mul(factor);
     let millis = retry_after.map_or(backoff, |requested| backoff.max(requested));
     Some(std::time::Duration::from_millis(millis.min(RETRY_MAX_DELAY_MS)))
+}
+
+/// Structured provider request failure (upstream `AIError` reason categories).
+/// Carried inside `anyhow::Error` so media/generate handlers can map the
+/// reason (`content_filter`, ...) and HTTP status on `ProviderRequestError`.
+#[derive(Debug, Clone)]
+pub struct RequestFailure {
+    pub reason: String,
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl std::fmt::Display for RequestFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RequestFailure {}
+
+fn failure_json_message(text: &str) -> (String, String, String) {
+    let parsed = serde_json::from_str::<Value>(text).ok();
+    let error = parsed.as_ref().and_then(|value| value.get("error"));
+    let field = |key: &str| -> String {
+        error
+            .and_then(|error| error.get(key))
+            .and_then(Value::as_str)
+            .or_else(|| parsed.as_ref().and_then(|value| value.get(key)).and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string()
+    };
+    let code = field("code");
+    let ty = field("type");
+    let message = error
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .or_else(|| error.and_then(Value::as_str))
+        .map(str::to_string)
+        .or_else(|| {
+            parsed
+                .as_ref()
+                .and_then(|value| value.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| text.trim().chars().take(512).collect());
+    (code, ty, message)
+}
+
+/// Classify a non-success provider HTTP response into a [`RequestFailure`].
+pub fn classify_provider_failure(status: reqwest::StatusCode, text: &str, prefix: &str) -> anyhow::Error {
+    let (code, ty, detail) = failure_json_message(text);
+    let haystack = format!("{code} {ty} {detail}").to_ascii_lowercase();
+    let reason = if haystack.contains("content_filter")
+        || haystack.contains("content-filter")
+        || haystack.contains("content_filtered")
+        || haystack.contains("data_inspection_failed")
+        || haystack.contains("guardrail")
+    {
+        "content_filter"
+    } else if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        "authentication"
+    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        "rate_limit"
+    } else if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        "invalid_request"
+    } else if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        "overloaded"
+    } else {
+        "provider"
+    };
+    let display = if detail.is_empty() {
+        format!("{prefix} failed with status {status}")
+    } else {
+        format!("{prefix} failed with status {status}: {detail}")
+    };
+    anyhow::Error::new(RequestFailure {
+        reason: reason.to_string(),
+        status: Some(status.as_u16()),
+        message: display,
+    })
 }
 
 /// Whether a provider status is transient enough to retry: 408, 429, or 5xx.
@@ -925,6 +1005,238 @@ fn tool_object_text(map: &serde_json::Map<String, Value>) -> String {
     Value::Object(map.clone()).to_string()
 }
 
+/// Canonical base64 media content part carried inside a `ChatMessage`
+/// before protocol lowering. Mirrors upstream `MediaPart` for base64
+/// payloads: `{type: "media", media: {type: "base64", mime, data},
+/// filename?}`.
+#[must_use]
+pub fn internal_media_part(mime: &str, data_b64: &str, name: Option<&str>) -> Value {
+    let mut part = serde_json::json!({
+        "type": "media",
+        "media": {"type": "base64", "mime": mime, "data": data_b64},
+    });
+    if let Some(name) = name.filter(|name| !name.is_empty()) {
+        part["filename"] = Value::String(name.to_owned());
+    }
+    part
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ContentMedia {
+    pub mime: String,
+    pub data: String,
+    pub name: Option<String>,
+}
+
+fn parse_data_url(url: &str) -> Option<(Option<String>, String)> {
+    use base64::Engine as _;
+    let rest = url.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let parts: Vec<&str> = meta.split(';').collect();
+    let mime = parts
+        .first()
+        .map(|mime| mime.trim().to_ascii_lowercase())
+        .filter(|mime| !mime.is_empty());
+    let is_base64 = parts.iter().any(|part| part.eq_ignore_ascii_case("base64"));
+    if is_base64 {
+        return Some((mime, payload.to_string()));
+    }
+    // Percent-decoded inline data is rare; encode its bytes so every
+    // downstream protocol gets one uniform base64 representation.
+    let raw = crate::oauth_flow::percent_decode_pub(payload, false);
+    Some((mime, base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())))
+}
+
+/// Extract a base64 media payload from either the internal media part
+/// shape or the already-lowered OpenAI-style content part shapes
+/// (`image_url`, `input_audio`, `file`, `video_url`).
+pub(crate) fn media_part_data(part: &Value) -> Option<ContentMedia> {
+    let kind = part.get("type").and_then(Value::as_str)?;
+    if kind == "media" {
+        let media = part.get("media")?;
+        let mime = media
+            .get("mime")
+            .or_else(|| media.get("mediaType"))
+            .and_then(Value::as_str)?
+            .to_string();
+        let data = if let Some(data) = media.get("data").and_then(Value::as_str) {
+            data.to_string()
+        } else {
+            parse_data_url(media.get("url").and_then(Value::as_str)?)?.1
+        };
+        let name = part
+            .get("filename")
+            .or_else(|| part.get("name"))
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        return Some(ContentMedia { mime, data, name });
+    }
+    if kind == "image_url" || kind == "video_url" {
+        let wrapper = part.get(kind)?;
+        let url = wrapper.get("url").and_then(Value::as_str).or_else(|| wrapper.as_str())?;
+        if let Some((mime, data)) = parse_data_url(url) {
+            let mime = mime.unwrap_or_else(|| if kind == "image_url" { "image/png" } else { "video/mp4" }.to_string());
+            let name = part
+                .get("filename")
+                .or_else(|| part.get("name"))
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned);
+            return Some(ContentMedia { mime, data, name });
+        }
+        return None;
+    }
+    if kind == "input_audio" {
+        let audio = part.get("input_audio")?;
+        let data = audio.get("data").and_then(Value::as_str)?;
+        let format = audio
+            .get("format")
+            .and_then(Value::as_str)
+            .unwrap_or("wav")
+            .trim()
+            .to_ascii_lowercase();
+        let (mime, data) = if let Some((mime, data)) = parse_data_url(data) {
+            (mime.unwrap_or_else(|| format!("audio/{format}")), data)
+        } else {
+            let mime = match format.as_str() {
+                "mp3" | "mpeg" => "audio/mpeg".to_string(),
+                "wav" | "wave" => "audio/wav".to_string(),
+                other if !other.is_empty() => format!("audio/{other}"),
+                _ => "audio/wav".to_string(),
+            };
+            (mime, data.to_string())
+        };
+        return Some(ContentMedia { mime, data, name: None });
+    }
+    if kind == "file" {
+        let file = part.get("file")?;
+        let data_url = file.get("file_data").and_then(Value::as_str)?;
+        let (mime, data) = parse_data_url(data_url)?;
+        let name = file
+            .get("filename")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        return Some(ContentMedia {
+            mime: mime.unwrap_or_else(|| "application/pdf".to_string()),
+            data,
+            name,
+        });
+    }
+    None
+}
+
+/// Whether `message` carries any media content parts (`media_part_data`).
+pub(crate) fn message_has_media(message: &ChatMessage) -> bool {
+    message
+        .content
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_some_and(|parts| parts.iter().any(|part| media_part_data(part).is_some()))
+}
+
+fn media_modality(mime: &str) -> Option<&'static str> {
+    let bare = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if bare.starts_with("image/") {
+        Some("image")
+    } else if bare.starts_with("audio/") {
+        Some("audio")
+    } else if bare.starts_with("video/") {
+        Some("video")
+    } else if bare == "application/pdf" {
+        Some("pdf")
+    } else {
+        None
+    }
+}
+
+fn model_supports_media(model: &ModelInfo, mime: &str, modality: &str) -> bool {
+    let capabilities = model.capabilities.as_ref();
+    let inputs = capabilities
+        .get("input")
+        .or_else(|| capabilities.pointer("/capabilities/input"))
+        .and_then(Value::as_array);
+    let supported = match inputs {
+        Some(items) => items
+            .iter()
+            .any(|item| item.as_str().is_some_and(|value| value.to_ascii_lowercase().starts_with(modality))),
+        None => matches!(modality, "image" | "text"),
+    };
+    if !supported {
+        return false;
+    }
+    // Upstream only carries audio/video on APIs that accept them: Gemini
+    // generate-content, Interactions and Responses. Our config provider's
+    // Gemini transport is the one such route wired here.
+    if matches!(modality, "audio" | "video") {
+        let package = model.package.as_deref().unwrap_or("").to_ascii_lowercase();
+        let settings_provider = model
+            .settings
+            .as_object()
+            .and_then(|settings| {
+                settings
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("provider"))
+                    .and_then(|(_, value)| value.as_str())
+            })
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let google = model.provider_id.eq_ignore_ascii_case("google") || package.contains("google") || settings_provider == "google";
+        if !google {
+            return false;
+        }
+    }
+    if modality == "image" && (model.provider_id == "xai" || model.provider_id.starts_with("xai")) {
+        let bare = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if !matches!(bare.as_str(), "image/png" | "image/jpeg" | "image/webp") {
+            return false;
+        }
+    }
+    true
+}
+
+fn unsupported_media_replacement(media: &ContentMedia, model: &ModelInfo) -> Option<String> {
+    let modality = media_modality(&media.mime)?;
+    if model_supports_media(model, &media.mime, modality) {
+        return None;
+    }
+    let label = match media.name.as_deref().filter(|name| !name.is_empty()) {
+        Some(name) => format!("\"{name}\""),
+        None => modality.to_string(),
+    };
+    Some(format!(
+        "ERROR: Cannot read {label} (this model does not support {modality} input). Inform the user."
+    ))
+}
+
+/// Replace media parts a model cannot consume with the upstream
+/// `unsupportedParts` error text (`model-request.ts` v2.6.6), leaving
+/// supported media in place for protocol lowering.
+pub(crate) fn filter_unsupported_media(messages: &mut [ChatMessage], model: &ModelInfo) {
+    for message in messages.iter_mut() {
+        if !matches!(message.role.as_str(), "user" | "tool") {
+            continue;
+        }
+        let Some(parts) = message.content.as_mut().and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts.iter_mut() {
+            let Some(media) = media_part_data(part) else {
+                continue;
+            };
+            if let Some(error) = unsupported_media_replacement(&media, model) {
+                *part = serde_json::json!({"type": "text", "text": error});
+            } else {
+                // Normalize any already-lowered media part back to the
+                // canonical internal shape so every adapter shares one
+                // lowering path.
+                *part = internal_media_part(&media.mime, &media.data, media.name.as_deref());
+            }
+        }
+    }
+}
+
 /// Plain-text rendering of message `content`, including the structured
 /// tool-error marker (`{text, is_error}`) produced by session history. Used
 /// by provider adapters for tool-result content; non-marker objects still
@@ -957,10 +1269,7 @@ pub(crate) fn openai_compatible_messages(messages: &[ChatMessage]) -> Vec<ChatMe
 /// tool map: assistant tool calls to currently custom tools replay as
 /// `{id, type: "custom", custom: {name, input}}` like upstream
 /// `lowerToolCall`; everything else keeps the JSON function shape.
-pub(crate) fn openai_compatible_messages_with_custom(
-    messages: &[ChatMessage],
-    customs: &freeform::CustomTools,
-) -> Vec<ChatMessage> {
+pub(crate) fn openai_compatible_messages_with_custom(messages: &[ChatMessage], customs: &freeform::CustomTools) -> Vec<ChatMessage> {
     let mut out: Vec<ChatMessage> = messages
         .iter()
         .map(|message| {
@@ -1110,10 +1419,7 @@ pub(crate) fn parse_sse_text(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
     parse_sse_text_with_custom(text, HashMap::new())
 }
 
-pub(crate) fn parse_sse_text_with_custom(
-    text: &str,
-    custom_fields: HashMap<String, String>,
-) -> Vec<anyhow::Result<StreamEvent>> {
+pub(crate) fn parse_sse_text_with_custom(text: &str, custom_fields: HashMap<String, String>) -> Vec<anyhow::Result<StreamEvent>> {
     let mut parser = OpenAiChatSseParser::new(custom_fields);
     let mut events = parser.push_text(text);
     events.extend(parser.finish());
@@ -1181,10 +1487,7 @@ where
     sse_openai_stream_inner(stream, HashMap::new())
 }
 
-pub(crate) fn sse_openai_stream_with_custom<S>(
-    stream: S,
-    custom_fields: HashMap<String, String>,
-) -> crate::types::BoxStream
+pub(crate) fn sse_openai_stream_with_custom<S>(stream: S, custom_fields: HashMap<String, String>) -> crate::types::BoxStream
 where
     S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
 {
@@ -3430,12 +3733,8 @@ pub(crate) fn audio_upload_extension(mime: &str) -> Option<&'static str> {
 /// Build the multipart transcription request shared by OpenAI-compatible
 /// providers: file part (`audio.<ext>`), model, optional language/prompt, and
 /// verbose timestamp fields when requested. Returns `(content_type, body)`.
-pub(crate) fn transcription_form_payload(
-    model_id: &str,
-    input: &TranscriptionInput,
-) -> anyhow::Result<(String, Vec<u8>)> {
-    let extension = audio_upload_extension(&input.mime)
-        .ok_or_else(|| anyhow::anyhow!("unsupported audio mime type: {}", input.mime))?;
+pub(crate) fn transcription_form_payload(model_id: &str, input: &TranscriptionInput) -> anyhow::Result<(String, Vec<u8>)> {
+    let extension = audio_upload_extension(&input.mime).ok_or_else(|| anyhow::anyhow!("unsupported audio mime type: {}", input.mime))?;
     let capabilities = transcription_capabilities(model_id);
     let boundary = go::transcription_boundary();
     let file_name = format!("audio.{extension}");
@@ -3507,8 +3806,14 @@ pub(crate) fn parse_transcription_output(v: &Value) -> Result<TranscriptionOutpu
         Some(out)
     };
     let tokens = v.get("usage").and_then(Value::as_object).and_then(|usage| {
-        let input = usage.get("input_tokens").or_else(|| usage.get("prompt_tokens")).and_then(Value::as_f64);
-        let output = usage.get("output_tokens").or_else(|| usage.get("completion_tokens")).and_then(Value::as_f64);
+        let input = usage
+            .get("input_tokens")
+            .or_else(|| usage.get("prompt_tokens"))
+            .and_then(Value::as_f64);
+        let output = usage
+            .get("output_tokens")
+            .or_else(|| usage.get("completion_tokens"))
+            .and_then(Value::as_f64);
         if input.is_none() && output.is_none() {
             return None;
         }

@@ -68,8 +68,7 @@ pub(crate) fn mcp_integrations_for(directory: &str) -> Vec<(String, String)> {
         if policy_match_effect_in_documents(docs, "mcp.use", name).as_deref() == Some("deny") {
             return;
         }
-        let hash = crate::storage::sha256_hex(format!("{name}\u{0}{url}").as_bytes());
-        let id = format!("mcp_{}", &hash[..16]);
+        let id = crate::routes_misc::mcp_integration_id(name, url);
         if !out.iter().any(|(existing, _)| existing == &id) {
             out.push((id, name.to_string()));
         }
@@ -470,6 +469,17 @@ pub(crate) fn start_validated_callback(
     crate::oauth_callback::start_validated_callback_server_on(listener, path, state.to_owned())
 }
 
+fn registered_loopback_port(client: &Value, path: &str) -> Option<u16> {
+    client
+        .get("redirect_uris")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|value| reqwest::Url::parse(value).ok())
+        .find(|url| url.host_str() == Some("127.0.0.1") && url.path() == path && url.port().is_some())
+        .and_then(|url| url.port())
+}
+
 pub(crate) async fn prepare_oauth_callback(
     provider: &crate::oauth_flow::OAuthProviderConfig,
     oauth_state: &str,
@@ -495,6 +505,28 @@ pub(crate) async fn prepare_oauth_callback(
             let (receiver, task) = start_validated_callback(listener, path.clone(), oauth_state);
             Ok(PreparedOAuthCallback {
                 redirect_uri: crate::oauth_callback::callback_url(port, &path),
+                receiver: Some(receiver),
+                task: Some(task),
+            })
+        }
+        OAuthCallbackPlan::EphemeralPreferred { path, port } => {
+            let preferred = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await;
+            let (listener, actual_port) = match preferred {
+                Ok(listener) => (listener, port),
+                Err(_) => {
+                    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                        .await
+                        .map_err(|error| OAuthCallbackPrepareError::Io(error.to_string()))?;
+                    let actual = listener
+                        .local_addr()
+                        .map_err(|error| OAuthCallbackPrepareError::Io(error.to_string()))?
+                        .port();
+                    (listener, actual)
+                }
+            };
+            let (receiver, task) = start_validated_callback(listener, path.clone(), oauth_state);
+            Ok(PreparedOAuthCallback {
+                redirect_uri: crate::oauth_callback::callback_url(actual_port, &path),
                 receiver: Some(receiver),
                 task: Some(task),
             })
@@ -820,7 +852,7 @@ pub(crate) async fn integration_oauth_begin(
     } else {
         None
     };
-    let provider = match OAuthProviderConfig::for_method(&integration_id, method_id, &dir, mcp_name.as_deref()) {
+    let mut provider = match OAuthProviderConfig::for_method(&integration_id, method_id, &dir, mcp_name.as_deref()) {
         Ok(provider) => provider,
         Err(message) => {
             return err_status(
@@ -835,7 +867,24 @@ pub(crate) async fn integration_oauth_begin(
     let now = crate::types::now_ms();
     let ttl = crate::oauth_flow::attempt_ttl_ms();
     let expires = now.saturating_add(ttl);
-    let prepared = match prepare_oauth_callback(&provider, &oauth_state).await {
+    let existing_client = if integration_id.starts_with("mcp_") {
+        s.engine
+            .db
+            .list_credentials_for(&integration_id)
+            .ok()
+            .and_then(|entries| entries.last().cloned())
+            .and_then(|entry| entry.pointer("/value/metadata/client").cloned())
+    } else {
+        None
+    };
+    if let Some(client) = existing_client.as_ref()
+        && let crate::oauth_flow::OAuthCallbackPlan::Ephemeral { path } = &provider.callback
+        && provider.redirect_uri.is_none()
+        && let Some(port) = registered_loopback_port(client, path)
+    {
+        provider.callback = crate::oauth_flow::OAuthCallbackPlan::EphemeralPreferred { path: path.clone(), port };
+    }
+    let mut prepared = match prepare_oauth_callback(&provider, &oauth_state).await {
         Ok(prepared) => prepared,
         Err(OAuthCallbackPrepareError::BothBusy(ports)) => {
             return err_status(
@@ -860,6 +909,19 @@ pub(crate) async fn integration_oauth_begin(
             .into_response();
         }
     };
+    if integration_id.starts_with("mcp_") {
+        if let Err(message) = provider
+            .resolve_mcp_discovery(&prepared.redirect_uri, existing_client.as_ref())
+            .await
+        {
+            abort_oauth_task(prepared.task.take()).await;
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body("InvalidRequestError", &message, vec![("kind", json!("integration_authorization"))]),
+            )
+            .into_response();
+        }
+    }
     let url = crate::oauth_flow::build_authorize_url(&provider, &prepared.redirect_uri, &challenge, &oauth_state);
     let instructions = provider.instructions.clone();
     let mode = provider.mode;
@@ -1472,14 +1534,15 @@ pub(crate) fn run_shell_capture_to_file(
 ) -> ShellCaptureOutcome {
     use std::io::{Read as _, Write as _};
 
-    let mut child = match std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    command
         .args(args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
+        .stderr(std::process::Stdio::null());
+    crate::tools::apply_non_interactive_env(&mut command);
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
             let message = format!("failed to spawn shell: {e}");
@@ -3318,11 +3381,7 @@ pub(crate) async fn location_scratch(
         Ok(directory) => Json(json!({"directory": directory})).into_response(),
         Err(message) => err_status(
             StatusCode::SERVICE_UNAVAILABLE,
-            crate::types::err_body(
-                "ServiceUnavailableError",
-                &message,
-                vec![("service", json!("location"))],
-            ),
+            crate::types::err_body("ServiceUnavailableError", &message, vec![("service", json!("location"))]),
         ),
     }
 }

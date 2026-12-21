@@ -73,6 +73,12 @@ rquickjs = { version = "=0.15.0", features = ["loader"] }
 # lock graph via portable-pty; direct dependency keeps `unsafe_code`
 # forbidden in this crate.
 rustix = { version = "1", features = ["process"] }
+# Automation wall-clock `at` parsing and cron schedules in IANA zones
+# (upstream Effect DateTime/Cron), including DST transitions.
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "0.9"
+# Buffered/streaming gzip for ETag/304 and /api/event parity (upstream compression middleware).
+flate2 = "1"
 
 [dev-dependencies]
 # Black-box machine-link interop test (tests/official_experimental.rs

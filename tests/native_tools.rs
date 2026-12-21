@@ -730,7 +730,8 @@ fn subagent_tool_spawns_child_and_delivers_background_result() {
         .and_then(Value::as_str)
         .unwrap_or("");
     assert!(
-        subagent_description.contains("Available subagents:\n- reviewer: Reviewer"),
+        subagent_description.contains("Available subagents:\n")
+            && subagent_description.contains("- reviewer: Reviewer"),
         "available subagents appended to description: {subagent_description}"
     );
 

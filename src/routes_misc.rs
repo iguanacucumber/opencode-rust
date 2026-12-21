@@ -73,17 +73,25 @@ macro_rules! stub_get {
 /// builtin entry in deterministic id order; never-loaded locations only
 /// report the builtin (lazy loading is preserved).
 fn plugin_inventory(location: &str) -> Vec<Value> {
-    let mut inventory = vec![json!({
-        "id": "opencode.browser",
-        "source": {"type": "builtin"},
-        "features": {"server": true},
-        "state": {"status": "active"},
-    })];
+    let mut inventory = vec![
+        json!({
+            "id": "opencode.browser",
+            "source": {"type": "builtin"},
+            "features": {"server": true},
+            "state": {"status": "active"},
+        }),
+        json!({
+            "id": "opencode.goal",
+            "source": {"type": "builtin"},
+            "features": {"server": true},
+            "state": {"status": "active"},
+        }),
+    ];
     for plugin in crate::plugin_rpc::loaded_plugins(location) {
         let mut features = serde_json::Map::new();
         features.insert("server".to_string(), json!(true));
         features.insert("rpc".to_string(), json!(true));
-        if plugin.gui_path.is_some() {
+        if plugin.gui_manifest.is_some() {
             features.insert("gui".to_string(), json!(true));
         }
         inventory.push(json!({
@@ -92,6 +100,25 @@ fn plugin_inventory(location: &str) -> Vec<Value> {
             "features": Value::Object(features),
             "state": {"status": "active"},
         }));
+    }
+    for failure in crate::plugin_rpc::failed_plugins(location) {
+        let mut state = serde_json::Map::new();
+        state.insert("status".to_string(), json!("failed"));
+        state.insert("error".to_string(), json!(failure.error));
+        if let Some(ref_id) = failure.ref_id {
+            state.insert("ref".to_string(), json!(ref_id));
+        }
+        let mut entry = serde_json::Map::new();
+        if let Some(id) = failure.id {
+            entry.insert("id".to_string(), json!(id));
+        }
+        entry.insert(
+            "source".to_string(),
+            json!({"type": "local", "path": failure.source_path.display().to_string()}),
+        );
+        entry.insert("features".to_string(), json!({"server": true}));
+        entry.insert("state".to_string(), Value::Object(state));
+        inventory.push(Value::Object(entry));
     }
     inventory
 }
@@ -160,9 +187,43 @@ async fn plugin_gui(
     let Some(id) = crate::query_one(&pairs, "id").filter(|id| !id.is_empty()) else {
         return payload_error("id is required and must be a non-empty string").into_response();
     };
-    match crate::plugin_rpc::gui_bundle(&directory, &id) {
-        crate::plugin_rpc::GuiBundleLookup::Found { code, revision, options } => {
-            Json(located(&directory, json!({"code": code, "revision": revision, "options": options}))).into_response()
+    let include = match crate::query_one(&pairs, "include").as_deref() {
+        None => None,
+        Some("files") => Some("files"),
+        Some(_) => {
+            return payload_error("include must be one of: files").into_response();
+        }
+    };
+    let client_revision = crate::query_one(&pairs, "revision");
+    match crate::plugin_rpc::gui_bundle(&directory, &id, include == Some("files"), client_revision.as_deref()) {
+        crate::plugin_rpc::GuiBundleLookup::Found {
+            directory: gui_dir,
+            manifest,
+            revision,
+            options,
+            files,
+            files_error,
+        } => {
+            let mut data = serde_json::Map::new();
+            data.insert("directory".to_string(), json!(gui_dir));
+            data.insert("manifest".to_string(), json!(manifest));
+            data.insert("revision".to_string(), json!(revision));
+            data.insert("options".to_string(), options);
+            if let Some(files) = files {
+                data.insert(
+                    "files".to_string(),
+                    Value::Array(
+                        files
+                            .into_iter()
+                            .map(|file| json!({"path": file.path, "content": file.content}))
+                            .collect(),
+                    ),
+                );
+            }
+            if let Some(error) = files_error {
+                data.insert("filesError".to_string(), json!(error));
+            }
+            Json(located(&directory, Value::Object(data))).into_response()
         }
         crate::plugin_rpc::GuiBundleLookup::NotFound => err_status(
             StatusCode::NOT_FOUND,
@@ -381,13 +442,7 @@ const VOICE_ENGINES: [VoiceEngineSpec; 4] = [
     },
 ];
 
-fn voice_entry(
-    model: &str,
-    name: &str,
-    engine: &VoiceEngineSpec,
-    provider: &str,
-    available: bool,
-) -> Value {
+fn voice_entry(model: &str, name: &str, engine: &VoiceEngineSpec, provider: &str, available: bool) -> Value {
     json!({
         "model": model,
         "name": name,
@@ -483,25 +538,22 @@ fn config_realtime_voice_entries(cfg: &Value) -> Vec<(usize, Value, bool)> {
                     .and_then(|settings| config_str_field(settings, "baseURL").or_else(|| config_str_field(settings, "base_url")))
                     .or_else(|| config_str_field(raw, "baseURL").or_else(|| config_str_field(raw, "base_url")))
                     .or_else(|| {
-                        provider_settings.and_then(|settings| {
-                            config_str_field(settings, "baseURL").or_else(|| config_str_field(settings, "base_url"))
-                        })
+                        provider_settings
+                            .and_then(|settings| config_str_field(settings, "baseURL").or_else(|| config_str_field(settings, "base_url")))
                     })
                     .or_else(|| config_str_field(provider, "baseURL").or_else(|| config_str_field(provider, "base_url")));
                 let configured_key = model_settings
                     .and_then(|settings| config_str_field(settings, "apiKey").or_else(|| config_str_field(settings, "api_key")))
                     .or_else(|| config_str_field(raw, "apiKey").or_else(|| config_str_field(raw, "api_key")))
                     .or_else(|| {
-                        provider_settings.and_then(|settings| {
-                            config_str_field(settings, "apiKey").or_else(|| config_str_field(settings, "api_key"))
-                        })
+                        provider_settings
+                            .and_then(|settings| config_str_field(settings, "apiKey").or_else(|| config_str_field(settings, "api_key")))
                     })
                     .or_else(|| config_str_field(provider, "apiKey").or_else(|| config_str_field(provider, "api_key")));
                 let auth = config_str_field(realtime, "auth").unwrap_or("ephemeral");
                 let has_endpoint = provider_id == engine.provider || base_url.is_some();
-                let has_credential = auth == "none"
-                    || configured_key.is_some()
-                    || (voice_provider_connection(provider_id) && auth != "direct");
+                let has_credential =
+                    auth == "none" || configured_key.is_some() || (voice_provider_connection(provider_id) && auth != "direct");
                 let available = has_endpoint && has_credential;
                 let entry = json!({
                     "model": format!("{provider_id}/{id}"),
@@ -653,18 +705,10 @@ async fn voice_models(
                 });
             }
         }
-        offers.retain(|offer| {
-            offer.enabled && voices.iter().any(|voice| voice.id == offer.voice_id)
-        });
+        offers.retain(|offer| offer.enabled && voices.iter().any(|voice| voice.id == offer.voice_id));
         offers.sort_by(|left, right| right.release_date.cmp(&left.release_date));
         for offer in offers {
-            entries.push(voice_entry(
-                &offer.model,
-                &offer.name,
-                engine,
-                provider,
-                true,
-            ));
+            entries.push(voice_entry(&offer.model, &offer.name, engine, provider, true));
         }
     }
     entries.extend(
@@ -690,6 +734,20 @@ async fn voice_models(
 /// providers to resolve keys and account-scoped `integration.use` policy).
 /// Active credentials win; if no entry carries an `active` flag (older
 /// in-memory fixtures), fall back to the newest matching entry.
+/// Upstream MCP integration/method id (`mcp_` + first 16 hex chars of
+/// sha1(name + NUL + url)).
+pub(crate) fn mcp_integration_id(name: &str, url: &str) -> String {
+    use sha1::{Digest as _, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(format!("{name}\u{0}{url}").as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(40);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    format!("mcp_{}", &hex[..16])
+}
+
 pub(crate) fn active_credential_entry(integration_id: &str) -> Option<Value> {
     crate::providers::active_credential_entry(integration_id)
 }
@@ -1791,7 +1849,8 @@ mod sessions;
 pub(crate) use sessions::*;
 mod session_asset;
 pub(crate) use session_asset::*;
-mod codemode;
+pub(crate) mod codemode;
+pub(crate) use codemode::codemode_host_fetch;
 pub(crate) use codemode::*;
 
 pub fn router() -> Router<crate::AppState> {

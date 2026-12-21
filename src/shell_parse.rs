@@ -1,7 +1,7 @@
 //! Port of upstream `packages/core/src/shell/parse.ts`: turns scanned shell
 //! commands into permission resources, save prefixes, and directory targets.
 
-use crate::shell_scan::{self, Dialect, ScannedCommand, ScanResult};
+use crate::shell_scan::{self, Dialect, ScanResult, ScannedCommand};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -184,13 +184,7 @@ fn join_rules(base: &str, relative: &str) -> String {
     posix_join(base, relative)
 }
 
-fn expand_known_directory(
-    value: &str,
-    powershell: bool,
-    cwd: &str,
-    unquoted_tilde: bool,
-    home: Option<&str>,
-) -> Option<String> {
+fn expand_known_directory(value: &str, powershell: bool, cwd: &str, unquoted_tilde: bool, home: Option<&str>) -> Option<String> {
     if value.contains('$') || value.contains('`') || (powershell && value.starts_with('(')) {
         return None;
     }
@@ -202,7 +196,7 @@ fn expand_known_directory(
                     resolved
                 } else {
                     format!("./{resolved}")
-                })
+                });
             }
             Some(home) => {
                 if resolved == "~" {
@@ -430,23 +424,12 @@ fn replace_env_variables(text: &str, cwd: &str, shell: &str, home: &str) -> Stri
     replace_known_variables(&text, cwd, shell, home)
 }
 
-fn directory_argument(
-    value: &str,
-    powershell: bool,
-    cwd: &str,
-    shell: &str,
-    unquoted_tilde: bool,
-    home: Option<&str>,
-) -> Option<String> {
+fn directory_argument(value: &str, powershell: bool, cwd: &str, shell: &str, unquoted_tilde: bool, home: Option<&str>) -> Option<String> {
     if !powershell {
         return expand_known_directory(value, false, cwd, unquoted_tilde, home);
     }
     let vcs: Vec<char> = value.chars().collect();
-    let text: String = if !vcs.is_empty()
-        && (vcs[0] == '"' || vcs[0] == '\'')
-        && vcs.last() == Some(&vcs[0])
-        && vcs.len() >= 2
-    {
+    let text: String = if !vcs.is_empty() && (vcs[0] == '"' || vcs[0] == '\'') && vcs.last() == Some(&vcs[0]) && vcs.len() >= 2 {
         vcs[1..vcs.len() - 1].iter().collect()
     } else if vcs.len() == 1 && (vcs[0] == '"' || vcs[0] == '\'') {
         String::new()
@@ -490,10 +473,7 @@ fn powershell_stack_flag(text: &str) -> bool {
         return false;
     }
     let name = &stripped[1..];
-    matches!(
-        name,
-        "st" | "stack" | "stackn" | "stackna" | "stacknam" | "stackname"
-    )
+    matches!(name, "st" | "stack" | "stackn" | "stackna" | "stacknam" | "stackname")
 }
 
 fn powershell_path_flag(text: &str) -> bool {
@@ -757,10 +737,7 @@ fn is_static_bash_word(raw: &str) -> bool {
             index += 2;
             continue;
         }
-        if ch == '`'
-            || ((ch == '<' || ch == '>' || ch == '=') && next == '(')
-            || (ch == '$' && dollar_expansion_follows(&cs, index))
-        {
+        if ch == '`' || ((ch == '<' || ch == '>' || ch == '=') && next == '(') || (ch == '$' && dollar_expansion_follows(&cs, index)) {
             return false;
         }
         if ch == '{' {
@@ -799,16 +776,13 @@ struct DirectoryArgs {
     complete: bool,
 }
 
-fn directory_args(
-    command: &[Part],
-    powershell: bool,
-    cwd: &str,
-    shell: &str,
-    home: Option<&str>,
-) -> DirectoryArgs {
+fn directory_args(command: &[Part], powershell: bool, cwd: &str, shell: &str, home: Option<&str>) -> DirectoryArgs {
     let head = command.first().map(|p| p.text.to_ascii_lowercase()).unwrap_or_default();
     if head == "popd" || head == "pop-location" {
-        return DirectoryArgs { directories: Vec::new(), complete: false };
+        return DirectoryArgs {
+            directories: Vec::new(),
+            complete: false,
+        };
     }
     if !powershell {
         let mut end_of_options = false;
@@ -830,21 +804,17 @@ fn directory_args(
             })
             .collect();
         if operands.is_empty() {
-            return DirectoryArgs { directories: Vec::new(), complete: false };
+            return DirectoryArgs {
+                directories: Vec::new(),
+                complete: false,
+            };
         }
         let mut directories = Vec::new();
         for part in &operands {
             let resolved = if part.text == "-" {
                 None
             } else {
-                directory_argument(
-                    &part.text,
-                    false,
-                    cwd,
-                    shell,
-                    part.unquoted_tilde,
-                    home,
-                )
+                directory_argument(&part.text, false, cwd, shell, part.unquoted_tilde, home)
             };
             if let Some(value) = resolved {
                 directories.push(value);
@@ -866,9 +836,7 @@ fn directory_args(
         }
         if path_flag {
             saw_operand = true;
-            let value = if !literal_flag
-                && (has_powershell_dot_wildcard(&part.raw) || part.text == "-" || part.text == "+")
-            {
+            let value = if !literal_flag && (has_powershell_dot_wildcard(&part.raw) || part.text == "-" || part.text == "+") {
                 None
             } else {
                 directory_argument(&part.text, true, cwd, shell, false, home)
@@ -891,9 +859,7 @@ fn directory_args(
             continue;
         }
         saw_operand = true;
-        let value = if has_powershell_dot_wildcard(&part.raw)
-            || (!end_of_parameters && (part.raw == "-" || part.raw == "+"))
-        {
+        let value = if has_powershell_dot_wildcard(&part.raw) || (!end_of_parameters && (part.raw == "-" || part.raw == "+")) {
             None
         } else {
             directory_argument(&part.text, true, cwd, shell, false, home)
@@ -903,7 +869,10 @@ fn directory_args(
             _ => complete = false,
         }
     }
-    DirectoryArgs { directories, complete: saw_operand && complete }
+    DirectoryArgs {
+        directories,
+        complete: saw_operand && complete,
+    }
 }
 
 fn unwrap_directory_command<'a>(raw_words: &[String], parts: &'a [Part], powershell: bool) -> Option<&'a [Part]> {
@@ -919,9 +888,7 @@ fn unwrap_directory_command<'a>(raw_words: &[String], parts: &'a [Part], powersh
         return None;
     }
     let mut index = 0usize;
-    while raw_words.get(index).map(String::as_str) == Some("builtin")
-        || raw_words.get(index).map(String::as_str) == Some("command")
-    {
+    while raw_words.get(index).map(String::as_str) == Some("builtin") || raw_words.get(index).map(String::as_str) == Some("command") {
         let wrapper = raw_words[index].clone();
         index += 1;
         while raw_words.get(index).is_some_and(|w| w.starts_with('-')) {
@@ -973,22 +940,115 @@ fn powershell_command_parameter(raw: &str) -> bool {
 
 fn prefix(tokens: &[String]) -> Vec<String> {
     const TWO_WORD: &[&str] = &[
-        "bazel", "brew", "bun", "cargo", "cdk", "cf", "cmake", "composer", "consul", "crictl", "deno",
-        "docker", "eksctl", "firebase", "flyctl", "git", "go", "gradle", "helm", "heroku", "hugo", "ip",
-        "kind", "kubectl", "kustomize", "make", "mc", "minikube", "mongosh", "mysql", "mvn", "ng", "npm",
-        "npx", "nvm", "nx", "openssl", "pip", "pipenv", "pnpm", "poetry", "podman", "psql", "pulumi",
-        "python", "pyenv", "rake", "rbenv", "redis-cli", "rustup", "serverless", "skaffold", "sls", "sst",
-        "swift", "systemctl", "terraform", "tmux", "turbo", "ufw", "vault", "vercel", "volta", "wp", "yarn",
+        "bazel",
+        "brew",
+        "bun",
+        "cargo",
+        "cdk",
+        "cf",
+        "cmake",
+        "composer",
+        "consul",
+        "crictl",
+        "deno",
+        "docker",
+        "eksctl",
+        "firebase",
+        "flyctl",
+        "git",
+        "go",
+        "gradle",
+        "helm",
+        "heroku",
+        "hugo",
+        "ip",
+        "kind",
+        "kubectl",
+        "kustomize",
+        "make",
+        "mc",
+        "minikube",
+        "mongosh",
+        "mysql",
+        "mvn",
+        "ng",
+        "npm",
+        "npx",
+        "nvm",
+        "nx",
+        "openssl",
+        "pip",
+        "pipenv",
+        "pnpm",
+        "poetry",
+        "podman",
+        "psql",
+        "pulumi",
+        "python",
+        "pyenv",
+        "rake",
+        "rbenv",
+        "redis-cli",
+        "rustup",
+        "serverless",
+        "skaffold",
+        "sls",
+        "sst",
+        "swift",
+        "systemctl",
+        "terraform",
+        "tmux",
+        "turbo",
+        "ufw",
+        "vault",
+        "vercel",
+        "volta",
+        "wp",
+        "yarn",
     ];
     const THREE_WORD: &[&str] = &["aws", "az", "doctl", "gcloud", "gh", "sfdx"];
     const THREE_PAIR: &[&str] = &[
-        "bun run", "bun x", "cargo add", "cargo run", "consul kv", "deno task", "docker builder",
-        "docker compose", "docker container", "docker image", "docker network", "docker volume",
-        "eksctl create", "git config", "git remote", "git stash", "ip addr", "ip link", "ip netns",
-        "ip route", "kind create", "kubectl kustomize", "kubectl rollout", "mc admin", "npm exec",
-        "npm init", "npm run", "npm view", "openssl req", "openssl x509", "pnpm dlx", "pnpm exec",
-        "pnpm run", "podman container", "podman image", "pulumi stack", "terraform workspace", "vault auth",
-        "vault kv", "yarn dlx", "yarn run",
+        "bun run",
+        "bun x",
+        "cargo add",
+        "cargo run",
+        "consul kv",
+        "deno task",
+        "docker builder",
+        "docker compose",
+        "docker container",
+        "docker image",
+        "docker network",
+        "docker volume",
+        "eksctl create",
+        "git config",
+        "git remote",
+        "git stash",
+        "ip addr",
+        "ip link",
+        "ip netns",
+        "ip route",
+        "kind create",
+        "kubectl kustomize",
+        "kubectl rollout",
+        "mc admin",
+        "npm exec",
+        "npm init",
+        "npm run",
+        "npm view",
+        "openssl req",
+        "openssl x509",
+        "pnpm dlx",
+        "pnpm exec",
+        "pnpm run",
+        "podman container",
+        "podman image",
+        "pulumi stack",
+        "terraform workspace",
+        "vault auth",
+        "vault kv",
+        "yarn dlx",
+        "yarn run",
     ];
     let head = tokens.first().cloned().unwrap_or_default();
     if tokens.len() > 1 {
@@ -1037,11 +1097,7 @@ fn powershell_save(item: &ScannedCommand, selected_len: usize, conventional: &st
     let boundary = word_ends
         .iter()
         .copied()
-        .find(|&value| {
-            value >= end
-                && (value >= resource_chars.len()
-                    || resource_chars.get(value).is_some_and(|c| c.is_whitespace()))
-        })
+        .find(|&value| value >= end && (value >= resource_chars.len() || resource_chars.get(value).is_some_and(|c| c.is_whitespace())))
         .unwrap_or(end);
     let tail: String = resource_chars.iter().skip(boundary).collect();
     // /^\s+(?:`(?:\r\n|\r|\n)\s*)?/
@@ -1074,12 +1130,7 @@ fn powershell_save(item: &ScannedCommand, selected_len: usize, conventional: &st
     format!("{}{}*", slice_chars(&item.resource, 0, boundary), separator)
 }
 
-pub fn scan(
-    command: &str,
-    shell: &str,
-    cwd: &str,
-    home: Option<&str>,
-) -> Result<ParseResult, OpaqueError> {
+pub fn scan(command: &str, shell: &str, cwd: &str, home: Option<&str>) -> Result<ParseResult, OpaqueError> {
     let powershell = is_powershell_shell(shell);
     let scanned = if powershell {
         shell_scan::scan_powershell(command)
@@ -1115,13 +1166,10 @@ pub fn scan(
         };
         if powershell
             && item.statement_head
-            && words
-                .first()
-                .is_some_and(|w| {
-                    let lower = w.to_ascii_lowercase();
-                    lower.starts_with("foreach")
-                        && (lower.chars().count() == 7 || char_at(&lower, 7) == Some('-'))
-                })
+            && words.first().is_some_and(|w| {
+                let lower = w.to_ascii_lowercase();
+                lower.starts_with("foreach") && (lower.chars().count() == 7 || char_at(&lower, 7) == Some('-'))
+            })
             && words.len() > 1
             && words.iter().skip(1).all(|w| w.starts_with('{'))
         {
@@ -1223,7 +1271,10 @@ pub fn scan(
         } else {
             conventional
         };
-        output.commands.push(ParsedCommand { resource: item.resource, save });
+        output.commands.push(ParsedCommand {
+            resource: item.resource,
+            save,
+        });
     }
     Ok(output)
 }
@@ -1332,11 +1383,7 @@ fn external_boundary(directory: &str) -> ExternalTarget {
     let directory = posix_normalize(&directory.replace('\\', "/"));
     let resource = dir_glob(&directory);
     let root = project_save_root(&directory);
-    let save = if root == directory {
-        resource.clone()
-    } else {
-        dir_glob(&root)
-    };
+    let save = if root == directory { resource.clone() } else { dir_glob(&root) };
     ExternalTarget { resource, save }
 }
 
@@ -1368,10 +1415,7 @@ pub fn permission_requests(
     };
     let project_root = project_root.map(|root| absolute_for("/", root));
     let internal = |path: &str| -> bool {
-        is_within(&session_cwd, path)
-            || project_root
-                .as_deref()
-                .is_some_and(|root| root != "/" && is_within(root, path))
+        is_within(&session_cwd, path) || project_root.as_deref().is_some_and(|root| root != "/" && is_within(root, path))
     };
     let mut externals: Vec<ExternalTarget> = Vec::new();
     let mut push_external = |path: &str| {
@@ -1452,10 +1496,7 @@ mod tests {
         assert!(result.directories.is_empty());
 
         let heredoc = scan_bash("cat <<'EOF'\nstatic body\nEOF").expect("heredoc");
-        assert_eq!(
-            commands(&heredoc),
-            vec![("cat <<'EOF'\nstatic body\nEOF", "cat *")]
-        );
+        assert_eq!(commands(&heredoc), vec![("cat <<'EOF'\nstatic body\nEOF", "cat *")]);
 
         let redirects = scan_bash("printf ok && git status > output").expect("redirects");
         assert_eq!(
@@ -1472,26 +1513,28 @@ mod tests {
         let declarations = scan_bash("export X=$(printf hello); printf %s \"$X\" > marker").expect("decl");
         assert_eq!(
             commands(&declarations),
-            vec![
-                ("printf hello", "printf *"),
-                ("printf %s \"$X\" > marker", "printf *"),
-            ]
+            vec![("printf hello", "printf *"), ("printf %s \"$X\" > marker", "printf *"),]
         );
 
-        let zsh = scan(">> ~/.zshrc <<< 'x'; export -p > ~/.bashrc", "/bin/zsh", "/workspace", Some("/home/testuser"))
-            .expect("zsh redirects");
+        let zsh = scan(
+            ">> ~/.zshrc <<< 'x'; export -p > ~/.bashrc",
+            "/bin/zsh",
+            "/workspace",
+            Some("/home/testuser"),
+        )
+        .expect("zsh redirects");
         assert_eq!(
             commands(&zsh),
-            vec![
-                (">> ~/.zshrc <<< 'x'", ">> *"),
-                ("export -p > ~/.bashrc", "export *"),
-            ]
+            vec![(">> ~/.zshrc <<< 'x'", ">> *"), ("export -p > ~/.bashrc", "export *"),]
         );
     }
 
     #[test]
     fn reports_upstream_opaque_reasons() {
-        assert_eq!(scan_bash("alias p=true; printf hello > marker").unwrap_err().reason, "dynamic-execution");
+        assert_eq!(
+            scan_bash("alias p=true; printf hello > marker").unwrap_err().reason,
+            "dynamic-execution"
+        );
         assert_eq!(scan_bash("echo \"unterminated").unwrap_err().reason, "unterminated-quote");
         assert_eq!(scan_bash("printf done &&").unwrap_err().reason, "invalid-structure");
         assert_eq!(scan_bash("cat >").unwrap_err().reason, "invalid-redirect");
@@ -1507,7 +1550,9 @@ mod tests {
             "invalid-redirect"
         );
         assert_eq!(
-            scan("Write-Output `", "pwsh", "/workspace", Some("/home/testuser")).unwrap_err().reason,
+            scan("Write-Output `", "pwsh", "/workspace", Some("/home/testuser"))
+                .unwrap_err()
+                .reason,
             "unterminated-escape"
         );
     }
@@ -1515,10 +1560,7 @@ mod tests {
     #[test]
     fn extracts_bash_and_powershell_directory_targets() {
         let result = scan_bash("cd 'src dir' && git status").expect("cd");
-        assert_eq!(
-            commands(&result),
-            vec![("git status", "git status *")]
-        );
+        assert_eq!(commands(&result), vec![("git status", "git status *")]);
         assert_eq!(result.directories, vec!["src dir"]);
 
         let home = scan("cd ~/src", "/bin/bash", "/workspace", Some("/home/testuser")).expect("home");
@@ -1565,10 +1607,7 @@ mod tests {
             Some("/home/testuser"),
         )
         .expect("inline flags");
-        assert_eq!(
-            inline.directories,
-            vec!["C:\\outside", "-/../../outside2", "-outside"]
-        );
+        assert_eq!(inline.directories, vec!["C:\\outside", "-/../../outside2", "-outside"]);
     }
 
     #[test]
@@ -1582,10 +1621,7 @@ mod tests {
         .expect("pwsh");
         assert_eq!(
             commands(&result),
-            vec![
-                ("Get-ChildItem", "Get-ChildItem *"),
-                ("Write-Output 'done'", "Write-Output *"),
-            ]
+            vec![("Get-ChildItem", "Get-ChildItem *"), ("Write-Output 'done'", "Write-Output *"),]
         );
 
         let methods = scan(
@@ -1605,10 +1641,7 @@ mod tests {
         );
 
         let invocation = scan("& $Command value", "pwsh", "/workspace", Some("/home/testuser")).expect("invocation");
-        assert_eq!(
-            commands(&invocation),
-            vec![("& $Command value", "& $Command *")]
-        );
+        assert_eq!(commands(&invocation), vec![("& $Command value", "& $Command *")]);
     }
 
     #[test]
@@ -1626,7 +1659,10 @@ mod tests {
                 assert_eq!(requests.len(), 1);
                 assert_eq!(requests[0].action, "shell");
                 assert_eq!(requests[0].resources, vec!["printf ok", "git status > output"]);
-                assert_eq!(requests[0].save.as_deref(), Some(&["printf *".to_string(), "git status *".to_string()][..]));
+                assert_eq!(
+                    requests[0].save.as_deref(),
+                    Some(&["printf *".to_string(), "git status *".to_string()][..])
+                );
             }
             other => panic!("expected requests, got {other:?}"),
         }
@@ -1662,7 +1698,9 @@ mod tests {
         );
         assert_eq!(
             opaque,
-            ShellPermissionOutcome::Opaque { reason: "dynamic-execution".to_string() }
+            ShellPermissionOutcome::Opaque {
+                reason: "dynamic-execution".to_string()
+            }
         );
 
         let once = permission_requests("printf ok", "/bin/bash", "/tmp/workspace", "/tmp/workspace", None, true);
