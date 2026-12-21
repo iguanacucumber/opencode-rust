@@ -203,21 +203,26 @@ pub(crate) async fn permission_list_for_session(
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
-    // Session routing must ignore (not load) the caller's unrelated
-    // Location: gate on it without registering it in the tracker.
-    let dir = crate::query_one(&pairs, "location[directory]")
-        .or_else(|| header_str(&headers, "x-opencode-directory").map(|h| crate::percent_decode_or_raw(&h)))
-        .unwrap_or_else(|| s.directory.clone());
-    if let Some(g) = crate::loc_gate(&dir) {
-        return g;
-    }
-    if !s.engine.exists(&session_id) {
+    let _ = (raw, headers);
+    // Session routing ignores the caller's request Location. Pending
+    // permissions live in process memory, so a Session whose Location is not
+    // live (for example a deleted worktree) has none; listing must not boot
+    // or 404 that Location (upstream session-permission-list.test.ts).
+    let Some(info) = crate::routes_misc::session_lookup(&s.engine, &session_id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(crate::types::not_found("SessionNotFoundError", "sessionID", &session_id)),
         )
             .into_response();
+    };
+    let session_dir = info
+        .pointer("/location/directory")
+        .and_then(Value::as_str)
+        .or_else(|| info.get("directory").and_then(Value::as_str));
+    if let Some(dir) = session_dir {
+        if !std::path::Path::new(dir).is_dir() {
+            return Json(json!({"data": []})).into_response();
+        }
     }
     let guard = lock_permission_requests();
     let data: Vec<Value> = guard

@@ -152,3 +152,106 @@ pub(crate) async fn codemode_fetch(State(s): State<crate::AppState>, body: Optio
     let (status, value) = codemode_dispatch_inner(&s, &method, &path, &query, headers, inner_body).await;
     (status, Json(json!({"status": status.as_u16(), "body": value}))).into_response()
 }
+
+/// In-process `opencode:///api/...` dispatch used by the Code Mode JS runtime
+/// (`fetch`). Mirrors `codemode_fetch`'s rewrite/header/credential handling and
+/// returns the Response payload shape the JS host builds its `Response` from.
+pub(crate) async fn codemode_host_fetch(
+    engine: &crate::session::Engine,
+    raw_url: &str,
+    method: &str,
+    header_values: Value,
+    body_value: Option<Value>,
+    session_id: Option<&str>,
+) -> Result<Value, String> {
+    if !raw_url.starts_with("opencode:///") || !raw_url["opencode:///".len()..].starts_with("api/") {
+        return Err(format!(
+            "Invalid opencode URI \"{raw_url}\": use opencode:///api/..., for example \"opencode:///api/session\"."
+        ));
+    }
+    let directory = engine.directory.clone();
+    if !crate::config::feature_flag_enabled(&directory, "opencode_api") {
+        return Err(
+            "opencode:// URLs are off. In a local or dev build, enable them with OPENCODE_FLAGS=opencode_api or \"experimental\": { \"opencode_api\": true }."
+                .to_string(),
+        );
+    }
+    let Some(engine_arc) = engine.self_arc() else {
+        return Err("opencode:// URLs are unavailable in this environment.".to_string());
+    };
+    let Some(state) = crate::app_state_for_engine(&engine_arc) else {
+        return Err("opencode:// URLs are unavailable in this environment.".to_string());
+    };
+    let full = format!("/{}", &raw_url["opencode:///".len()..]);
+    let (mut path, query) = match full.split_once('?') {
+        Some((path, query)) => (path.to_string(), query.to_string()),
+        None => (full, String::new()),
+    };
+    let method = method.to_uppercase();
+    if let Some(tail) = path.strip_prefix("/api/session/current") {
+        if tail.is_empty() || tail.starts_with('/') {
+            match session_id {
+                Some(id) => path = format!("/api/session/{id}{tail}"),
+                None => return Err("opencode:///api/session/current requires a calling session".to_string()),
+            }
+        }
+    }
+    let mut headers = HeaderMap::new();
+    if let Some(obj) = header_values.as_object() {
+        for (key, value) in obj {
+            if let Some(value) = value.as_str() {
+                if let Ok(name) = axum::http::HeaderName::try_from(key.as_str()) {
+                    if let Ok(value) = axum::http::HeaderValue::try_from(value) {
+                        headers.insert(name, value);
+                    }
+                }
+            }
+        }
+    }
+    if !headers.contains_key("x-opencode-directory")
+        && !query.contains("location[directory]=")
+        && !query.contains("location%5Bdirectory%5D=")
+    {
+        if let Some(id) = session_id {
+            let dir = engine
+                .find_info_public(id)
+                .and_then(|info| info.pointer("/location/directory").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| directory.clone());
+            if let Ok(value) = axum::http::HeaderValue::try_from(codemode_percent_encode(&dir)) {
+                headers.insert("x-opencode-directory", value);
+            }
+        }
+    }
+    if let Some(password) = &state.password {
+        let credential = format!("Basic {}", base64_encode(format!("opencode:{password}").as_bytes()));
+        if let Ok(value) = axum::http::HeaderValue::try_from(credential) {
+            headers.insert("authorization", value);
+        }
+    }
+    let inner_body = match body_value {
+        Some(Value::Object(obj)) if obj.contains_key("encoding") && obj.contains_key("value") => {
+            let encoding = obj.get("encoding").and_then(Value::as_str).unwrap_or("text");
+            let value = obj.get("value").and_then(Value::as_str).unwrap_or("");
+            let text = if encoding == "base64" {
+                let bytes = crate::session::base64_decode(value).unwrap_or_default();
+                String::from_utf8_lossy(&bytes).into_owned()
+            } else {
+                value.to_string()
+            };
+            serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text))
+        }
+        Some(other) => other,
+        None => json!({}),
+    };
+    let (status, value) = codemode_dispatch_inner(&state, &method, &path, &query, headers, inner_body).await;
+    let body_text = serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string());
+    let body_b64 = base64_encode(body_text.as_bytes());
+    Ok(json!({
+        "status": status.as_u16(),
+        "statusText": status.canonical_reason().unwrap_or(""),
+        "headers": {"content-type": "application/json"},
+        "bodyText": body_text,
+        "bodyBase64": body_b64,
+        "url": format!("http://opencode.local{path}{}", if query.is_empty() { String::new() } else { format!("?{query}") }),
+    }))
+}

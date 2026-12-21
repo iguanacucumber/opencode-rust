@@ -660,12 +660,14 @@ const GUI_PLUGIN_JS: &str = r#"export default {
 };
 "#;
 
-const GUI_PLUGIN_BUNDLE: &str = "module.exports = { default: function setup() {}, main: function main() {} }";
+const GUI_PLUGIN_MANIFEST: &str =
+    "id = \"fixture-gui\"\nname = \"Fixture GUI\"\nversion = \"0.1.0\"\ncontract = \"1.19\"\n";
 
 /// Loaded local Promise plugins appear in `GET /api/plugin` (builtin first,
-/// local sorted) with upstream `Plugin.Info` shape, and their prebuilt
-/// CommonJS `./gui-experimental` bundle is served by `GET /api/plugin/gui`.
-/// Loading stays lazy until the location's plugin registry is used via RPC.
+/// local sorted) with upstream `Plugin.Info` shape, and their Psychoscript
+/// `plugin.toml` `./gui-experimental` manifest/files are served by
+/// `GET /api/plugin/gui`. Loading stays lazy until the location's plugin
+/// registry is used via RPC.
 #[test]
 fn plugin_local_inventory_and_gui_bundle() {
     let server = start_server_with_files_pw_v(
@@ -675,10 +677,11 @@ fn plugin_local_inventory_and_gui_bundle() {
         &[
             (
                 "gui-plugin/package.json",
-                r#"{"name":"@fixture/gui-plugin","exports":{".":"./index.js","./gui-experimental":"./dist/gui-experimental.cjs"}}"#,
+                r#"{"name":"@fixture/gui-plugin","exports":{".":"./index.js","./gui-experimental":"./plugin.toml"}}"#,
             ),
             ("gui-plugin/index.js", GUI_PLUGIN_JS),
-            ("gui-plugin/dist/gui-experimental.cjs", GUI_PLUGIN_BUNDLE),
+            ("gui-plugin/plugin.toml", GUI_PLUGIN_MANIFEST),
+            ("gui-plugin/ui.js", "export const answer = 42\n"),
         ],
     );
 
@@ -714,8 +717,10 @@ fn plugin_local_inventory_and_gui_bundle() {
     let (status, body) = http_get(server.port, "/api/plugin/gui?id=fixture.gui");
     assert_eq!(status, 200, "GET /api/plugin/gui fixture body: {body}");
     assert_contains(&body, "\"location\"", "plugin.gui located wrapper");
-    assert_contains(&body, GUI_PLUGIN_BUNDLE, "plugin.gui bundle code");
+    assert_contains(&body, "\"manifest\":", "plugin.gui manifest path");
+    assert_contains(&body, "plugin.toml", "plugin.gui manifest is plugin.toml");
     assert_contains(&body, "\"options\":{\"token\":\"secret\"}", "plugin.gui options");
+    assert_not_contains(&body, "\"files\":", "base plugin.gui omits files");
     let revision = extract_string_field(&body, "revision");
     assert_eq!(revision.len(), 64, "plugin.gui revision is sha256 hex: {body}");
     assert!(
@@ -723,23 +728,38 @@ fn plugin_local_inventory_and_gui_bundle() {
         "plugin.gui revision hex: {revision}"
     );
 
-    // Revision is stable for unchanged inputs and changes when the bundle changes.
+    // include=files returns files and a distinct revision; matching revision omits them.
+    let (status, with_files) = http_get(server.port, "/api/plugin/gui?id=fixture.gui&include=files");
+    assert_eq!(status, 200, "GET /api/plugin/gui?include=files body: {with_files}");
+    assert_contains(&with_files, "\"files\":[", "plugin.gui files array");
+    assert_contains(&with_files, "\"path\":\"plugin.toml\"", "plugin.gui includes manifest");
+    assert_contains(&with_files, "\"path\":\"ui.js\"", "plugin.gui includes source");
+    let files_revision = extract_string_field(&with_files, "revision");
+    assert_ne!(files_revision, revision, "files revision differs from base revision");
+    let (status, unchanged) = http_get(
+        server.port,
+        &format!("/api/plugin/gui?id=fixture.gui&include=files&revision={files_revision}"),
+    );
+    assert_eq!(status, 200, "plugin.gui matching revision body: {unchanged}");
+    assert_not_contains(&unchanged, "\"files\":", "matching revision omits files");
+    assert_eq!(extract_string_field(&unchanged, "revision"), files_revision, "revision stable");
+
+    // Revision is stable for unchanged inputs and changes when the manifest changes.
     let (status, same_body) = http_get(server.port, "/api/plugin/gui?id=fixture.gui");
     assert_eq!(status, 200, "GET /api/plugin/gui fixture repeat body: {same_body}");
     assert_eq!(extract_string_field(&same_body, "revision"), revision, "revision stable");
 
     std::fs::write(
-        server.directory.join("gui-plugin/dist/gui-experimental.cjs"),
-        format!("{GUI_PLUGIN_BUNDLE}\n// edited"),
+        server.directory.join("gui-plugin/plugin.toml"),
+        format!("{GUI_PLUGIN_MANIFEST}# edited\n"),
     )
-    .expect("edit fixture GUI bundle");
+    .expect("edit fixture GUI manifest");
     let (status, edited_body) = http_get(server.port, "/api/plugin/gui?id=fixture.gui");
     assert_eq!(status, 200, "GET /api/plugin/gui fixture edited body: {edited_body}");
-    assert_contains(&edited_body, "// edited", "plugin.gui edited code");
     assert_ne!(
         extract_string_field(&edited_body, "revision"),
         revision,
-        "revision changes when bundle changes"
+        "revision changes when manifest changes"
     );
 }
 

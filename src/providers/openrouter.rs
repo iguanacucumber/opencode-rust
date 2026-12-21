@@ -1706,9 +1706,7 @@ mod tests {
         let mut saw_done = false;
         for event in events {
             match event.expect("event parses") {
-                StreamEvent::ToolCallDelta {
-                    id, name, args_delta, ..
-                } => {
+                StreamEvent::ToolCallDelta { id, name, args_delta, .. } => {
                     if id.as_deref() == Some("call_1") && name.as_deref() == Some("patch") {
                         saw_id = true;
                     }
@@ -3587,7 +3585,6 @@ mod body_model_tests {
         }
     }
 }
-
 
 /// Read a video API response as JSON, keeping upstream error bodies bounded
 /// so they cannot be reflected into the local API unbounded.

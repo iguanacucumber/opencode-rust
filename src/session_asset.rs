@@ -1678,8 +1678,18 @@ mod tests {
         assert!(flat.contains(&("extra.wav", "audio/wav")), "{flat:?}");
         assert!(flat.contains(&("missing.mp4", "video/mp4")), "{flat:?}");
         assert!(!flat.iter().any(|(text, _)| *text == "@shot.png"), "{flat:?}");
-        assert!(out[0].iter().any(|m| m.text == "clip.mp4" && m.candidates.iter().any(|c| c == "/root/project/clip.mp4")), "{flat:?}");
-        assert!(out[0].iter().any(|m| m.text == "project/out/still.png" && m.candidates.iter().any(|c| c == "/root/project/out/still.png")), "{flat:?}");
+        assert!(
+            out[0]
+                .iter()
+                .any(|m| m.text == "clip.mp4" && m.candidates.iter().any(|c| c == "/root/project/clip.mp4")),
+            "{flat:?}"
+        );
+        assert!(
+            out[0]
+                .iter()
+                .any(|m| m.text == "project/out/still.png" && m.candidates.iter().any(|c| c == "/root/project/out/still.png")),
+            "{flat:?}"
+        );
     }
 
     #[test]
@@ -1757,7 +1767,12 @@ mod tests {
                 infos: Vec::new(),
                 models: std::sync::RwLock::new(Vec::new()),
             };
-            Engine::new(std::sync::Arc::new(registry), crate::events::EventBus::new(), db, root.display().to_string())
+            Engine::new(
+                std::sync::Arc::new(registry),
+                crate::events::EventBus::new(),
+                db,
+                root.display().to_string(),
+            )
         };
         let engine = make_engine(db.clone());
         follow_and_sync_session_assets(&engine, "ses_warm").expect("warm before sync");
@@ -1818,8 +1833,14 @@ mod tests {
         assert_eq!(
             cold_summary,
             vec![
-                ("msg_c_a:file:0".to_string(), "sha256:431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460".to_string()),
-                ("msg_c_b:tool:msg_c_read:0".to_string(), "sha256:b1442e85b03bdcaf66dc58c7abb98745dd2687d86350be9a298a1d9382ac849b".to_string()),
+                (
+                    "msg_c_a:file:0".to_string(),
+                    "sha256:431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460".to_string()
+                ),
+                (
+                    "msg_c_b:tool:msg_c_read:0".to_string(),
+                    "sha256:b1442e85b03bdcaf66dc58c7abb98745dd2687d86350be9a298a1d9382ac849b".to_string()
+                ),
             ]
         );
 
@@ -1867,7 +1888,10 @@ mod tests {
             files("`/out/a.png` and `app/out/b.png` and `/tmp/app/c.png`", "/work/app", "/home/me"),
             vec![
                 ("/out/a.png".into(), vec!["/out/a.png".into(), "/work/app/out/a.png".into()]),
-                ("app/out/b.png".into(), vec!["/work/app/app/out/b.png".into(), "/work/app/out/b.png".into()]),
+                (
+                    "app/out/b.png".into(),
+                    vec!["/work/app/app/out/b.png".into(), "/work/app/out/b.png".into()]
+                ),
                 (
                     "/tmp/app/c.png".into(),
                     vec!["/tmp/app/c.png".into(), "/work/app/tmp/app/c.png".into(), "/work/app/c.png".into()]
@@ -1886,7 +1910,10 @@ mod tests {
             "Image request finished. Saved 2 images: /tmp/a.png, /tmp/b.png (test/image).",
             Some(&json!({"source": "generate_image", "state": "completed"})),
         );
-        assert_eq!(generated.iter().map(|d| d.slot.as_str()).collect::<Vec<_>>(), vec!["generated:0", "generated:1"]);
+        assert_eq!(
+            generated.iter().map(|d| d.slot.as_str()).collect::<Vec<_>>(),
+            vec!["generated:0", "generated:1"]
+        );
         assert_eq!(generated[0].kind, "image");
         let video = generated_notice(
             "Video request finished. Saved video: /tmp/a.mp4.",

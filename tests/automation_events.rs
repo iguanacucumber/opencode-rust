@@ -207,7 +207,7 @@ fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16
 }
 
 fn create_session(port: u16, extra: Value) -> String {
-    let mut body = json!({"model": {"id": "mock-1", "providerID": "mock"}});
+    let mut body = json!({"model": {"id": "mock-1", "providerID": "mock"}, "title": "Test session"});
     if let (Some(target), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
         for (key, value) in extra {
             target.insert(key.clone(), value.clone());

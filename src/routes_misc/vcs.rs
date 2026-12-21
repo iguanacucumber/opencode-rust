@@ -1066,6 +1066,27 @@ pub(crate) async fn rpc_plugin_dispatch(
     method: String,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
+    if rpc_id == crate::goal::PLUGIN_ID {
+        if method != "get" {
+            return rpc_method_not_found(&rpc_id, &method);
+        }
+        let payload: Value = if body.is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_slice::<Value>(&body) {
+                Ok(value) => value,
+                Err(error) => return rpc_invalid_input(format!("Invalid RPC input: {error}")),
+            }
+        };
+        let input = payload.get("input").cloned().unwrap_or(Value::Null);
+        let Some(state) = crate::app_state_for_location(&location_directory) else {
+            return rpc_internal_error();
+        };
+        return match crate::goal::rpc_get(&state.engine, &input) {
+            Ok(value) => Json(json!({"output": value})).into_response(),
+            Err(crate::goal::RpcGoalError::InvalidInput(message)) => rpc_invalid_input(message),
+        };
+    }
     // In-memory SdkPlugins registration seam (`rpc-handler-errors.test.ts`):
     // the shim captured `ctx.rpc.register` handlers in its own process and
     // reported this request's execution outcome; Rust maps it to the wire

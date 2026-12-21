@@ -296,6 +296,9 @@ struct MockState {
     expire_next_status: Option<u16>,
     expire_next_plain: bool,
     auth_fail_status: Option<u16>,
+    required_auth: Option<String>,
+    token_forms: Vec<String>,
+    token_reject: bool,
     drop_next: bool,
     init_delay_ms: u64,
     sse_calls: bool,
@@ -322,6 +325,9 @@ impl MockState {
             expire_next_status: None,
             expire_next_plain: true,
             auth_fail_status: None,
+            required_auth: None,
+            token_forms: Vec::new(),
+            token_reject: false,
             drop_next: false,
             init_delay_ms: 0,
             sse_calls: true,
@@ -417,6 +423,19 @@ impl MockRemote {
     fn init_count(&self) -> usize {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).init_count
     }
+
+    fn token_forms(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .token_forms
+            .clone()
+    }
+
+    fn origin(&self) -> String {
+        let url = reqwest::Url::parse(&self.url).expect("mock url");
+        url.origin().ascii_serialization()
+    }
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, BTreeMap<String, String>, Vec<u8>)> {
@@ -502,6 +521,49 @@ fn handle_mock_connection(mut stream: TcpStream, state: Arc<Mutex<MockState>>) {
     let Some((method, path, headers, body_bytes)) = read_http_request(&mut stream) else {
         return;
     };
+    if path == "/.well-known/oauth-authorization-server" {
+        let host = headers
+            .get("host")
+            .cloned()
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        let origin = format!("http://{host}");
+        let metadata = json!({
+            "issuer": origin,
+            "authorization_endpoint": format!("{origin}/authorize"),
+            "token_endpoint": format!("{origin}/token"),
+            "registration_endpoint": format!("{origin}/register"),
+            "response_types_supported": ["code"]
+        });
+        write_http_response(&mut stream, 200, "OK", "application/json", &[], metadata.to_string().as_bytes());
+        return;
+    }
+    if path == "/token" {
+        let form = String::from_utf8_lossy(&body_bytes).into_owned();
+        let reject = {
+            let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.token_forms.push(form);
+            state.token_reject
+        };
+        if reject {
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                &[],
+                br#"{"error":"invalid_grant","error_description":"refresh token revoked"}"#,
+            );
+        } else {
+            let tokens = json!({
+                "access_token": "a2",
+                "token_type": "Bearer",
+                "refresh_token": "r2",
+                "expires_in": 3600
+            });
+            write_http_response(&mut stream, 200, "OK", "application/json", &[], tokens.to_string().as_bytes());
+        }
+        return;
+    }
     let body: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
     let rpc_method = body.get("method").and_then(Value::as_str).unwrap_or("").to_string();
     let rpc_id = body.get("id").cloned().unwrap_or(Value::Null);
@@ -518,6 +580,20 @@ fn handle_mock_connection(mut stream: TcpStream, state: Arc<Mutex<MockState>>) {
         if state.drop_next {
             state.drop_next = false;
             return;
+        }
+        if let Some(required) = state.required_auth.clone() {
+            if headers.get("authorization").map(String::as_str) != Some(required.as_str()) {
+                drop(state);
+                write_http_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "application/json",
+                    &[("WWW-Authenticate", "Bearer")],
+                    br#"{"error":"invalid_token"}"#,
+                );
+                return;
+            }
         }
         if let Some(status) = state.auth_fail_status {
             drop(state);
@@ -819,6 +895,287 @@ fn write_session_refusal(stream: &mut TcpStream, status: u16, plain: bool, id: &
         let error = rpc_error(id, -32000, "Bad Request: No valid session ID provided");
         write_http_response(stream, status, reason, "application/json", &[], error.to_string().as_bytes());
     }
+}
+
+fn sha1_hex(input: &[u8]) -> String {
+    let mut h: [u32; 5] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                _ => (b ^ c ^ d, 0xca62_c1d6),
+            };
+            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    h.iter().map(|word| format!("{word:08x}")).collect()
+}
+
+#[test]
+fn remote_mcp_oauth_proactive_refresh_attaches_bearer() {
+    let mock = MockRemote::start(|state| {
+        state.sse_list = false;
+        state.sse_calls = false;
+        state.required_auth = Some("Bearer a2".to_string());
+    });
+    let responses = vec![pm_stop_chunks("oauth done")];
+    let provider = start_mock_provider(responses);
+    let mut config = provider_config(&provider.base_url);
+    config["mcp"] = json!({
+        "servers": {
+            "oauthsrv": {
+                "type": "remote",
+                "url": mock.url,
+                "timeout": {"startup": 5000, "catalog": 5000, "execution": 5000}
+            }
+        }
+    });
+    let server = spawn_server(&config.to_string());
+    let integration_id = format!("mcp_{}", &sha1_hex(format!("oauthsrv\0{}", mock.url).as_bytes())[..16]);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+    let credential = json!({
+        "id": "cred_mcp_oauth",
+        "integrationID": integration_id,
+        "label": "oauth test",
+        "active": true,
+        "value": {
+            "type": "oauth",
+            "methodID": "oauth",
+            "access": "a1",
+            "refresh": "r1",
+            "expires": now + 10_000,
+            "metadata": {
+                "serverUrl": mock.url,
+                "issuer": mock.origin(),
+                "scope": "api://app/.default offline_access",
+                "discovery": {"authorizationServer": mock.origin(), "resource": mock.url},
+                "client": {"client_id": "client"}
+            }
+        }
+    });
+    let (status, body) = http_post(server.port, "/api/credential", &credential.to_string());
+    assert!((200..300).contains(&status), "create credential: {status} {body}");
+    let session_id = create_session(server.port);
+    post_prompt(server.port, &session_id, "hello oauth");
+    wait_status(server.port, "oauthsrv", "connected");
+
+    let requests = mock.requests();
+    let init = requests_with_method(&requests, "initialize")
+        .into_iter()
+        .next()
+        .expect("initialize");
+    assert_eq!(
+        header_lower(&init.headers, "authorization"),
+        Some("Bearer a2"),
+        "refreshed bearer attached to MCP initialize"
+    );
+    let token_forms = mock.token_forms();
+    assert_eq!(token_forms.len(), 1, "one refresh request");
+    assert!(token_forms[0].contains("grant_type=refresh_token"), "{}", token_forms[0]);
+    assert!(token_forms[0].contains("refresh_token=r1"), "{}", token_forms[0]);
+    assert!(token_forms[0].contains("client_id=client"), "{}", token_forms[0]);
+    assert!(
+        token_forms[0].contains(&format!("resource={}", mock.url.replace(':', "%3A").replace('/', "%2F"))),
+        "resource echoed on refresh: {}",
+        token_forms[0]
+    );
+    assert!(token_forms[0].contains("offline_access"), "scope preserved: {}", token_forms[0]);
+
+    let (_, cred_body) = http_get(server.port, "/api/credential");
+    let creds: Value = serde_json::from_str(&cred_body).expect("credentials JSON");
+    let stored = creds["data"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == "cred_mcp_oauth"))
+        .expect("credential returned");
+    assert_eq!(stored["value"]["access"], "a2");
+    assert_eq!(stored["value"]["refresh"], "r2");
+    assert_eq!(stored["value"]["metadata"]["issuer"], mock.origin());
+}
+
+#[test]
+fn remote_mcp_oauth_retries_once_after_401_refresh() {
+    let mock = MockRemote::start(|state| {
+        state.sse_list = false;
+        state.sse_calls = false;
+        state.required_auth = Some("Bearer a2".to_string());
+    });
+    let responses = vec![pm_stop_chunks("retried")];
+    let provider = start_mock_provider(responses);
+    let mut config = provider_config(&provider.base_url);
+    config["mcp"] = json!({
+        "servers": {
+            "oauthretry": {
+                "type": "remote",
+                "url": mock.url,
+                "timeout": {"startup": 5000, "catalog": 5000, "execution": 5000}
+            }
+        }
+    });
+    let server = spawn_server(&config.to_string());
+    let integration_id = format!("mcp_{}", &sha1_hex(format!("oauthretry\0{}", mock.url).as_bytes())[..16]);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+    let credential = json!({
+        "id": "cred_mcp_retry",
+        "integrationID": integration_id,
+        "label": "oauth retry",
+        "active": true,
+        "value": {
+            "type": "oauth",
+            "methodID": "oauth",
+            "access": "a1",
+            "refresh": "r1",
+            "expires": now + 3_600_000,
+            "metadata": {
+                "serverUrl": mock.url,
+                "issuer": mock.origin(),
+                "scope": "read",
+                "discovery": {"authorizationServer": mock.origin(), "resource": mock.url},
+                "client": {"client_id": "client"}
+            }
+        }
+    });
+    let (status, body) = http_post(server.port, "/api/credential", &credential.to_string());
+    assert!((200..300).contains(&status), "create credential: {status} {body}");
+    let session_id = create_session(server.port);
+    post_prompt(server.port, &session_id, "hello retry");
+    wait_status(server.port, "oauthretry", "connected");
+
+    let requests = mock.requests();
+    let inits: Vec<_> = requests_with_method(&requests, "initialize");
+    assert_eq!(inits.len(), 2, "first attempt 401 then retried after refresh: {requests:?}");
+    assert_eq!(header_lower(&inits[0].headers, "authorization"), Some("Bearer a1"));
+    assert_eq!(header_lower(&inits[1].headers, "authorization"), Some("Bearer a2"));
+    assert_eq!(mock.token_forms().len(), 1);
+}
+
+#[test]
+fn remote_mcp_oauth_revoked_refresh_removes_credential_and_publishes_events() {
+    let mock = MockRemote::start(|state| {
+        state.sse_list = false;
+        state.sse_calls = false;
+        state.required_auth = Some("Bearer a2".to_string());
+        state.token_reject = true;
+    });
+    let provider = start_mock_provider(vec![pm_stop_chunks("auth failed")]);
+    let mut config = provider_config(&provider.base_url);
+    config["mcp"] = json!({
+        "servers": {
+            "oauthrevoked": {
+                "type": "remote",
+                "url": mock.url,
+                "timeout": {"startup": 5000, "catalog": 5000, "execution": 5000}
+            }
+        }
+    });
+    let server = spawn_server(&config.to_string());
+    let integration_id = format!("mcp_{}", &sha1_hex(format!("oauthrevoked\0{}", mock.url).as_bytes())[..16]);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+    let credential = json!({
+        "id": "cred_mcp_revoked",
+        "integrationID": integration_id,
+        "label": "oauth revoked",
+        "active": true,
+        "value": {
+            "type": "oauth",
+            "methodID": "oauth",
+            "access": "a1",
+            "refresh": "r1",
+            "expires": now + 10_000,
+            "metadata": {
+                "serverUrl": mock.url,
+                "issuer": mock.origin(),
+                "discovery": {"authorizationServer": mock.origin(), "resource": mock.url},
+                "client": {"client_id": "client"}
+            }
+        }
+    });
+    let (status, body) = http_post(server.port, "/api/credential", &credential.to_string());
+    assert!((200..300).contains(&status), "create credential: {status} {body}");
+
+    // Subscribe to the global event feed before triggering the MCP failure.
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port));
+    let mut events = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect event stream");
+    events.set_read_timeout(Some(Duration::from_millis(150))).expect("event timeout");
+    events
+        .write_all(
+            format!(
+                "GET /api/event HTTP/1.1\r\nHost: {HOST}:{}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+                server.port
+            )
+            .as_bytes(),
+        )
+        .expect("write event request");
+
+    let session_id = create_session(server.port);
+    post_prompt(server.port, &session_id, "hello revoked");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let (_, cred_body) = http_get(server.port, "/api/credential");
+        let creds: Value = serde_json::from_str(&cred_body).expect("credentials JSON");
+        if creds["data"].as_array().is_some_and(Vec::is_empty) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "credential was not removed: {cred_body}");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let token_forms = mock.token_forms();
+    assert!(token_forms.len() >= 2, "proactive + reactive refresh attempts: {token_forms:?}");
+    assert!(token_forms.iter().all(|form| form.contains("grant_type=refresh_token")));
+
+    // The revoked credential publishes credential.updated and credential.switched
+    // (with null replacement) on the global event feed.
+    let mut seen = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let mut buf = [0u8; 4096];
+        match events.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => seen.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(_) => break,
+        }
+        if seen.contains("\"type\":\"credential.updated\"")
+            && seen.contains("\"type\":\"credential.switched\"")
+            && seen.contains("\"credentialID\":\"cred_mcp_revoked\"")
+            && seen.contains("\"credentialID\":null")
+        {
+            break;
+        }
+    }
+    assert!(seen.contains("\"type\":\"credential.updated\""), "updated event in: {seen}");
+    assert!(seen.contains("\"type\":\"credential.switched\""), "switched event in: {seen}");
+    assert!(seen.contains(&integration_id), "integration id in event: {seen}");
+    assert!(
+        seen.contains("\"credentialID\":null"),
+        "switched replacement is null: {seen}"
+    );
 }
 
 // ---- Mock OpenAI-compatible SSE provider ----------------------------------

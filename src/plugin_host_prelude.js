@@ -604,14 +604,27 @@ const __effectBase = {
     for (const fn of fns) cur = fn(cur);
     return cur;
   },
-  forkScoped: () => {
-    throw new Error("Effect emulation does not support Effect.forkScoped");
+  forkScoped(effect) {
+    return __effect(() => {
+      try {
+        const task = __effectToPromise(effect);
+        if (__isThenable(task)) {
+          task.catch((error) => __hostLog("error", ["forkScoped task failed", error]));
+        }
+      } catch (error) {
+        __hostLog("error", ["forkScoped task failed", error]);
+      }
+      return undefined;
+    });
   },
-  fork: () => {
-    throw new Error("Effect emulation does not support Effect.fork");
+  fork(effect) {
+    return this.forkScoped(effect);
   },
-  forkChild: () => {
-    throw new Error("Effect emulation does not support Effect.forkChild");
+  forkChild(effect) {
+    return this.forkScoped(effect);
+  },
+  runFork(effect) {
+    return this.forkScoped(effect);
   },
   timeout: () => {
     throw new Error("Effect emulation does not support Effect.timeout");
@@ -628,6 +641,372 @@ const Effect = new Proxy(__effectBase, {
     throw new Error("Effect emulation does not support combinator: Effect." + String(prop));
   },
 });
+
+// ===========================================================================
+// Minimal Effect Stream subset (event subscriptions and pipe combinators)
+// ===========================================================================
+
+function __streamWrap(factory) {
+  const stream = {
+    __opencode_stream: true,
+    [Symbol.asyncIterator]() {
+      const produced = factory();
+      if (produced && typeof produced[Symbol.asyncIterator] === "function") {
+        return produced[Symbol.asyncIterator]();
+      }
+      if (produced && typeof produced.next === "function") {
+        return produced;
+      }
+      throw new Error("Stream factory did not return an iterator");
+    },
+    pipe(...fns) {
+      let cur = this;
+      for (const fn of fns) {
+        if (typeof fn !== "function") throw new Error("Stream.pipe expects functions");
+        cur = fn(cur);
+      }
+      return cur;
+    },
+  };
+  return stream;
+}
+
+function __streamFromAsyncIterable(iterable) {
+  if (!iterable || typeof iterable[Symbol.asyncIterator] !== "function") {
+    throw new Error("Stream.fromAsyncIterable expects an AsyncIterable");
+  }
+  return __streamWrap(() => iterable[Symbol.asyncIterator]());
+}
+
+function __streamFromIterable(iterable) {
+  return __streamWrap(() => {
+    let iterator;
+    if (iterable && typeof iterable[Symbol.iterator] === "function") iterator = iterable[Symbol.iterator]();
+    else if (iterable && typeof iterable[Symbol.asyncIterator] === "function") return iterable[Symbol.asyncIterator]();
+    else throw new Error("Stream.fromIterable expects an Iterable");
+    return {
+      next() {
+        const item = iterator.next();
+        return Promise.resolve(item && typeof item.then === "function" ? item : item);
+      },
+      return() {
+        if (iterator && typeof iterator.return === "function") {
+          const out = iterator.return();
+          if (out && typeof out.then === "function") return out;
+        }
+        return Promise.resolve({ done: true, value: undefined });
+      },
+    };
+  });
+}
+
+function __streamDual(streamOrArg, maybeArg, fallback) {
+  if (streamOrArg && typeof streamOrArg[Symbol.asyncIterator] === "function") {
+    return fallback(streamOrArg, maybeArg);
+  }
+  return (stream) => fallback(stream, streamOrArg);
+}
+
+function __streamTake(stream, count) {
+  const limit = Math.max(0, Number(count) || 0);
+  return __streamWrap(() => {
+    const iterator = stream[Symbol.asyncIterator]();
+    let seen = 0;
+    return {
+      async next() {
+        if (seen >= limit) {
+          return { done: true, value: undefined };
+        }
+        const item = await iterator.next();
+        if (item.done) return item;
+        seen += 1;
+        return item;
+      },
+      async return() {
+        if (iterator.return) await iterator.return();
+        return { done: true, value: undefined };
+      },
+    };
+  });
+}
+
+function __streamMap(stream, fn) {
+  return __streamWrap(() => {
+    const iterator = stream[Symbol.asyncIterator]();
+    return {
+      async next() {
+        const item = await iterator.next();
+        if (item.done) return item;
+        const next = fn(item.value);
+        return { done: false, value: __isThenable(next) ? await next : next };
+      },
+      async return() {
+        if (iterator.return) await iterator.return();
+        return { done: true, value: undefined };
+      },
+    };
+  });
+}
+
+function __streamFilter(stream, predicate) {
+  return __streamWrap(() => {
+    const iterator = stream[Symbol.asyncIterator]();
+    return {
+      async next() {
+        while (true) {
+          const item = await iterator.next();
+          if (item.done) return item;
+          let keep = predicate(item.value);
+          if (__isThenable(keep)) keep = await keep;
+          if (keep) return item;
+        }
+      },
+      async return() {
+        if (iterator.return) await iterator.return();
+        return { done: true, value: undefined };
+      },
+    };
+  });
+}
+
+function __streamMapEffect(stream, fn) {
+  return __streamWrap(() => {
+    const iterator = stream[Symbol.asyncIterator]();
+    return {
+      async next() {
+        const item = await iterator.next();
+        if (item.done) return item;
+        let next = fn(item.value);
+        if (__isEffect(next)) next = await __effectToPromise(next);
+        else if (__isThenable(next)) next = await next;
+        return { done: false, value: next };
+      },
+      async return() {
+        if (iterator.return) await iterator.return();
+        return { done: true, value: undefined };
+      },
+    };
+  });
+}
+
+function __streamFlatMap(stream, fn) {
+  return __streamWrap(() => {
+    const outer = stream[Symbol.asyncIterator]();
+    let inner;
+    return {
+      async next() {
+        while (true) {
+          if (inner) {
+            const item = await inner.next();
+            if (!item.done) return item;
+            inner = undefined;
+          }
+          const outerItem = await outer.next();
+          if (outerItem.done) return outerItem;
+          let next = fn(outerItem.value);
+          if (__isEffect(next)) next = await __effectToPromise(next);
+          if (next && typeof next[Symbol.asyncIterator] === "function") inner = next[Symbol.asyncIterator]();
+          else if (next && typeof next[Symbol.iterator] === "function") inner = __streamFromIterable(next)[Symbol.asyncIterator]();
+          else inner = __streamFromIterable([next])[Symbol.asyncIterator]();
+        }
+      },
+      async return() {
+        if (inner && inner.return) await inner.return();
+        if (outer.return) await outer.return();
+        return { done: true, value: undefined };
+      },
+    };
+  });
+}
+
+function __streamRunForEach(stream, fn) {
+  return __effect((env) =>
+    (async () => {
+      const iterator = stream[Symbol.asyncIterator]();
+      try {
+        while (true) {
+          const item = await iterator.next();
+          if (item.done) break;
+          let result = fn(item.value);
+          if (__isEffect(result)) result = __run(result, env);
+          if (__isThenable(result)) await result;
+        }
+      } finally {
+        if (iterator.return) {
+          try {
+            await iterator.return();
+          } catch (_) {}
+        }
+      }
+    })(),
+  );
+}
+
+function __streamRunCollect(stream) {
+  return __effect(() =>
+    (async () => {
+      const iterator = stream[Symbol.asyncIterator]();
+      const out = [];
+      try {
+        while (true) {
+          const item = await iterator.next();
+          if (item.done) break;
+          out.push(item.value);
+        }
+      } finally {
+        if (iterator.return) {
+          try {
+            await iterator.return();
+          } catch (_) {}
+        }
+      }
+      return out;
+    })(),
+  );
+}
+
+function __streamRunDrain(stream) {
+  return __effect(() =>
+    (async () => {
+      const iterator = stream[Symbol.asyncIterator]();
+      try {
+        while (true) {
+          const item = await iterator.next();
+          if (item.done) break;
+        }
+      } finally {
+        if (iterator.return) {
+          try {
+            await iterator.return();
+          } catch (_) {}
+        }
+      }
+    })(),
+  );
+}
+
+function __streamRunCount(stream) {
+  return __effect(() =>
+    (async () => {
+      const iterator = stream[Symbol.asyncIterator]();
+      let count = 0;
+      try {
+        while (true) {
+          const item = await iterator.next();
+          if (item.done) break;
+          count += 1;
+        }
+      } finally {
+        if (iterator.return) {
+          try {
+            await iterator.return();
+          } catch (_) {}
+        }
+      }
+      return count;
+    })(),
+  );
+}
+
+function __streamRunHead(stream) {
+  return __effect(() =>
+    (async () => {
+      const iterator = stream[Symbol.asyncIterator]();
+      try {
+        const item = await iterator.next();
+        if (item.done) return { _tag: "None" };
+        return { _tag: "Some", value: item.value };
+      } finally {
+        if (iterator.return) {
+          try {
+            await iterator.return();
+          } catch (_) {}
+        }
+      }
+    })(),
+  );
+}
+
+const Stream = {
+  fromAsyncIterable: __streamFromAsyncIterable,
+  fromIterable: __streamFromIterable,
+  make: (...items) => __streamFromIterable(items),
+  empty: __streamFromIterable([]),
+  never: __streamWrap(() => ({ [Symbol.asyncIterator]() { return { next: () => new Promise(() => {}) }; } })),
+  take(streamOrCount, maybeCount) {
+    if (arguments.length >= 2 || (streamOrCount && typeof streamOrCount[Symbol.asyncIterator] === "function")) {
+      return __streamTake(streamOrCount, maybeCount);
+    }
+    return (stream) => __streamTake(stream, streamOrCount);
+  },
+  drop(streamOrCount, maybeCount) {
+    const build = (stream, count) => {
+      const limit = Math.max(0, Number(count) || 0);
+      return __streamWrap(() => {
+        const iterator = stream[Symbol.asyncIterator]();
+        let dropped = 0;
+        return {
+          async next() {
+            while (dropped < limit) {
+              const skipped = await iterator.next();
+              dropped += 1;
+              if (skipped.done) return skipped;
+            }
+            return iterator.next();
+          },
+          async return() {
+            if (iterator.return) await iterator.return();
+            return { done: true, value: undefined };
+          },
+        };
+      });
+    };
+    if (arguments.length >= 2 || (streamOrCount && typeof streamOrCount[Symbol.asyncIterator] === "function")) {
+      return build(streamOrCount, maybeCount);
+    }
+    return (stream) => build(stream, streamOrCount);
+  },
+  map(streamOrFn, maybeFn) {
+    return __streamDual(streamOrFn, maybeFn, (stream, fn) => __streamMap(stream, fn));
+  },
+  mapEffect(streamOrFn, maybeFn) {
+    return __streamDual(streamOrFn, maybeFn, (stream, fn) => __streamMapEffect(stream, fn));
+  },
+  filter(streamOrFn, maybeFn) {
+    return __streamDual(streamOrFn, maybeFn, (stream, fn) => __streamFilter(stream, fn));
+  },
+  flatMap(streamOrFn, maybeFn) {
+    return __streamDual(streamOrFn, maybeFn, (stream, fn) => __streamFlatMap(stream, fn));
+  },
+  tap(streamOrFn, maybeFn) {
+    return __streamDual(streamOrFn, maybeFn, (stream, fn) =>
+      __streamMap(stream, (value) => {
+        const result = fn(value);
+        if (__isEffect(result) || __isThenable(result)) {
+          return __effectToPromise(__isEffect(result) ? result : __effectSucceed(result)).then(() => value);
+        }
+        return value;
+      }),
+    );
+  },
+  runForEach(streamOrFn, maybeFn) {
+    if (arguments.length >= 2) return __streamRunForEach(streamOrFn, maybeFn);
+    return (stream) => __streamRunForEach(stream, streamOrFn);
+  },
+  runCollect(stream) {
+    return __streamRunCollect(stream);
+  },
+  runDrain(stream) {
+    return __streamRunDrain(stream);
+  },
+  runCount(stream) {
+    return __streamRunCount(stream);
+  },
+  runHead(stream) {
+    return __streamRunHead(stream);
+  },
+};
+globalThis.__opencode_stream = Stream;
 
 function __unsupportedFamily(name) {
   return new Proxy(
@@ -1343,6 +1722,7 @@ const __host = {
   worktreeProjects: new Map(),
   actions: [],
   nextRegistrationId: 1,
+  busStreams: new Set(),
 };
 
 // Mirror the current-plugin index set by plugin_rpc so registrations are
@@ -1351,6 +1731,164 @@ const __baseSetCurrentPlugin = globalThis.__opencode_set_current_plugin;
 globalThis.__opencode_set_current_plugin = (index) => {
   globalThis.__hostCurrentPluginIndex = Number(index);
   if (typeof __baseSetCurrentPlugin === "function") __baseSetCurrentPlugin(index);
+};
+
+function __eventTypeKnown(type) {
+  if (type.startsWith("rpc.")) return true;
+  const known = globalThis.__opencode_known_event_types;
+  if (!Array.isArray(known)) return true;
+  return known.includes(type);
+}
+
+function __eventTypesMatch(filter, eventType) {
+  if (!filter) return true;
+  for (const wanted of filter) {
+    if (wanted === eventType) return true;
+    if (wanted.endsWith(".*") && eventType.startsWith(wanted.slice(0, -1))) return true;
+  }
+  return false;
+}
+
+function __makeBusEventStream(pluginIndex, pluginId, requestedTypes) {
+  let filter = null;
+  let dead = false;
+  if (requestedTypes !== null) {
+    const known = [];
+    const unknown = [];
+    for (const type of requestedTypes) {
+      if (__eventTypeKnown(type)) known.push(type);
+      else unknown.push(type);
+    }
+    if (unknown.length) {
+      __hostLog("warn", ["ignoring unknown event types", { pluginID: pluginId, types: unknown }]);
+    }
+    if (known.length === 0) dead = true;
+    filter = known;
+  }
+  const queue = [];
+  const waiters = [];
+  let done = false;
+  let started = false;
+  let subId = null;
+  let entry = null;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    queue.length = 0;
+    if (entry) {
+      __host.busStreams.delete(entry);
+      entry = null;
+    }
+    if (subId !== null && typeof globalThis.__opencode_event_unregister === "function") {
+      try {
+        globalThis.__opencode_event_unregister(subId);
+      } catch (_) {}
+    }
+    subId = null;
+    while (waiters.length) {
+      const resolve = waiters.shift();
+      resolve({ value: undefined, done: true });
+    }
+  };
+  const start = () => {
+    if (started || done) return;
+    started = true;
+    if (dead) return;
+    if (typeof globalThis.__opencode_event_register === "function") {
+      try {
+        subId = Number(
+          globalThis.__opencode_event_register(filter === null ? "" : JSON.stringify(filter)),
+        );
+      } catch (_) {
+        subId = null;
+      }
+    }
+    entry = {
+      owner: pluginIndex,
+      filter,
+      finish,
+      deliver(event) {
+        if (done) return;
+        if (waiters.length) {
+          const resolve = waiters.shift();
+          resolve({ value: event, done: false });
+          return;
+        }
+        if (queue.length >= __MAX_PLUGIN_EVENT_QUEUE) {
+          queue.shift();
+        }
+        queue.push(event);
+      },
+    };
+    __host.busStreams.add(entry);
+  };
+  const iterator = {
+    next() {
+      start();
+      if (done) return Promise.resolve({ value: undefined, done: true });
+      if (queue.length) return Promise.resolve({ value: queue.shift(), done: false });
+      return new Promise((resolve) => waiters.push(resolve));
+    },
+    return() {
+      finish();
+      return Promise.resolve({ value: undefined, done: true });
+    },
+    [Symbol.asyncIterator]() {
+      return this;
+    },
+  };
+  const stream = {
+    __opencode_stream: true,
+    [Symbol.asyncIterator]() {
+      return iterator;
+    },
+    pipe(...fns) {
+      let cur = this;
+      for (const fn of fns) {
+        if (typeof fn !== "function") throw new Error("Stream.pipe expects functions");
+        cur = fn(cur);
+      }
+      return cur;
+    },
+  };
+  return stream;
+}
+
+const __MAX_PLUGIN_EVENT_QUEUE = 1024;
+
+function __makeEventDomain(pluginIndex, pluginId) {
+  const subscribe = (options) => {
+    let requested = null;
+    if (options && Object.prototype.hasOwnProperty.call(options, "types")) {
+      const raw = options.types;
+      if (raw !== undefined && raw !== null) {
+        const list = Array.isArray(raw) ? raw : [raw];
+        requested = list.map(String).filter((type) => type.length > 0);
+        if (requested.length === 0) requested = null;
+      }
+    }
+    return __makeBusEventStream(pluginIndex, pluginId, requested);
+  };
+  subscribe.__opencode_hybrid = true;
+  return { subscribe };
+}
+
+globalThis.__opencode_deliver_bus_event = (eventText) => {
+  let event;
+  try {
+    event = JSON.parse(String(eventText));
+  } catch (_) {
+    return;
+  }
+  if (!event || typeof event !== "object" || typeof event.type !== "string") return;
+  for (const entry of Array.from(__host.busStreams)) {
+    if (!__eventTypesMatch(entry.filter, event.type)) continue;
+    try {
+      entry.deliver(event);
+    } catch (error) {
+      __hostLog("error", ["event subscriber failed", error]);
+    }
+  }
 };
 
 function __normalizeName(name) {
@@ -1929,15 +2467,46 @@ function __sessionUnavailable(method) {
   return __withThen(__effectDie(error));
 }
 
+function __sessionHostCall(op, payload) {
+  if (typeof globalThis.__opencode_session !== "function") {
+    throw new Error("session." + op + " is not available on this host");
+  }
+  const raw = globalThis.__opencode_session(String(op), JSON.stringify(payload || {}));
+  let parsed;
+  try {
+    parsed = JSON.parse(String(raw));
+  } catch (error) {
+    throw new Error("session." + op + " returned an invalid response: " + __hostErrMsg(error));
+  }
+  if (parsed && typeof parsed === "object" && parsed.error !== undefined) {
+    throw new Error(String(parsed.error));
+  }
+  return parsed && typeof parsed === "object" ? parsed.value : undefined;
+}
+
 function __makeSessionDomain(pluginIndex, locationDirectory) {
-  const supportedHooks = new Set(["prompt", "context", "generate", "compaction", "title", "retry"]);
+  const supportedHooks = new Set([
+    "prompt",
+    "context",
+    "generate",
+    "compaction",
+    "title",
+    "retry",
+    "experimental.step",
+    "experimental.idle",
+    "experimental.model.resolve",
+  ]);
   const session = {
     async hook(name, callback, options) {
       if (!supportedHooks.has(String(name))) throw new Error("unsupported session hook in plugin host slice: " + String(name));
       return __registerHook("session", pluginIndex, name, callback, options);
     },
-    async list() {
-      return { location: { directory: locationDirectory }, data: [] };
+    async list(input) {
+      try {
+        return __sessionHostCall("list", input || {}) || { location: { directory: locationDirectory }, data: [] };
+      } catch (_) {
+        return { location: { directory: locationDirectory }, data: [] };
+      }
     },
     prompt(input) {
       const eff = __effect(() => {
@@ -1946,47 +2515,47 @@ function __makeSessionDomain(pluginIndex, locationDirectory) {
       });
       return __withThen(eff);
     },
-    async create() {
-      throw new Error("session.create is not available in plugin host slice");
+    create(input) {
+      return __sessionHostCall("create", input || {});
     },
-    async get() {
-      throw new Error("session.get is not available in plugin host slice");
+    get(input) {
+      return __sessionHostCall("get", input || {});
     },
-    async remove() {
-      throw new Error("session.remove is not available in plugin host slice");
+    remove(input) {
+      return __sessionHostCall("remove", input || {});
     },
-    async command() {
-      throw new Error("session.command is not available in plugin host slice");
+    command(input) {
+      return __sessionHostCall("command", input || {});
     },
-    async interrupt() {
-      throw new Error("session.interrupt is not available in plugin host slice");
+    interrupt(input) {
+      return __sessionHostCall("interrupt", input || {});
     },
-    async synthetic() {
-      throw new Error("session.synthetic is not available in plugin host slice");
+    synthetic(input) {
+      return __sessionHostCall("synthetic", input || {});
     },
-    async switchAgent() {
-      throw new Error("session.switchAgent is not available in plugin host slice");
+    switchAgent(input) {
+      return __sessionHostCall("switchAgent", input || {});
     },
-    async switchModel() {
-      throw new Error("session.switchModel is not available in plugin host slice");
+    switchModel(input) {
+      return __sessionHostCall("switchModel", input || {});
     },
-    async update() {
-      throw new Error("session.update is not available in plugin host slice");
+    update(input) {
+      return __sessionHostCall("update", input || {});
     },
-    async move() {
-      throw new Error("session.move is not available in plugin host slice");
+    move(input) {
+      return __sessionHostCall("move", input || {});
     },
-    async generate() {
-      throw new Error("session.generate is not available in plugin host slice");
+    generate(input) {
+      return __sessionHostCall("generate", input || {});
     },
-    async compact() {
-      throw new Error("session.compact is not available in plugin host slice");
+    compact(input) {
+      return __sessionHostCall("compact", input || {});
     },
-    async context() {
-      throw new Error("session.context is not available in plugin host slice");
+    context(input) {
+      return __sessionHostCall("context", input || {});
     },
-    async wait() {
-      throw new Error("session.wait is not available in plugin host slice");
+    wait(input) {
+      return __sessionHostCall("wait", input || {});
     },
   };
   return session;
@@ -2130,23 +2699,55 @@ function __makeWorktreeDomain(pluginIndex) {
   };
 }
 
-function __makeStorageDomain() {
+function __storageHostCall(op, pluginId, key, value) {
+  if (typeof globalThis.__opencode_storage !== "function") return null;
+  try {
+    const raw = globalThis.__opencode_storage(
+      String(op),
+      String(pluginId || ""),
+      String(key === undefined ? "" : key),
+      value === undefined ? "" : JSON.stringify(value),
+    );
+    const parsed = JSON.parse(String(raw));
+    if (parsed && typeof parsed === "object" && parsed.error !== undefined) {
+      throw new Error(String(parsed.error));
+    }
+    return parsed;
+  } catch (error) {
+    if (globalThis.__opencode_storage_available === true) throw error;
+    return null;
+  }
+}
+
+function __makeStorageDomain(pluginId) {
+  const fallbackProject = () => __worktreeProject(__worktreePid(__worktreeBootMeta()));
   return {
     async get(key) {
-      const project = __worktreeProject(__worktreePid(__worktreeBootMeta()));
-      return project.storage.get(String(key));
+      const host = __storageHostCall("get", pluginId, key);
+      if (host) return host.found ? host.value : undefined;
+      return fallbackProject().storage.get(String(key));
     },
     async set(key, value) {
-      const project = __worktreeProject(__worktreePid(__worktreeBootMeta()));
-      project.storage.set(String(key), value);
+      const host = __storageHostCall("set", pluginId, key, value);
+      if (host) return;
+      fallbackProject().storage.set(String(key), value);
     },
     async remove(key) {
-      const project = __worktreeProject(__worktreePid(__worktreeBootMeta()));
-      project.storage.delete(String(key));
+      const host = __storageHostCall("remove", pluginId, key);
+      if (host) return;
+      fallbackProject().storage.delete(String(key));
     },
     async scan(input) {
-      const project = __worktreeProject(__worktreePid(__worktreeBootMeta()));
       const prefix = input && typeof input.prefix === "string" ? input.prefix : "";
+      const after = input && typeof input.after === "string" ? input.after : undefined;
+      const limit = input && typeof input.limit === "number" ? input.limit : undefined;
+      const host = __storageHostCall("scan", pluginId, JSON.stringify({ prefix, after, limit }));
+      if (host) {
+        const result = { entries: Array.isArray(host.entries) ? host.entries : [] };
+        if (host.next !== undefined && host.next !== null) result.next = host.next;
+        return result;
+      }
+      const project = fallbackProject();
       const entries = [];
       for (const [key, value] of project.storage.entries()) {
         if (key.startsWith(prefix)) entries.push({ key, value });
@@ -2282,7 +2883,7 @@ function __makeExperimentalDomain(pluginIndex, base) {
 }
 
 const __baseMakeCtx = globalThis.__opencode_make_ctx;
-globalThis.__opencode_make_ctx = (options, locationDirectory, version) => {
+globalThis.__opencode_make_ctx = (options, locationDirectory, version, pluginId) => {
   const base = __baseMakeCtx(options, locationDirectory, version);
   if (!base.options || typeof base.options !== "object" || Array.isArray(base.options)) base.options = {};
   const pluginIndex = __hostCurrentPlugin();
@@ -2290,7 +2891,8 @@ globalThis.__opencode_make_ctx = (options, locationDirectory, version) => {
   base.command = __hybridDomain(__makeCommandDomain(pluginIndex));
   base.permission = __hybridDomain(__makePermissionDomain(pluginIndex));
   base.session = __hybridDomain(__makeSessionDomain(pluginIndex, locationDirectory));
-  base.storage = __hybridDomain(__makeStorageDomain());
+  base.event = __makeEventDomain(pluginIndex, pluginId || "");
+  base.storage = __hybridDomain(__makeStorageDomain(pluginId || ""));
   base.worktree = __hybridDomain(__makeWorktreeDomain(pluginIndex));
   const boot = __worktreeBootMeta();
   if (boot && boot.location && typeof boot.location === "object") {
@@ -2319,6 +2921,9 @@ globalThis.__opencode_rollback_plugin = (index) => {
   __host.hooks = __host.hooks.filter((entry) => entry.plugin !== wanted);
   __host.artifactTransforms = __host.artifactTransforms.filter((entry) => entry.plugin !== wanted);
   __host.worktreeTransforms = __host.worktreeTransforms.filter((entry) => entry.plugin !== wanted);
+  for (const entry of Array.from(__host.busStreams)) {
+    if (entry.owner === wanted) entry.finish();
+  }
   __rebuildTools(false);
   __rebuildCommands(false);
   __rebuildArtifacts(false);

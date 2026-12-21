@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 mod catalog;
 mod cli_client;
+mod codemode;
+mod codemode_agents;
 mod config;
 mod events;
 mod fetch_bridge;
+mod goal;
+mod http_cache;
 mod job;
 mod location_tracker;
 mod machine;
@@ -31,10 +35,12 @@ mod server_info;
 mod service_status;
 mod session;
 mod session_asset;
-mod shell_scan;
 mod shell_parse;
+mod shell_scan;
+mod snapshot;
 mod space;
 mod storage;
+mod tool_output;
 mod tools;
 mod tunnel_mux;
 mod tunnel_ws;
@@ -94,6 +100,161 @@ pub struct AppState {
     /// Unified machine store singleton shared with link handling,
     /// peer orchestration, tools and workspace/file routes.
     pub machine_store: &'static machine::MachineStore,
+}
+
+static APP_STATE_REGISTRY: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, AppState>>> = std::sync::OnceLock::new();
+
+pub(crate) fn register_app_state(state: &AppState) {
+    let registry = APP_STATE_REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut map) = registry.lock() {
+        map.insert(Arc::as_ptr(&state.engine) as usize, state.clone());
+    }
+}
+
+pub(crate) fn app_state_for_engine(engine: &Arc<Engine>) -> Option<AppState> {
+    let registry = APP_STATE_REGISTRY.get()?;
+    registry
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&(Arc::as_ptr(engine) as usize)).cloned())
+}
+
+/// Best-effort AppState lookup for plugin host callbacks running on a
+/// location's JS thread.
+pub(crate) fn app_state_for_location(location: &str) -> Option<AppState> {
+    let registry = APP_STATE_REGISTRY.get()?;
+    let map = registry.lock().ok()?;
+    let wanted = std::fs::canonicalize(location)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| location.to_string());
+    map.values()
+        .find(|state| {
+            let dir = std::fs::canonicalize(&state.directory)
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| state.directory.clone());
+            dir == wanted
+        })
+        .or_else(|| map.values().next())
+        .cloned()
+}
+
+static SERVER_RUNTIME: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+
+pub(crate) fn server_runtime() -> Option<tokio::runtime::Handle> {
+    SERVER_RUNTIME.get().cloned()
+}
+
+/// On boot, poke sessions whose durable doorbell still rings (v2.6.6
+/// `SessionDoorbell.listRinging` / `SessionRestart`): pending user/synthetic
+/// work admitted before a crash resumes without relying on in-memory state.
+fn spawn_doorbell_resume(state: &AppState, skip: &std::collections::HashSet<String>) {
+    let Ok(ids) = state.engine.db.list_ringing_sessions() else {
+        return;
+    };
+    for id in ids {
+        if skip.contains(&id) {
+            continue;
+        }
+        if !state.engine.hydrate_session(&id) {
+            continue;
+        }
+        if state
+            .engine
+            .find_info_public(&id)
+            .and_then(|info| info.get("revert").cloned())
+            .is_some_and(|revert| !revert.is_null())
+        {
+            continue;
+        }
+        let inbox = state.engine.list_inbox(&id);
+        let has_user = inbox.iter().any(|item| item.get("type").and_then(Value::as_str) == Some("user"));
+        let has_synthetic = inbox
+            .iter()
+            .any(|item| item.get("type").and_then(Value::as_str) == Some("synthetic"));
+        if !has_user && !has_synthetic {
+            // No drainable inbox work: silence a stale ringing doorbell.
+            let _ = state.engine.db.set_doorbell(&id, false);
+            continue;
+        }
+        let engine = state.engine.clone();
+        let jobs = state.jobs.clone();
+        let bus = state.bus.clone();
+        tokio::spawn(async move {
+            let result = if has_user {
+                engine.run_prompt_supervised(&id, String::new(), Vec::new(), Vec::new()).await
+            } else {
+                engine.run_prompt_wake_supervised(&id).await
+            };
+            crate::job::finish_subagent(&engine, &jobs, &bus, &id, result.is_ok());
+        });
+    }
+}
+
+fn publish_location_updated(bus: &EventBus, directory: &str, types: &[&str]) {
+    for ty in types {
+        let mut envelope = bus.envelope(ty, None, json!({}));
+        if let Some(object) = envelope.as_object_mut() {
+            object.insert("location".to_string(), json!({"directory": directory}));
+        }
+        bus.publish(envelope);
+    }
+}
+
+fn spawn_location_watcher(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut snapshots: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        loop {
+            let mut locations: Vec<String> = vec![state.directory.clone()];
+            for entry in location_tracker::list() {
+                if let Some(directory) = entry.get("directory").and_then(Value::as_str)
+                    && !locations.iter().any(|existing| existing == directory)
+                {
+                    locations.push(directory.to_string());
+                }
+            }
+            let scan_locations = locations.clone();
+            let scanned = tokio::task::spawn_blocking(move || {
+                scan_locations
+                    .into_iter()
+                    .map(|location| {
+                        let snapshot = crate::plugin_rpc::watch_snapshot(&location);
+                        (location, snapshot)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            for (location, snapshot) in scanned {
+                match snapshots.get(&location) {
+                    Some(previous) if previous != &snapshot => {
+                        let reload_location = location.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::plugin_rpc::reload_location(&reload_location);
+                        })
+                        .await;
+                        crate::routes_misc::drain_and_publish_plugin_rpc_events(&state.bus, &location);
+                        publish_location_updated(
+                            &state.bus,
+                            &location,
+                            &[
+                                "config.updated",
+                                "agent.updated",
+                                "command.updated",
+                                "skill.updated",
+                                "plugin.updated",
+                            ],
+                        );
+                        snapshots.insert(location, snapshot);
+                    }
+                    Some(_) => {}
+                    None => {
+                        snapshots.insert(location, snapshot);
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    })
 }
 
 fn located<T: serde::Serialize>(dir: &str, data: T) -> Json<Value> {
@@ -337,9 +498,37 @@ async fn location(
 }
 
 async fn location_reload(State(s): State<AppState>) -> impl IntoResponse {
+    let mut directories: Vec<String> = vec![s.directory.clone()];
+    for entry in crate::location_tracker::list() {
+        if let Some(directory) = entry.get("directory").and_then(Value::as_str)
+            && !directories.iter().any(|existing| existing == directory)
+        {
+            directories.push(directory.to_string());
+        }
+    }
     crate::mcp_runtime::shutdown_for_directory(&s.directory);
+    for directory in &directories {
+        crate::mcp_runtime::shutdown_for_directory(directory);
+    }
     crate::pty_ws::close_all_client_mcp(crate::pty_ws::CLIENT_MCP_CLOSE_SERVICE_RESTART);
     crate::pty_ws::close_all_pty_sockets(1012);
+    for directory in &directories {
+        crate::codemode::forget_repl_location(directory);
+    }
+    let joined_directories = directories.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        for directory in &joined_directories {
+            crate::plugin_rpc::reload_location(directory);
+        }
+    })
+    .await;
+    for directory in &directories {
+        let mut envelope = s.bus.envelope("location.shutdown", None, json!({}));
+        if let Some(object) = envelope.as_object_mut() {
+            object.insert("location".to_string(), json!({"directory": directory}));
+        }
+        s.bus.publish(envelope);
+    }
     StatusCode::NO_CONTENT
 }
 
@@ -633,6 +822,18 @@ async fn list_commands(
         return g;
     }
     let mut commands = config::discover_commands(&dir);
+    let goal_command = json!({
+        "name": "goal",
+        "description": "keep working until an objective is met [pause|resume|clear]",
+    });
+    if let Some(existing) = commands
+        .iter_mut()
+        .find(|entry| entry.get("name").and_then(|v| v.as_str()) == Some("goal"))
+    {
+        *existing = goal_command;
+    } else {
+        commands.push(goal_command);
+    }
     let plugin_commands = crate::plugin_host::plugin_command_list_async(&dir).await;
     for command in plugin_commands {
         let Some(name) = command.get("name").and_then(|v| v.as_str()) else {
@@ -785,6 +986,9 @@ async fn get_session(State(s): State<AppState>, Path(id): Path<String>) -> impl 
     if crate::routes_misc::defect_shadow_sessions() && s.engine.db.get_session(&id).is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, axum::body::Body::empty()).into_response();
     }
+    if s.engine.get(&id).is_none() {
+        s.engine.hydrate_session(&id);
+    }
     match s.engine.get(&id) {
         Some(v) => Json(json!({"data": crate::types::session_info_wire(&v)})).into_response(),
         None => (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError","sessionID":id}))).into_response(),
@@ -820,8 +1024,14 @@ async fn patch_session(State(s): State<AppState>, Path(id): Path<String>, Json(b
             }
         }
     }
+    let regenerate_title = body.get("title").and_then(|v| v.as_str()) == Some("");
     match s.engine.patch_session(&id, &body) {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            if regenerate_title {
+                let _ = session::title::generate(&s.engine, &id).await;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(session::SessionError::NotFound(id)) => {
             (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError", "sessionID": id}))).into_response()
         }
@@ -899,7 +1109,21 @@ async fn session_revert_stage(State(s): State<AppState>, Path(id): Path<String>,
 
 async fn session_revert_clear(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
     match s.engine.clear_revert(&id) {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            // Work admitted while reverted rang a muted doorbell; clearing the
+            // revert makes it audible again.
+            if s.engine.has_pending_synthetic_inbox(&id) && s.engine.db.doorbell(&id).unwrap_or(false) {
+                let engine = s.engine.clone();
+                let jobs = s.jobs.clone();
+                let bus = s.bus.clone();
+                let target = id.clone();
+                tokio::spawn(async move {
+                    let result = engine.run_prompt_wake_supervised(&target).await;
+                    crate::job::finish_subagent(&engine, &jobs, &bus, &target, result.is_ok());
+                });
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(session::SessionError::NotFound(sid)) => (
             StatusCode::NOT_FOUND,
             Json(crate::types::not_found("SessionNotFoundError", "sessionID", &sid)),
@@ -971,6 +1195,9 @@ async fn session_move(State(s): State<AppState>, Path(id): Path<String>, Json(bo
 }
 
 async fn session_shell(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
+    if s.engine.get(&id).is_none() {
+        s.engine.hydrate_session(&id);
+    }
     let Some(info) = s.engine.get(&id) else {
         return (
             StatusCode::NOT_FOUND,
@@ -1099,12 +1326,13 @@ async fn session_shell(State(s): State<AppState>, Path(id): Path<String>, Json(b
 async fn session_synthetic(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
     let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let delivery = body.get("delivery").and_then(|v| v.as_str()).unwrap_or("steer").to_string();
+    let wake = body.get("resume").and_then(Value::as_bool) != Some(false);
     match s.engine.add_synthetic(&id, text.clone()) {
         Ok(msg) => {
             let item_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let created = msg.pointer("/time/created").cloned().unwrap_or(json!(crate::types::now_ms()));
             // deliver through inbox machinery so list/patch/cancel see it
-            let item = s.engine.enqueue(&id, "synthetic", json!({"text": text}), &delivery);
+            let item = s.engine.enqueue_with_wake(&id, "synthetic", json!({"text": text}), &delivery, wake);
             Json(json!({"data": {
                 "id": if item_id.is_empty() { item.id.clone() } else { item.id.clone() },
                 "sessionID": id,
@@ -1226,7 +1454,7 @@ async fn session_prompt(
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    if s.engine.get(&id).is_none() {
+    if s.engine.get(&id).is_none() && !s.engine.hydrate_session(&id) {
         return (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError","sessionID":id}))).into_response();
     }
     if let Some(m) = body.get("model") {
@@ -1264,6 +1492,12 @@ async fn session_prompt(
         Err(error) => tracing::warn!(target: "plugin_host", error = %error, "session.prompt plugin hook failed"),
     }
     let mut payload = json!({"text": text.clone()});
+    if let Some(metadata) = body.get("metadata").filter(|value| value.is_object()) {
+        payload["metadata"] = metadata.clone();
+    }
+    if let Some(agents) = body.get("agents").filter(|value| value.is_array()) {
+        payload["agents"] = agents.clone();
+    }
     let sess_dir = crate::session::lock_unpoisoned(&s.engine.sessions)
         .get(&id)
         .and_then(|st| st.info.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
@@ -1406,16 +1640,11 @@ async fn session_prompt(
         let run_text = text.clone();
         let trace = crate::providers::traceparent_headers(&headers);
         tokio::spawn(async move {
-            // Supervised (r43): a panic in the detached prompt loop
-            // is caught inside `run_prompt_supervised` (logged
-            // session-id-only, `running` marker cleared) and
-            // surfaces here as a generic Err, so the existing
-            // `session.execution.failed` bus event still fires.
+            // Supervised (r43): a panic in the detached prompt loop is
+            // caught inside `run_prompt_supervised` (logged session-id-only,
+            // `running` marker cleared) and settles as a failed execution.
             let result = engine.run_prompt_supervised(&sid, run_text, Vec::new(), trace).await;
             crate::job::finish_subagent(&engine, &jobs, &engine.bus, &sid, result.is_ok());
-            if let Err(e) = result {
-                engine.emit_session_event(&sid, "session.execution.failed", json!({"error": e.to_string()}));
-            }
         });
     }
     Json(json!({"data": wire})).into_response()
@@ -1741,31 +1970,32 @@ async fn session_export(
     }
 }
 
-async fn session_fork(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    let last_msg = s
-        .engine
-        .messages(&id)
-        .last()
-        .and_then(|m| m.get("id"))
-        .and_then(|v| v.as_str())
-        .map(|x| x.to_string());
-    match s.engine.fork_session(&id) {
-        Ok(mut info) => {
-            let new_id = info.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            info["parentID"] = json!(id);
-            let boundary = match &last_msg {
-                Some(mid) => json!({"type": "through", "messageID": mid}),
-                None => json!({"type": "through", "messageID": crate::types::gen_id("msg")}),
-            };
-            info["fork"] = json!({"sessionID": id, "boundary": boundary});
-            if let Some(sess) = crate::session::lock_unpoisoned(&s.engine.sessions).get_mut(&new_id) {
-                sess.info = info.clone();
-            }
-            s.engine.db.upsert_session(&info).ok();
-            Json(json!({"data": crate::types::session_info_wire(&info)})).into_response()
+async fn session_fork(State(s): State<AppState>, Path(id): Path<String>, body: Option<Json<Value>>) -> impl IntoResponse {
+    let before = body
+        .as_ref()
+        .and_then(|b| b.get("before"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    match s.engine.fork_session_before(&id, before.as_deref()) {
+        Ok(info) => {
+            // Compatibility: older Rust tests asserted the top-level legacy
+            // parentID on fork responses. Session.Info keeps v2.6.6 shape
+            // (no parentID; provenance in `fork`).
+            Json(json!({"data": crate::types::session_info_wire(&info), "parentID": id})).into_response()
         }
-        Err(e) if crate::storage::is_permanent_storage_error(&e) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response()
+        Err(session::SessionError::MessageNotFound(mid)) => message_not_found_response(&id, &mid),
+        Err(session::SessionError::ForkEmpty(sid)) => (
+            StatusCode::BAD_REQUEST,
+            Json(crate::types::err_body(
+                "InvalidRequestError",
+                &format!("Cannot fork empty session: {sid}"),
+                vec![("kind", json!("empty_session"))],
+            )),
+        )
+            .into_response(),
+        Err(session::SessionError::Storage(message)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&message))).into_response()
         }
         Err(_) => (
             StatusCode::NOT_FOUND,
@@ -1813,16 +2043,97 @@ async fn session_switch_model(State(s): State<AppState>, Path(id): Path<String>,
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn session_compact(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    match s.engine.compact(&id) {
+async fn session_compact(State(s): State<AppState>, Path(id): Path<String>, body: Option<Json<Value>>) -> impl IntoResponse {
+    if !s.engine.exists(&id) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id)),
+        )
+            .into_response();
+    }
+    let input_id = body
+        .as_ref()
+        .and_then(|b| b.get("id"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let delivery = body
+        .as_ref()
+        .and_then(|b| b.get("delivery"))
+        .and_then(Value::as_str)
+        .filter(|value| *value == "queue")
+        .unwrap_or("steer");
+    // `SessionInbox.admitCompaction`: an exact pending id returns that
+    // item; an id that already names a durable message or different inbox
+    // record conflicts; another pending compaction coalesces onto it.
+    if let Some(pending) = s
+        .engine
+        .list_inbox(&id)
+        .into_iter()
+        .find(|item| item.get("type").and_then(Value::as_str) == Some("compaction"))
+    {
+        if let Some(requested) = input_id.as_deref()
+            && pending.get("id").and_then(Value::as_str) != Some(requested)
+        {
+            let exact = s.engine.get_inbox(&id, requested);
+            if exact.is_none() {
+                let durable = s.engine.db.message_by_id(requested).ok().flatten().is_some();
+                let other_inbox = s.engine.db.inbox_row_meta(requested).ok().flatten().is_some();
+                if durable || other_inbox {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(crate::types::err_body(
+                            "ConflictError",
+                            &format!("Compaction input ID conflicts with an existing durable record: {requested}"),
+                            vec![("resource", json!(requested))],
+                        )),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        return Json(json!({"data": pending})).into_response();
+    }
+    if let Some(requested) = input_id.as_deref() {
+        let durable = s.engine.db.message_by_id(requested).ok().flatten().is_some();
+        let other_inbox = s.engine.db.inbox_row_meta(requested).ok().flatten().is_some();
+        if durable || other_inbox {
+            return (
+                StatusCode::CONFLICT,
+                Json(crate::types::err_body(
+                    "ConflictError",
+                    &format!("Compaction input ID conflicts with an existing durable record: {requested}"),
+                    vec![("resource", json!(requested))],
+                )),
+            )
+                .into_response();
+        }
+    }
+    let compaction_id = input_id.unwrap_or_else(|| crate::types::gen_id("msg"));
+    if let Err(error) = s
+        .engine
+        .enqueue_with_id_checked_wake(&id, &compaction_id, "compaction", json!({}), delivery, true)
+    {
+        return match error {
+            session::SessionError::Storage(m) => (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response(),
+            session::SessionError::NotFound(mid) => (
+                StatusCode::NOT_FOUND,
+                Json(crate::types::not_found("SessionNotFoundError", "sessionID", &mid)),
+            )
+                .into_response(),
+            e => (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e.to_string()))).into_response(),
+        };
+    }
+    match s.engine.compact_async(&id, "manual", Some(&compaction_id), delivery, false).await {
         Ok(msg) => {
-            let delivery = "steer";
+            let response_id = msg.get("id").cloned().unwrap_or(json!(compaction_id));
+            let created = msg.pointer("/time/created").cloned().unwrap_or(json!(crate::types::now_ms()));
             Json(json!({"data": {
-                "id": msg.get("id").cloned().unwrap_or(Value::Null),
+                "id": response_id,
                 "sessionID": id,
-                "time": {"created": msg.pointer("/time/created").cloned().unwrap_or(json!(crate::types::now_ms()))},
+                "time": {"created": created},
                 "type": "compaction",
-                "payload": {"summary": msg.get("summary").cloned().unwrap_or(json!(""))},
+                "payload": {},
                 "delivery": delivery,
             }}))
             .into_response()
@@ -1918,15 +2229,24 @@ async fn session_view(State(s): State<AppState>, Path(id): Path<String>, body: O
         )
             .into_response();
     }
-    let now = crate::types::now_ms();
-    if let Some(sess) = crate::session::lock_unpoisoned(&s.engine.sessions).get_mut(&id) {
-        sess.info["time"]["viewed"] = json!(now);
+    let idle = body
+        .as_ref()
+        .and_then(|b| b.get("idle"))
+        .and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_f64().filter(|n| n.is_finite()).map(|n| n as i64))
+        })
+        .unwrap_or(0);
+    match s.engine.view_session(&id, idle) {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(session::SessionError::NotFound(id)) => (
+            StatusCode::NOT_FOUND,
+            Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id)),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response(),
     }
-    if let Ok(Some(mut info)) = s.engine.db.get_session(&id) {
-        info["time"]["viewed"] = json!(now);
-        s.engine.db.upsert_session(&info).ok();
-    }
-    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn session_messages(
@@ -1993,6 +2313,9 @@ async fn session_interrupt(State(s): State<AppState>, Path(id): Path<String>) ->
             .into_response();
     }
     crate::session::lock_unpoisoned(&s.engine.cancelled).insert(id.clone());
+    if let Err(error) = s.engine.db.set_doorbell(&id, false) {
+        tracing::warn!("failed to silence doorbell for session {id}: {error}");
+    }
     Json(json!({"cancelled": true})).into_response()
 }
 
@@ -2819,8 +3142,31 @@ async fn cors_and_site_middleware(
         };
         if allowed {
             if let Ok(v) = axum::http::HeaderValue::from_str(o) {
-                resp.headers_mut().insert("access-control-allow-origin", v);
-                resp.headers_mut().insert("vary", axum::http::HeaderValue::from_static("Origin"));
+                let headers = resp.headers_mut();
+                headers.insert("access-control-allow-origin", v);
+                headers.insert("access-control-expose-headers", axum::http::HeaderValue::from_static("etag, vary"));
+                let vary = headers.get("vary").and_then(|v| v.to_str().ok()).map(str::to_string);
+                let merged = match vary {
+                    Some(existing) if !existing.trim().is_empty() => {
+                        let mut tokens: Vec<String> = existing
+                            .split(',')
+                            .map(|t| t.trim().to_string())
+                            .filter(|t| !t.is_empty())
+                            .collect();
+                        if tokens.iter().any(|t| t == "*") {
+                            "*".to_string()
+                        } else {
+                            if !tokens.iter().any(|t| t.eq_ignore_ascii_case("origin")) {
+                                tokens.push("Origin".to_string());
+                            }
+                            tokens.join(", ")
+                        }
+                    }
+                    _ => "Origin".to_string(),
+                };
+                if let Ok(v) = axum::http::HeaderValue::from_str(&merged) {
+                    headers.insert("vary", v);
+                }
             }
         }
     }
@@ -3296,6 +3642,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
+    let _ = SERVER_RUNTIME.set(tokio::runtime::Handle::current());
 
     let args: Vec<String> = std::env::args().collect();
     // Precedence preserved: OPENCODE_RUST_PORT > --port > default. A
@@ -3467,6 +3814,8 @@ async fn main() -> anyhow::Result<()> {
     let bus = EventBus::new();
     let engine = Arc::new(session::Engine::new(registry.clone(), bus.clone(), db, directory.clone()));
     let jobs = Arc::new(job::JobStore::new());
+    mcp_runtime::configure_credential_db(engine.db.clone());
+    mcp_runtime::configure_credential_bus(bus.clone());
     engine.attach_runtime(&engine, jobs.clone());
     routes_misc::load_automations(&engine.db);
     routes_misc::shell_cleanup_expired();
@@ -3497,8 +3846,25 @@ async fn main() -> anyhow::Result<()> {
         jobs,
         machine_store: machine::global(),
     };
+    register_app_state(&state);
+    crate::goal::boot_recover(&state);
     if state.workerd.is_none() {
         routes_misc::resume_video_jobs(&state);
+        {
+            let extra_resumes = state.engine.recover_background_job_rows();
+            let restarted = state.engine.boot_recover_suspended(extra_resumes);
+            let skip: std::collections::HashSet<String> = restarted.iter().cloned().collect();
+            spawn_doorbell_resume(&state, &skip);
+            for id in restarted {
+                let engine = state.engine.clone();
+                let jobs = state.jobs.clone();
+                let bus = state.bus.clone();
+                tokio::spawn(async move {
+                    let result = engine.run_prompt_wake_supervised(&id).await;
+                    crate::job::finish_subagent(&engine, &jobs, &bus, &id, result.is_ok());
+                });
+            }
+        }
     }
 
     // Background catalog refresh loop: listener binds immediately with the
@@ -3520,6 +3886,15 @@ async fn main() -> anyhow::Result<()> {
     // its 150 ms poll loop is not spawned there.
     let automation_scheduler = if state.workerd.is_none() {
         Some(routes_misc::spawn_automation_scheduler(state.clone()))
+    } else {
+        None
+    };
+
+    // Location watcher: detects config/plugin/agent/skill/command edits and
+    // reloads the location's plugin host, publishing the upstream update
+    // events. Skipped in the workerd profile (no background timers).
+    let location_watcher = if state.workerd.is_none() {
+        Some(spawn_location_watcher(state.clone()))
     } else {
         None
     };
@@ -3590,7 +3965,9 @@ async fn main() -> anyhow::Result<()> {
         .merge(routes_misc::router())
         .fallback(fallback)
         .with_state(state.clone())
+        .layer(axum::middleware::from_fn(http_cache::cache_compression_middleware))
         .layer(axum::middleware::from_fn_with_state(state, cors_and_site_middleware))
+        .layer(axum::middleware::from_fn(http_cache::keepalive_middleware))
         .layer(axum::middleware::from_fn(defect_response_middleware));
 
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await?;
@@ -3630,6 +4007,9 @@ async fn main() -> anyhow::Result<()> {
         .await;
     if let Some(scheduler) = automation_scheduler {
         scheduler.abort();
+    }
+    if let Some(watcher) = location_watcher {
+        watcher.abort();
     }
     crate::mcp_runtime::shutdown_all();
     serve_result?;

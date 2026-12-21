@@ -922,10 +922,7 @@ impl<'de> serde::de::Visitor<'de> for VoiceModelVisitor {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        let api = raw
-            .api
-            .and_then(|value| value.0)
-            .filter(|value| !value.is_empty());
+        let api = raw.api.and_then(|value| value.0).filter(|value| !value.is_empty());
         let speaks = raw
             .modalities
             .as_ref()
@@ -1547,9 +1544,7 @@ async fn fetch_live_catalog() -> anyhow::Result<(Vec<ModelInfo>, VoiceCatalog)> 
 
 async fn refresh_with_voices() -> (Vec<ModelInfo>, Option<VoiceCatalog>) {
     match fetch_live_catalog().await {
-        Ok((models, voices)) if !models.is_empty() => {
-            (models, (!voices.is_empty()).then_some(voices))
-        }
+        Ok((models, voices)) if !models.is_empty() => (models, (!voices.is_empty()).then_some(voices)),
         Ok(_) => (fallback_models(), None),
         Err(err) => {
             tracing::warn!("models.dev refresh failed ({err}); using fallback catalog");
@@ -3288,10 +3283,7 @@ mod voice_catalog_tests {
 
     fn temp_root(name: &str) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "opencode-rust-voice-catalog-test-{}-{name}-{n}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("opencode-rust-voice-catalog-test-{}-{name}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
     }
@@ -3339,11 +3331,7 @@ mod voice_catalog_tests {
                 .collect::<Vec<_>>(),
             [
                 ("gemini-3.8-live", "bidi-generate-content", "2026-09-15"),
-                (
-                    "gemini-3.8-live-extended-thinking",
-                    "bidi-generate-content",
-                    "2026-09-15"
-                ),
+                ("gemini-3.8-live-extended-thinking", "bidi-generate-content", "2026-09-15"),
                 ("gemini-4-live", "bidi-generate-content", "2026-12-02"),
                 ("gemini-3.1-flash-live-preview", "bidi-generate-content", "2026-03-26"),
             ]
@@ -3471,18 +3459,9 @@ mod voice_catalog_tests {
                 .collect::<Vec<_>>(),
             [("first-key-order", "alpha"), ("live", "live")]
         );
-        assert_eq!(
-            parsed.voices.get("xai").expect("xai voices")[0].id,
-            "grok"
-        );
-        assert_eq!(
-            parsed.voices.get("google").expect("google voices")[0].api,
-            "bidi-generate-content"
-        );
-        assert_eq!(
-            parsed.voices.get("opencode").expect("opencode voices")[0].id,
-            "hosted"
-        );
+        assert_eq!(parsed.voices.get("xai").expect("xai voices")[0].id, "grok");
+        assert_eq!(parsed.voices.get("google").expect("google voices")[0].api, "bidi-generate-content");
+        assert_eq!(parsed.voices.get("opencode").expect("opencode voices")[0].id, "hosted");
         assert!(!parsed.voices.contains_key("anthropic"));
     }
 

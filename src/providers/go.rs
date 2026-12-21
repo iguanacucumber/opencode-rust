@@ -1,6 +1,5 @@
 use crate::types::{
-    BoxStream, ChatMessage, ModelInfo, Provider, SpeechInput, StreamEvent, ToolDef, TranscriptionInput,
-    TranscriptionOutput,
+    BoxStream, ChatMessage, ModelInfo, Provider, SpeechInput, StreamEvent, ToolDef, TranscriptionInput, TranscriptionOutput,
 };
 use anyhow::Context;
 use serde_json::{Map, Value, json};
@@ -714,9 +713,7 @@ pub(crate) fn build_transcription_multipart_fields(
     };
     let mut body = Vec::new();
     body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-    body.extend_from_slice(
-        format!("Content-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\n").as_bytes(),
-    );
+    body.extend_from_slice(format!("Content-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\n").as_bytes());
     body.extend_from_slice(format!("Content-Type: {content_type}\r\n\r\n").as_bytes());
     body.extend_from_slice(audio);
     body.extend_from_slice(b"\r\n");
@@ -739,13 +736,7 @@ pub(crate) fn build_transcription_multipart_fields(
 #[must_use]
 #[allow(dead_code)]
 pub fn build_transcription_multipart(model: &str, file_name: &str, audio: &[u8], boundary: &str) -> Vec<u8> {
-    build_transcription_multipart_fields(
-        file_name,
-        "",
-        audio,
-        &[("model".to_string(), model.to_string())],
-        boundary,
-    )
+    build_transcription_multipart_fields(file_name, "", audio, &[("model".to_string(), model.to_string())], boundary)
 }
 
 /// Boundary for a hand-built multipart body: process id, wall-clock
@@ -1814,12 +1805,7 @@ impl GoResponsesCustomParser {
         }
     }
 
-    fn push_raw_suffix(
-        &mut self,
-        index: usize,
-        full: &str,
-        events: &mut Vec<anyhow::Result<StreamEvent>>,
-    ) {
+    fn push_raw_suffix(&mut self, index: usize, full: &str, events: &mut Vec<anyhow::Result<StreamEvent>>) {
         let state = self.calls.get_mut(&index).expect("call exists");
         let suffix = if let Some(suffix) = full.strip_prefix(state.raw_emitted.as_str()) {
             suffix.to_owned()
@@ -3769,10 +3755,7 @@ mod tests {
 
     #[test]
     fn go_responses_custom_parser_streams_json_argument_fragments() {
-        let mut parser = GoResponsesCustomParser::new(HashMap::from([(
-            "patch".to_string(),
-            "patchText".to_string(),
-        )]));
+        let mut parser = GoResponsesCustomParser::new(HashMap::from([("patch".to_string(), "patchText".to_string())]));
         let added = json!({
             "type": "response.output_item.added",
             "output_index": 0,
@@ -3809,9 +3792,7 @@ mod tests {
         let mut saw_done = false;
         for event in events {
             match event.expect("event parses") {
-                StreamEvent::ToolCallDelta {
-                    id, name, args_delta, ..
-                } => {
+                StreamEvent::ToolCallDelta { id, name, args_delta, .. } => {
                     if id.as_deref() == Some("call_1") && name.as_deref() == Some("patch") {
                         saw_id = true;
                     }

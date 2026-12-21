@@ -1987,9 +1987,11 @@ fn durable_ids(engine: &Engine, id: &str) -> Vec<String> {
 fn revert_stage_and_clear_round_trip() {
     let engine = engine_with_fixture();
     let staged = engine.stage_revert("ses_test", "msg_b").unwrap();
-    // Canonical Session.Revert shape: boundary + empty files (no filesystem
-    // snapshot capture in this slice).
-    assert_eq!(staged, serde_json::json!({"messageID": "msg_b", "files": []}));
+    // Canonical Session.Revert shape: boundary + empty files. Git-backed
+    // locations also record the original snapshot tree (optional upstream).
+    assert_eq!(staged["messageID"], "msg_b");
+    assert_eq!(staged["files"], serde_json::json!([]));
+    assert!(staged.get("snapshot").is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty())));
     assert_eq!(engine.get("ses_test").unwrap()["revert"], staged);
     let persisted = engine.db.get_session("ses_test").unwrap().unwrap();
     assert_eq!(persisted["revert"], staged);
@@ -2010,7 +2012,9 @@ fn revert_stage_and_clear_round_trip() {
 
     // Re-staging moves the boundary.
     let restaged = engine.stage_revert("ses_test", "msg_x").unwrap();
-    assert_eq!(restaged, serde_json::json!({"messageID": "msg_x", "files": []}));
+    assert_eq!(restaged["messageID"], "msg_x");
+    assert_eq!(restaged["files"], serde_json::json!([]));
+    assert!(restaged.get("snapshot").is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty())));
     assert_eq!(engine.get("ses_test").unwrap()["revert"], restaged);
 
     // Clear removes the key in memory and in the DB; messages stay.
@@ -2212,10 +2216,10 @@ fn revert_commit_errors_leave_state_untouched() {
         "err={err:?}"
     );
     assert_eq!(durable_ids(&engine, "ses_test").len(), 8);
-    assert_eq!(
-        engine.get("ses_test").unwrap()["revert"],
-        serde_json::json!({"messageID": "msg_b", "files": []})
-    );
+    let revert = engine.get("ses_test").unwrap()["revert"].clone();
+    assert_eq!(revert["messageID"], "msg_b");
+    assert_eq!(revert["files"], serde_json::json!([]));
+    assert!(revert.get("snapshot").is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty())));
 }
 
 /// Pending inbox items enqueued at/after the boundary are dropped by revert
@@ -2861,6 +2865,240 @@ impl Provider for PluginLoopProvider {
         };
         Box::pin(async move { Ok(Box::pin(futures_util::stream::iter(events.into_iter().map(Ok))) as BoxStream) })
     }
+}
+
+#[tokio::test]
+async fn codemode_execute_runs_nested_builtin_tools_and_input_blocks() {
+    let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
+    let root = std::env::temp_dir().join(format!("opencode-rust-session-codemode-{}-{}", std::process::id(), now_ms()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("opencode.json"), r#"{"experimental":{"full_codemode":true}}"#).unwrap();
+    let code = [
+        "// @input: note <<'END'",
+        "hello from input",
+        "END",
+        "const w = await tools.write({ path: \"out.txt\", content: inputs.note });",
+        "const rd = await tools.read({ path: \"out.txt\" });",
+        "const sh = await tools.bash({ command: \"echo shell-ok\" });",
+        "return { w, hasRead: rd.includes(\"hello from input\"), shell: sh.output };",
+    ]
+    .join("\n");
+    let provider = PluginLoopProvider {
+        responses: Arc::new(Mutex::new(vec![vec![
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                id: Some("call_exec".to_string()),
+                name: Some("execute".to_string()),
+                args_delta: serde_json::json!({"code": code}).to_string(),
+            },
+            StreamEvent::Done {
+                finish_reason: Some("tool-calls".to_string()),
+            },
+        ]])),
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let model: ModelInfo = serde_json::from_value(serde_json::json!({
+        "id": "mock", "modelID": "mock", "providerID": "mock", "type": "chat", "name": "Mock",
+        "settings": {}, "headers": {}, "capabilities": {}, "variants": []
+    }))
+    .unwrap();
+    let registry = Arc::new(Registry {
+        providers: vec![Arc::new(provider.clone())],
+        infos: Vec::new(),
+        models: std::sync::RwLock::new(vec![model]),
+    });
+    let engine = Arc::new(Engine::new(
+        registry,
+        EventBus::new(),
+        Arc::new(Db::in_memory().unwrap()),
+        root.display().to_string(),
+    ));
+    engine.attach_runtime(&engine, Arc::new(crate::job::JobStore::new()));
+    let info = engine
+        .create_session_with(CreateSessionInput {
+            location: Some(serde_json::json!({"directory": root.display().to_string()})),
+            model: Some(serde_json::json!({"providerID": "mock", "id": "mock"})),
+            permissions: Some(serde_json::json!([{"action":"*","resource":"*","effect":"allow"}])),
+            ..Default::default()
+        })
+        .unwrap();
+    let id = info["id"].as_str().unwrap().to_string();
+    engine.run_prompt(&id, "run code".to_string()).await.expect("prompt loop");
+    assert_eq!(std::fs::read_to_string(root.join("out.txt")).unwrap(), "hello from input");
+    let messages = engine.messages(&id);
+    let tool = messages
+        .iter()
+        .flat_map(|message| message.get("content").and_then(Value::as_array).cloned().unwrap_or_default())
+        .find(|part| part.get("name").and_then(Value::as_str) == Some("execute"))
+        .expect("execute tool part");
+    assert_eq!(tool.pointer("/state/status").and_then(Value::as_str), Some("completed"), "{tool}");
+    let text = tool.pointer("/state/content/0/text").and_then(Value::as_str).unwrap_or("");
+    assert!(text.contains("\"hasRead\":true"), "output: {text}");
+    assert!(text.contains("shell-ok"), "output: {text}");
+    let calls = tool
+        .pointer("/state/metadata/toolCalls")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let names: Vec<&str> = calls.iter().filter_map(|call| call.get("tool").and_then(Value::as_str)).collect();
+    assert_eq!(names, vec!["write", "read", "bash"], "calls: {calls:?}");
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.get("status").and_then(Value::as_str) == Some("completed"))
+    );
+    let first_request = provider.requests.lock().unwrap();
+    let tools = &first_request[0].1;
+    assert!(tools.iter().any(|tool| tool.name == "execute"), "execute offered: {tools:?}");
+    let execute_def = tools.iter().find(|tool| tool.name == "execute").unwrap();
+    assert_eq!(
+        execute_def.freeform.as_ref().and_then(|f| f.get("field")).and_then(Value::as_str),
+        Some("code")
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn codemode_repl_persists_across_restart_scopes_inputs_and_resets_on_mode_change() {
+    let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
+    let root = std::env::temp_dir().join(format!("opencode-rust-session-repl-{}-{}", std::process::id(), now_ms()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("opencode.json"),
+        r#"{"experimental":{"full_codemode":true,"codemode_repl":true,"codemode_agents":false}}"#,
+    )
+    .unwrap();
+    let execute_response = |code: &str| {
+        vec![
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                id: Some("call_exec".to_string()),
+                name: Some("execute".to_string()),
+                args_delta: serde_json::json!({"code": code}).to_string(),
+            },
+            StreamEvent::Done {
+                finish_reason: Some("tool-calls".to_string()),
+            },
+        ]
+    };
+    let done_response = || {
+        vec![
+            StreamEvent::TextDelta("done".to_string()),
+            StreamEvent::Done {
+                finish_reason: Some("stop".to_string()),
+            },
+        ]
+    };
+    let code1 = [
+        "// @input: note <<'END'",
+        "hello",
+        "END",
+        "const x = inputs.note; const f = () => x + '!'; return { x, f: f() };",
+    ]
+    .join("\n");
+    let responses = Arc::new(Mutex::new(vec![
+        execute_response(&code1),
+        done_response(),
+        execute_response("return [x, f(), typeof inputs];"),
+        done_response(),
+        execute_response("return [x, f()];"),
+        done_response(),
+        execute_response("return [typeof x, typeof f];"),
+        done_response(),
+    ]));
+    let provider = PluginLoopProvider {
+        responses,
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let model: ModelInfo = serde_json::from_value(serde_json::json!({
+        "id": "mock", "modelID": "mock", "providerID": "mock", "type": "chat", "name": "Mock",
+        "settings": {}, "headers": {}, "capabilities": {}, "variants": []
+    }))
+    .unwrap();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let make_engine = |provider: PluginLoopProvider, db: Arc<Db>| {
+        let registry = Arc::new(Registry {
+            providers: vec![Arc::new(provider)],
+            infos: Vec::new(),
+            models: std::sync::RwLock::new(vec![model.clone()]),
+        });
+        let engine = Arc::new(Engine::new(
+            registry,
+            EventBus::new(),
+            db,
+            root.display().to_string(),
+        ));
+        engine.attach_runtime(&engine, Arc::new(crate::job::JobStore::new()));
+        engine
+    };
+    let last_execute_value = |engine: &Engine, id: &str| -> Value {
+        let messages = engine.messages(id);
+        let text = messages
+            .iter()
+            .rev()
+            .flat_map(|message| message.get("content").and_then(Value::as_array).cloned().unwrap_or_default())
+            .find(|part| part.get("name").and_then(Value::as_str) == Some("execute"))
+            .and_then(|part| part.pointer("/state/content/0/text").and_then(Value::as_str).map(str::to_string))
+            .expect("execute text");
+        serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text))
+    };
+
+    let engine = make_engine(provider.clone(), Arc::clone(&db));
+    let info = engine
+        .create_session_with(CreateSessionInput {
+            location: Some(serde_json::json!({"directory": root.display().to_string()})),
+            model: Some(serde_json::json!({"providerID": "mock", "id": "mock"})),
+            title: Some("REPL".to_string()),
+            permissions: Some(serde_json::json!([{"action":"*","resource":"*","effect":"allow"}])),
+            ..Default::default()
+        })
+        .unwrap();
+    let id = info["id"].as_str().unwrap().to_string();
+    engine.run_prompt(&id, "one".to_string()).await.expect("prompt one");
+    assert_eq!(
+        last_execute_value(&engine, &id),
+        serde_json::json!({"x": "hello", "f": "hello!"})
+    );
+    engine.run_prompt(&id, "two".to_string()).await.expect("prompt two");
+    assert_eq!(
+        last_execute_value(&engine, &id),
+        serde_json::json!(["hello", "hello!", "undefined"]),
+        "inputs does not leak into the next cell"
+    );
+    drop(engine);
+
+    // Simulated process restart: warm interpreter gone, DB snapshot remains.
+    crate::codemode::forget_repl_session(&id);
+    let engine = make_engine(provider, Arc::clone(&db));
+    assert!(engine.hydrate_session(&id));
+    engine.run_prompt(&id, "three".to_string()).await.expect("prompt three");
+    assert_eq!(
+        last_execute_value(&engine, &id),
+        serde_json::json!(["hello", "hello!"]),
+        "bindings persist across restart"
+    );
+
+    // Mode change (codemode_agents flag) empties the REPL and emits the notice.
+    std::fs::write(
+        root.join("opencode.json"),
+        r#"{"experimental":{"full_codemode":true,"codemode_repl":true,"codemode_agents":true}}"#,
+    )
+    .unwrap();
+    engine.run_prompt(&id, "four".to_string()).await.expect("prompt four");
+    assert_eq!(
+        last_execute_value(&engine, &id),
+        serde_json::json!(["undefined", "undefined"])
+    );
+    assert!(
+        engine.messages(&id).iter().any(|message| {
+            message.get("type").and_then(Value::as_str) == Some("synthetic")
+                && message.pointer("/metadata/notice").and_then(Value::as_str) == Some("repl-reset")
+        }),
+        "missing empty-REPL notice: {:?}",
+        engine.messages(&id)
+    );
+    crate::codemode::forget_repl_session(&id);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]

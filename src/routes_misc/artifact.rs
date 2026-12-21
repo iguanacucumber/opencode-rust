@@ -3070,11 +3070,7 @@ pub(crate) async fn browser_tunnel(State(s): State<crate::AppState>, req: axum::
     // opencode.ai rules in `is_allowed_request_origin`).
     let origin_allowed = match header_str(req.headers(), "origin") {
         None => true,
-        Some(origin) => crate::is_allowed_request_origin_in(
-            &origin,
-            header_str(req.headers(), "host").as_deref(),
-            &s.directory,
-        ),
+        Some(origin) => crate::is_allowed_request_origin_in(&origin, header_str(req.headers(), "host").as_deref(), &s.directory),
     };
     if !origin_allowed {
         return err_status(
@@ -3313,8 +3309,30 @@ pub(crate) async fn job_list(
     Json(json!({"data": data})).into_response()
 }
 
-pub(crate) async fn job_cancel(State(s): State<crate::AppState>, Path(id): Path<String>) -> axum::response::Response {
-    if let Some(info) = s.jobs.cancel(&id) {
+pub(crate) async fn job_cancel(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+) -> axum::response::Response {
+    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
+    let quiet = match crate::query_one(&pairs, "quiet").as_deref() {
+        None => false,
+        Some("true") => true,
+        Some("false") => false,
+        Some(other) => {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body(
+                    "InvalidRequestError",
+                    &format!("quiet must be true or false: {other}"),
+                    vec![("field", json!("quiet"))],
+                ),
+            );
+        }
+    };
+    if quiet {
+        let _ = s.jobs.cancel_quiet(&id);
+    } else if let Some(info) = s.jobs.cancel(&id) {
         crate::job::publish_updated(&s.bus, &info);
     }
     StatusCode::NO_CONTENT.into_response()

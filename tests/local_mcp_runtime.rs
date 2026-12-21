@@ -591,7 +591,7 @@ fn body_tool_schema(body: &str, name: &str) -> Value {
 }
 
 fn create_session(port: u16) -> String {
-    let (status, body) = http_post(port, "/api/session", r#"{"model":{"id":"mock-1","providerID":"mock"}}"#);
+    let (status, body) = http_post(port, "/api/session", r#"{"model":{"id":"mock-1","providerID":"mock"},"title":"Test session"}"#);
     assert_eq!(status, 200, "POST /api/session body: {body}");
     let parsed: Value = serde_json::from_str(&body).expect("session JSON");
     parsed["data"]["id"].as_str().expect("session id").to_string()

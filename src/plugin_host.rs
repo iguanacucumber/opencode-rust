@@ -1817,7 +1817,7 @@ const Effect = globalThis.__opencode_effect;
 const Schema = globalThis.__opencode_schema;
 const Option = globalThis.__opencode_option;
 const unsupported = globalThis.__opencode_unsupported_family;
-const Stream = unsupported('Stream');
+const Stream = globalThis.__opencode_stream || unsupported('Stream');
 const Layer = unsupported('Layer');
 const Context = unsupported('Context');
 const Fiber = unsupported('Fiber');
@@ -3146,7 +3146,7 @@ export default Plugin.define({
       yield* ctx.tool.transform((editor) => {
         editor.add({ name: "should_not_exist", description: "never", input: {}, execute: () => Effect.succeed("x") });
       });
-      yield* Effect.forkScoped(Effect.void);
+      yield* Effect.retry(Effect.void);
     }),
 });
 "#;

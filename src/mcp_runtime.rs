@@ -41,7 +41,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{
-        Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak,
+        Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -128,6 +128,9 @@ struct RemoteServerConfig {
     url: String,
     headers: BTreeMap<String, String>,
     timeouts: McpTimeouts,
+    /// Whether an active OAuth credential can authenticate this server
+    /// (upstream `oauth !== false`).
+    oauth_enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +149,227 @@ impl ServerConfig {
 
     fn is_remote(&self) -> bool {
         matches!(self, Self::Remote(_))
+    }
+}
+
+static MCP_CREDENTIAL_DB: OnceLock<Arc<crate::storage::Db>> = OnceLock::new();
+static MCP_CREDENTIAL_BUS: OnceLock<crate::events::EventBus> = OnceLock::new();
+
+/// Attach the server database so MCP OAuth token refresh can persist rotated
+/// credentials and keep the process-wide active credential map current.
+pub fn configure_credential_db(db: Arc<crate::storage::Db>) {
+    let _ = MCP_CREDENTIAL_DB.set(db);
+}
+
+/// Attach the global event bus so OAuth credential removal publishes the
+/// same `credential.updated`/`credential.switched` events as the credential
+/// routes (upstream `Credential.remove`).
+pub fn configure_credential_bus(bus: crate::events::EventBus) {
+    let _ = MCP_CREDENTIAL_BUS.set(bus);
+}
+
+fn publish_credential_event(event_type: &str, integration_id: &str, credential_id: Option<&str>) {
+    let Some(bus) = MCP_CREDENTIAL_BUS.get() else {
+        return;
+    };
+    bus.publish(bus.envelope(
+        event_type,
+        None,
+        json!({
+            "integrationID": integration_id,
+            "credentialID": credential_id.map_or(Value::Null, |id| Value::String(id.to_owned())),
+        }),
+    ));
+}
+
+fn mcp_server_headers(config: &RemoteServerConfig) -> Vec<(String, String)> {
+    config.headers.iter().map(|(name, value)| (name.clone(), value.clone())).collect()
+}
+
+fn apply_mcp_bearer(headers: &mut reqwest::header::HeaderMap, token: Option<&str>) -> Result<(), String> {
+    let Some(token) = token.filter(|token| !token.is_empty()) else {
+        return Ok(());
+    };
+    if headers.contains_key(reqwest::header::AUTHORIZATION) {
+        return Ok(());
+    }
+    let value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| "MCP OAuth access token is not a valid header value".to_string())?;
+    headers.insert(reqwest::header::AUTHORIZATION, value);
+    Ok(())
+}
+
+/// Build the HTTP headers shared by remote MCP event/listen streams:
+/// configured headers, OAuth bearer (unless an Authorization header is
+/// configured), JSON content type, accept, optional protocol version and
+/// optional legacy session id.
+fn build_mcp_stream_headers(
+    server_name: &str,
+    config: &RemoteServerConfig,
+    bearer: Option<&str>,
+    accept: &'static str,
+    protocol_version: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<reqwest::header::HeaderMap, String> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (name, value) in &config.headers {
+        let Ok(name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) else {
+            return Err(format!("MCP server '{server_name}' has an invalid configured header name"));
+        };
+        let Ok(value) = reqwest::header::HeaderValue::from_str(value) else {
+            return Err(format!("MCP server '{server_name}' has an invalid configured header value"));
+        };
+        headers.insert(name, value);
+    }
+    apply_mcp_bearer(&mut headers, bearer)?;
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    headers.insert(reqwest::header::ACCEPT, reqwest::header::HeaderValue::from_static(accept));
+    if let Some(version) = protocol_version.filter(|version| !version.is_empty()) {
+        let Ok(value) = reqwest::header::HeaderValue::from_str(version) else {
+            return Err(format!("MCP server '{server_name}' negotiated an invalid protocol version header"));
+        };
+        headers.insert(reqwest::header::HeaderName::from_static("mcp-protocol-version"), value);
+    }
+    if let Some(session_id) = session_id.filter(|session| !session.is_empty()) {
+        let Ok(value) = reqwest::header::HeaderValue::from_str(session_id) else {
+            return Err(format!("MCP server '{server_name}' returned an invalid session id header"));
+        };
+        headers.insert(reqwest::header::HeaderName::from_static("mcp-session-id"), value);
+    }
+    Ok(headers)
+}
+
+fn persist_refreshed_mcp_credential(
+    credential_id: &str,
+    original_value: &Value,
+    tokens: &crate::oauth_flow::OAuthTokens,
+) -> Option<String> {
+    let Some(db) = MCP_CREDENTIAL_DB.get() else {
+        return Some(tokens.access.clone());
+    };
+    let mut value = original_value.clone();
+    value["access"] = Value::String(tokens.access.clone());
+    if !tokens.refresh.is_empty() {
+        value["refresh"] = Value::String(tokens.refresh.clone());
+    }
+    value["expires"] = json!(tokens.expires);
+    if !value.get("metadata").is_some_and(Value::is_object) {
+        value["metadata"] = json!({});
+    }
+    if let (Some(metadata), Some(extra)) = (
+        value.get_mut("metadata").and_then(Value::as_object_mut),
+        tokens.metadata.as_object(),
+    ) {
+        for (key, item) in extra {
+            metadata.entry(key.clone()).or_insert_with(|| item.clone());
+        }
+    }
+    if let Err(error) = db.update_credential_fields(credential_id, None, Some(&value)) {
+        tracing::warn!("failed to persist refreshed MCP OAuth credential {credential_id}: {error:#}");
+    }
+    if let Ok(entries) = db.list_credentials() {
+        crate::providers::apply_active_credentials(&entries);
+    }
+    Some(tokens.access.clone())
+}
+
+fn remove_mcp_credential(credential_id: &str) {
+    let Some(db) = MCP_CREDENTIAL_DB.get() else {
+        return;
+    };
+    let before = db.get_credential(credential_id).ok().flatten();
+    match db.delete_credential(credential_id) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            tracing::warn!("failed to remove rejected MCP OAuth credential {credential_id}: {error:#}");
+            return;
+        }
+    }
+    if let Ok(entries) = db.list_credentials() {
+        crate::providers::apply_active_credentials(&entries);
+    }
+    let Some(entry) = before else {
+        return;
+    };
+    let integration_id = entry.get("integrationID").and_then(Value::as_str).unwrap_or_default();
+    if integration_id.is_empty() {
+        return;
+    }
+    publish_credential_event("credential.updated", integration_id, Some(credential_id));
+    if entry.get("active").and_then(Value::as_bool) == Some(true) {
+        let replacement = db
+            .active_credential(integration_id)
+            .ok()
+            .flatten()
+            .and_then(|value| value.get("id").and_then(Value::as_str).map(str::to_owned));
+        publish_credential_event("credential.switched", integration_id, replacement.as_deref());
+    }
+}
+
+/// Resolve the active OAuth bearer token for a remote MCP server, refreshing
+/// within 30 seconds of expiry or after a server 401 when `force_refresh` is
+/// set. Mirrors upstream `McpOAuth.connectProvider` token handling.
+async fn resolve_mcp_oauth_token(server_name: &str, config: &RemoteServerConfig, force_refresh: bool) -> Option<String> {
+    if !config.oauth_enabled {
+        return None;
+    }
+    let integration_id = crate::routes_misc::mcp_integration_id(server_name, &config.url);
+    let entry = crate::providers::active_credential_entry(&integration_id)?;
+    let value = entry.get("value")?;
+    if value.get("type").and_then(Value::as_str) != Some("oauth") {
+        return None;
+    }
+    let credential_id = entry.get("id").and_then(Value::as_str)?;
+    let access = value
+        .get("access")
+        .and_then(Value::as_str)
+        .filter(|access| !access.is_empty())
+        .map(str::to_owned);
+    let refresh = value.get("refresh").and_then(Value::as_str).unwrap_or("");
+    let expires = value.get("expires").and_then(Value::as_i64).unwrap_or(0);
+    let now = crate::types::now_ms();
+    // Upstream only refreshes ahead of expiry when the login saved discovery
+    // state; otherwise the current token goes out and a 401 decides.
+    let has_discovery = value.pointer("/metadata/discovery").is_some_and(Value::is_object);
+    let needs_refresh = force_refresh || (has_discovery && expires <= now.saturating_add(30_000));
+    if !needs_refresh {
+        return access;
+    }
+    if refresh.is_empty() {
+        // Upstream `onUnauthorized`: without a refresh token the current
+        // credential stays and this attempt fails needing a new login.
+        return if force_refresh { None } else { access };
+    }
+    let headers = mcp_server_headers(config);
+    match crate::oauth_flow::refresh_mcp_credential(value, &config.url, &headers).await {
+        Ok(tokens) => persist_refreshed_mcp_credential(credential_id, value, &tokens),
+        Err(crate::oauth_flow::RefreshCredentialError::NoClient) => {
+            if force_refresh {
+                remove_mcp_credential(credential_id);
+                None
+            } else {
+                access
+            }
+        }
+        Err(crate::oauth_flow::RefreshCredentialError::Revoked) => {
+            if force_refresh {
+                remove_mcp_credential(credential_id);
+                None
+            } else {
+                access
+            }
+        }
+        Err(crate::oauth_flow::RefreshCredentialError::Unavailable) => {
+            if force_refresh {
+                None
+            } else {
+                access
+            }
+        }
     }
 }
 
@@ -905,31 +1129,6 @@ async fn remote_event_stream_loop(
     let fail = |message: String| {
         let _ = tx.send(McpEventStreamUpdate::StreamError(message));
     };
-    let mut headers = reqwest::header::HeaderMap::new();
-    for (name, value) in &config.headers {
-        let Ok(name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) else {
-            fail(format!("MCP server '{server_name}' has an invalid configured header name"));
-            return;
-        };
-        let Ok(value) = reqwest::header::HeaderValue::from_str(value) else {
-            fail(format!("MCP server '{server_name}' has an invalid configured header value"));
-            return;
-        };
-        headers.insert(name, value);
-    }
-    headers.insert(
-        reqwest::header::CONTENT_TYPE,
-        reqwest::header::HeaderValue::from_static("application/json"),
-    );
-    headers.insert(
-        reqwest::header::ACCEPT,
-        reqwest::header::HeaderValue::from_static("text/event-stream"),
-    );
-    if let Some(version) = protocol_version.as_deref().filter(|version| !version.is_empty()) {
-        if let Ok(value) = reqwest::header::HeaderValue::from_str(version) {
-            headers.insert(reqwest::header::HeaderName::from_static("mcp-protocol-version"), value);
-        }
-    }
     let client = match reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(10)).build() {
         Ok(client) => client,
         Err(error) => {
@@ -940,44 +1139,73 @@ async fn remote_event_stream_loop(
             return;
         }
     };
-    let request = client.post(&config.url).headers(headers).json(&body).send();
-    tokio::pin!(request);
     let started = Instant::now();
+    let mut bearer = resolve_mcp_oauth_token(&server_name, &config, false).await;
+    let mut retried_auth = false;
     let response = loop {
-        if cancel.load(Ordering::SeqCst) {
-            return;
-        }
-        let remaining = open_timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            let _ = tx.send(McpEventStreamUpdate::Rejected {
-                code: None,
-                message: format!(
-                    "MCP request events/stream to '{server_name}' timed out after {} ms",
-                    open_timeout.as_millis()
-                ),
-            });
-            return;
-        }
-        tokio::select! {
-            result = &mut request => break result,
-            () = tokio::time::sleep(remaining.min(Duration::from_millis(100))) => {}
+        let headers = match build_mcp_stream_headers(
+            &server_name,
+            &config,
+            bearer.as_deref(),
+            "text/event-stream",
+            protocol_version.as_deref(),
+            None,
+        ) {
+            Ok(headers) => headers,
+            Err(message) => {
+                fail(message);
+                return;
+            }
+        };
+        let request = client.post(&config.url).headers(headers).json(&body).send();
+        tokio::pin!(request);
+        let response = loop {
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            let remaining = open_timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                let _ = tx.send(McpEventStreamUpdate::Rejected {
+                    code: None,
+                    message: format!(
+                        "MCP request events/stream to '{server_name}' timed out after {} ms",
+                        open_timeout.as_millis()
+                    ),
+                });
+                return;
+            }
+            tokio::select! {
+                result = &mut request => break result,
+                () = tokio::time::sleep(remaining.min(Duration::from_millis(100))) => {}
+            }
+        };
+        match response {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                if matches!(status, 401 | 403) && bearer.is_some() && !retried_auth {
+                    retried_auth = true;
+                    if let Some(refreshed) = resolve_mcp_oauth_token(&server_name, &config, true).await {
+                        bearer = Some(refreshed);
+                        continue;
+                    }
+                }
+                break response;
+            }
+            Err(error) => {
+                let message = if error.is_connect() {
+                    format!("MCP server '{server_name}' connection failed while opening events/stream")
+                } else {
+                    format!(
+                        "MCP request events/stream to '{server_name}' failed: {}",
+                        sanitize_error_text(&error.without_url().to_string())
+                    )
+                };
+                let _ = tx.send(McpEventStreamUpdate::StreamError(message));
+                return;
+            }
         }
     };
-    let mut response = match response {
-        Ok(response) => response,
-        Err(error) => {
-            let message = if error.is_connect() {
-                format!("MCP server '{server_name}' connection failed while opening events/stream")
-            } else {
-                format!(
-                    "MCP request events/stream to '{server_name}' failed: {}",
-                    sanitize_error_text(&error.without_url().to_string())
-                )
-            };
-            let _ = tx.send(McpEventStreamUpdate::StreamError(message));
-            return;
-        }
-    };
+    let mut response = response;
     let status = response.status();
     if !status.is_success() {
         let bytes = read_bounded_body_async(&mut response, MAX_FRAME_BYTES).await.unwrap_or_default();
@@ -1130,40 +1358,6 @@ async fn remote_listen_stream_loop(
     let fail = |message: String| {
         queue.push(ListListenEvent::Failed(message));
     };
-    let mut headers = reqwest::header::HeaderMap::new();
-    for (name, value) in &config.headers {
-        let Ok(name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) else {
-            fail(format!("MCP server '{server_name}' has an invalid configured header name"));
-            return;
-        };
-        let Ok(value) = reqwest::header::HeaderValue::from_str(value) else {
-            fail(format!("MCP server '{server_name}' has an invalid configured header value"));
-            return;
-        };
-        headers.insert(name, value);
-    }
-    headers.insert(
-        reqwest::header::CONTENT_TYPE,
-        reqwest::header::HeaderValue::from_static("application/json"),
-    );
-    headers.insert(
-        reqwest::header::ACCEPT,
-        reqwest::header::HeaderValue::from_static("application/json, text/event-stream"),
-    );
-    if let Some(version) = protocol_version.as_deref().filter(|version| !version.is_empty()) {
-        let Ok(value) = reqwest::header::HeaderValue::from_str(version) else {
-            fail(format!("MCP server '{server_name}' negotiated an invalid protocol version header"));
-            return;
-        };
-        headers.insert(reqwest::header::HeaderName::from_static("mcp-protocol-version"), value);
-    }
-    if let Some(session_id) = session_id.as_deref().filter(|session| !session.is_empty()) {
-        let Ok(value) = reqwest::header::HeaderValue::from_str(session_id) else {
-            fail(format!("MCP server '{server_name}' returned an invalid session id header"));
-            return;
-        };
-        headers.insert(reqwest::header::HeaderName::from_static("mcp-session-id"), value);
-    }
     let client = match reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(10)).build() {
         Ok(client) => client,
         Err(error) => {
@@ -1174,44 +1368,73 @@ async fn remote_listen_stream_loop(
             return;
         }
     };
-    let request = client.post(&config.url).headers(headers).json(&body).send();
-    tokio::pin!(request);
     let started = Instant::now();
+    let mut bearer = resolve_mcp_oauth_token(&server_name, &config, false).await;
+    let mut retried_auth = false;
     let response = loop {
-        if cancel.load(Ordering::SeqCst) {
-            return;
-        }
-        let remaining = open_timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            queue.push(ListListenEvent::Failed(format!(
-                "MCP subscriptions/listen to '{server_name}' timed out after {} ms",
-                open_timeout.as_millis()
-            )));
-            return;
-        }
-        tokio::select! {
-            result = &mut request => break result,
-            () = tokio::time::sleep(remaining.min(LISTEN_POLL)) => {}
-        }
-    };
-    let mut response = match response {
-        Ok(response) => response,
-        Err(error) => {
+        let headers = match build_mcp_stream_headers(
+            &server_name,
+            &config,
+            bearer.as_deref(),
+            "application/json, text/event-stream",
+            protocol_version.as_deref(),
+            session_id.as_deref(),
+        ) {
+            Ok(headers) => headers,
+            Err(message) => {
+                fail(message);
+                return;
+            }
+        };
+        let request = client.post(&config.url).headers(headers).json(&body).send();
+        tokio::pin!(request);
+        let response = loop {
             if cancel.load(Ordering::SeqCst) {
                 return;
             }
-            let message = if error.is_connect() {
-                format!("MCP server '{server_name}' connection failed while opening subscriptions/listen")
-            } else {
-                format!(
-                    "MCP subscriptions/listen to '{server_name}' failed: {}",
-                    sanitize_error_text(&error.without_url().to_string())
-                )
-            };
-            queue.push(ListListenEvent::Failed(message));
-            return;
+            let remaining = open_timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                queue.push(ListListenEvent::Failed(format!(
+                    "MCP subscriptions/listen to '{server_name}' timed out after {} ms",
+                    open_timeout.as_millis()
+                )));
+                return;
+            }
+            tokio::select! {
+                result = &mut request => break result,
+                () = tokio::time::sleep(remaining.min(LISTEN_POLL)) => {}
+            }
+        };
+        match response {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                if matches!(status, 401 | 403) && bearer.is_some() && !retried_auth {
+                    retried_auth = true;
+                    if let Some(refreshed) = resolve_mcp_oauth_token(&server_name, &config, true).await {
+                        bearer = Some(refreshed);
+                        continue;
+                    }
+                }
+                break response;
+            }
+            Err(error) => {
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                let message = if error.is_connect() {
+                    format!("MCP server '{server_name}' connection failed while opening subscriptions/listen")
+                } else {
+                    format!(
+                        "MCP subscriptions/listen to '{server_name}' failed: {}",
+                        sanitize_error_text(&error.without_url().to_string())
+                    )
+                };
+                queue.push(ListListenEvent::Failed(message));
+                return;
+            }
         }
     };
+    let mut response = response;
     let status = response.status();
     if !status.is_success() {
         let bytes = read_bounded_body_async(&mut response, MAX_FRAME_BYTES).await.unwrap_or_default();
@@ -1681,6 +1904,7 @@ fn parse_remote_config(server: &Value, base_timeouts: &McpTimeouts) -> Result<Re
         url: raw_url.to_string(),
         headers,
         timeouts,
+        oauth_enabled: server.get("oauth").and_then(Value::as_bool) != Some(false),
     })
 }
 
@@ -2279,7 +2503,23 @@ impl ServerHandle {
                             };
                         }
                     };
-                    match tokio::time::timeout(
+                    let timeout_exchange = RemoteExchange {
+                        result: Err(RemoteFailure {
+                            message: format!(
+                                "MCP request {method_owned} to '{server_name}' timed out after {} ms",
+                                timeout.as_millis()
+                            ),
+                            dead: false,
+                        }),
+                        session_id: None,
+                        clear_session: false,
+                        tools_changed: false,
+                        resources_changed: false,
+                        prompts_changed: false,
+                        resource_updates: Vec::new(),
+                    };
+                    let bearer = resolve_mcp_oauth_token(&server_name, &config, false).await;
+                    let mut outcome = match tokio::time::timeout(
                         timeout,
                         remote_http_exchange(
                             &client,
@@ -2291,27 +2531,58 @@ impl ServerHandle {
                             &body,
                             id,
                             timeout,
+                            bearer.as_deref(),
                         ),
                     )
                     .await
                     {
                         Ok(outcome) => outcome,
-                        Err(_) => RemoteExchange {
-                            result: Err(RemoteFailure {
-                                message: format!(
-                                    "MCP request {method_owned} to '{server_name}' timed out after {} ms",
-                                    timeout.as_millis()
-                                ),
-                                dead: false,
-                            }),
-                            session_id: None,
-                            clear_session: false,
-                            tools_changed: false,
-                            resources_changed: false,
-                            prompts_changed: false,
-                            resource_updates: Vec::new(),
-                        },
+                        Err(_) => timeout_exchange,
+                    };
+                    let auth_failed = matches!(
+                        &outcome.result,
+                        Err(failure) if failure.message.contains("authentication failed")
+                    );
+                    if bearer.is_some()
+                        && auth_failed
+                        && let Some(refreshed) = resolve_mcp_oauth_token(&server_name, &config, true).await
+                    {
+                        outcome = match tokio::time::timeout(
+                            timeout,
+                            remote_http_exchange(
+                                &client,
+                                &config,
+                                &server_name,
+                                session_id.as_deref(),
+                                protocol_version.as_deref(),
+                                &method_owned,
+                                &body,
+                                id,
+                                timeout,
+                                Some(refreshed.as_str()),
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(outcome) => outcome,
+                            Err(_) => RemoteExchange {
+                                result: Err(RemoteFailure {
+                                    message: format!(
+                                        "MCP request {method_owned} to '{server_name}' timed out after {} ms",
+                                        timeout.as_millis()
+                                    ),
+                                    dead: false,
+                                }),
+                                session_id: None,
+                                clear_session: false,
+                                tools_changed: false,
+                                resources_changed: false,
+                                prompts_changed: false,
+                                resource_updates: Vec::new(),
+                            },
+                        };
                     }
+                    outcome
                 }),
                 Err(error) => RemoteExchange {
                     result: Err(RemoteFailure {
@@ -3529,6 +3800,7 @@ impl ServerHandle {
             return;
         }
         let Some(sender) = lock(&self.inner).pending.remove(&id) else {
+            tracing::debug!("{} unmatched MCP response", self.log_prefix());
             return;
         };
         let result = if let Some(error) = object.get("error").filter(|value| !value.is_null()) {
@@ -3948,6 +4220,7 @@ async fn read_bounded_body_async(response: &mut reqwest::Response, max_bytes: us
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn remote_http_exchange(
     client: &reqwest::Client,
     config: &RemoteServerConfig,
@@ -3958,6 +4231,7 @@ async fn remote_http_exchange(
     body: &Value,
     expected_id: Option<u64>,
     timeout: Duration,
+    bearer: Option<&str>,
 ) -> RemoteExchange {
     let fail = |message: String, dead: bool, clear_session: bool| RemoteExchange {
         result: Err(RemoteFailure { message, dead }),
@@ -3991,6 +4265,9 @@ async fn remote_http_exchange(
             }
         };
         headers.insert(name, value);
+    }
+    if let Err(message) = apply_mcp_bearer(&mut headers, bearer) {
+        return fail(message, true, false);
     }
     headers.insert(
         reqwest::header::CONTENT_TYPE,

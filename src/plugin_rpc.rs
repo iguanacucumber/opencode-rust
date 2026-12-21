@@ -44,7 +44,7 @@ use serde_json::{Value as JsonValue, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, mpsc},
+    sync::{Arc, Mutex, OnceLock, atomic::{AtomicU64, Ordering}, mpsc},
 };
 
 /// Outcome of one plugin RPC execution, mapped to HTTP by `routes_misc`
@@ -124,17 +124,39 @@ pub(crate) struct LoadedPlugin {
     /// entrypoint file for standalone file targets (upstream `Source.local.path`).
     pub(crate) source_path: PathBuf,
     pub(crate) options: JsonValue,
-    /// Resolved prebuilt CommonJS `./gui-experimental` bundle, when present.
-    pub(crate) gui_path: Option<PathBuf>,
+    /// Resolved Psychoscript `./gui-experimental` `plugin.toml` manifest, when present.
+    pub(crate) gui_manifest: Option<PathBuf>,
+}
+
+/// One local plugin target that failed to load or activate. Reported by
+/// `GET /api/plugin` with `state: {status: "failed", ...}` while healthy
+/// plugins stay active.
+#[derive(Clone, Debug)]
+pub(crate) struct FailedPlugin {
+    pub(crate) id: Option<String>,
+    pub(crate) source_path: PathBuf,
+    pub(crate) options: JsonValue,
+    pub(crate) error: String,
+    pub(crate) ref_id: Option<String>,
+}
+
+/// One source/asset file inside a Psychoscript GUI plugin folder.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GuiFile {
+    pub(crate) path: String,
+    pub(crate) content: String,
 }
 
 /// Result of reading an active plugin's GUI bundle (upstream `Plugin.gui`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum GuiBundleLookup {
     Found {
-        code: String,
+        directory: String,
+        manifest: String,
         revision: String,
         options: JsonValue,
+        files: Option<Vec<GuiFile>>,
+        files_error: Option<String>,
     },
     NotFound,
     ReadFailed(String),
@@ -152,6 +174,9 @@ enum Request {
         payload: JsonValue,
         reply: mpsc::Sender<Result<JsonValue, String>>,
     },
+    BusEvent {
+        event_json: String,
+    },
 }
 
 /// Process-wide per-location registry. Kept out of `AppState` (the slice
@@ -159,6 +184,9 @@ enum Request {
 /// process lifetime, matching upstream's never-evicted service (§6.2).
 struct LocationHandle {
     tx: Option<Mutex<mpsc::Sender<Request>>>,
+    /// Canonicalised location key (`location_key(location)`), used to scope
+    /// bus events with an explicit top-level `location`.
+    location_key: String,
     /// Meta mirror written by the JS thread through the
     /// `__opencode_rpc_meta` host callback: rpcID -> top-of-stack
     /// method names. Read by `dispatch` without entering JS.
@@ -170,6 +198,13 @@ struct LocationHandle {
     /// order. Written by the JS thread during initial load and read by the
     /// plugin inventory/GUI routes.
     plugins: Arc<Mutex<Vec<LoadedPlugin>>>,
+    /// Failed local plugin targets reported alongside active entries.
+    failures: Arc<Mutex<Vec<FailedPlugin>>>,
+    /// Active `ctx.event.subscribe` filters: subscription id -> event types
+    /// (`None` = all events). Used to avoid forwarding unrelated bus traffic
+    /// into the JS thread.
+    bus_subs: Arc<Mutex<HashMap<u64, Option<HashSet<String>>>>>,
+    next_bus_sub: Arc<AtomicU64>,
 }
 
 fn locations() -> &'static Mutex<HashMap<String, Arc<LocationHandle>>> {
@@ -201,14 +236,25 @@ fn ensure_loaded(location: &str) -> Arc<LocationHandle> {
     ensure_loaded_with_boot(location, None)
 }
 
+
 fn ensure_loaded_with_boot(location: &str, boot: Option<JsonValue>) -> Arc<LocationHandle> {
     let key = location_key(location);
-    let mut map = locations().lock().unwrap_or_else(|err| err.into_inner());
-    if let Some(handle) = map.get(&key) {
-        return Arc::clone(handle);
+    if let Some(handle) = locations()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return handle;
     }
     let targets = discover(location);
+    // Spawn outside the registry lock so a plugin setup that publishes a bus
+    // event cannot deadlock against a publisher acquiring the registry.
     let handle = spawn_location(location, targets, boot);
+    let mut map = locations().lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(existing) = map.get(&key) {
+        return Arc::clone(existing);
+    }
     map.insert(key, Arc::clone(&handle));
     handle
 }
@@ -218,11 +264,19 @@ fn ensure_loaded_with_boot(location: &str, boot: Option<JsonValue>) -> Arc<Locat
 /// same canonicalised registry key as [`dispatch`].
 fn ensure_loaded_with_targets(location: &str, targets: Vec<PluginTarget>) -> Arc<LocationHandle> {
     let key = location_key(location);
-    let mut map = locations().lock().unwrap_or_else(|err| err.into_inner());
-    if let Some(handle) = map.get(&key) {
-        return Arc::clone(handle);
+    if let Some(handle) = locations()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return handle;
     }
     let handle = spawn_location(location, targets, None);
+    let mut map = locations().lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(existing) = map.get(&key) {
+        return Arc::clone(existing);
+    }
     map.insert(key, Arc::clone(&handle));
     handle
 }
@@ -272,12 +326,20 @@ fn spawn_location(location: &str, targets: Vec<PluginTarget>, boot: Option<JsonV
     let meta = Arc::new(Mutex::new(HashMap::new()));
     let events = Arc::new(Mutex::new(VecDeque::new()));
     let plugins = Arc::new(Mutex::new(Vec::new()));
+    let failures = Arc::new(Mutex::new(Vec::new()));
+    let bus_subs = Arc::new(Mutex::new(HashMap::new()));
+    let next_bus_sub = Arc::new(AtomicU64::new(1));
+    let key = location_key(location);
     if targets.is_empty() {
         return Arc::new(LocationHandle {
             tx: None,
+            location_key: key,
             meta,
             events,
             plugins,
+            failures,
+            bus_subs,
+            next_bus_sub,
         });
     }
     let (tx, rx) = mpsc::channel::<Request>();
@@ -285,6 +347,9 @@ fn spawn_location(location: &str, targets: Vec<PluginTarget>, boot: Option<JsonV
     let thread_meta = Arc::clone(&meta);
     let thread_events = Arc::clone(&events);
     let thread_plugins = Arc::clone(&plugins);
+    let thread_failures = Arc::clone(&failures);
+    let thread_bus_subs = Arc::clone(&bus_subs);
+    let thread_next_sub = Arc::clone(&next_bus_sub);
     let thread_location = location.to_string();
     let thread_boot = boot;
     let spawned = std::thread::Builder::new().name("plugin-rpc".to_string()).spawn(move || {
@@ -294,6 +359,9 @@ fn spawn_location(location: &str, targets: Vec<PluginTarget>, boot: Option<JsonV
             thread_meta,
             thread_events,
             thread_plugins,
+            thread_failures,
+            thread_bus_subs,
+            thread_next_sub,
             thread_location,
             thread_boot,
             ready_tx,
@@ -305,18 +373,26 @@ fn spawn_location(location: &str, targets: Vec<PluginTarget>, boot: Option<JsonV
             let _ = ready_rx.recv();
             Arc::new(LocationHandle {
                 tx: Some(Mutex::new(tx)),
+                location_key: key,
                 meta,
                 events,
                 plugins,
+                failures,
+                bus_subs,
+                next_bus_sub,
             })
         }
         Err(error) => {
             tracing::error!(target: "plugin_rpc", location, error = %error, "failed to spawn plugin rpc thread");
             Arc::new(LocationHandle {
                 tx: None,
+                location_key: key,
                 meta,
                 events,
                 plugins,
+                failures,
+                bus_subs,
+                next_bus_sub,
             })
         }
     }
@@ -342,9 +418,253 @@ pub(crate) fn drain_events(location: &str) -> Vec<PluginEvent> {
     std::mem::take(&mut *queued).into_iter().collect()
 }
 
+/// Forward one published host bus event to loaded plugin locations whose
+/// plugins subscribed to this type through `ctx.event.subscribe`. Delivery is
+/// non-blocking (queued to each location's JS thread); location-scoped events
+/// only reach the matching location.
+pub(crate) fn publish_bus_event(event: &JsonValue) {
+    let Some(event_type) = event.get("type").and_then(JsonValue::as_str) else {
+        return;
+    };
+    if event_type == "server.connected" || event_type.starts_with("experimental.space.") {
+        return;
+    }
+    let event_location = event
+        .pointer("/location/directory")
+        .and_then(JsonValue::as_str)
+        .map(location_key);
+    let event_json = match serde_json::to_string(event) {
+        Ok(text) => text,
+        Err(_) => return,
+    };
+    let handles: Vec<Arc<LocationHandle>> = locations()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    for handle in handles {
+        if let Some(scope) = &event_location
+            && &handle.location_key != scope
+        {
+            continue;
+        }
+        let interested = {
+            let subs = handle.bus_subs.lock().unwrap_or_else(|err| err.into_inner());
+            subs.values().any(|types| match types {
+                None => true,
+                Some(types) => types.iter().any(|wanted| {
+                    wanted == event_type
+                        || wanted
+                            .strip_suffix(".*")
+                            .is_some_and(|prefix| event_type.starts_with(prefix))
+                }),
+            })
+        };
+        if !interested {
+            continue;
+        }
+        let Some(tx) = &handle.tx else {
+            continue;
+        };
+        let sender = tx.lock().unwrap_or_else(|err| err.into_inner());
+        let _ = sender.send(Request::BusEvent {
+            event_json: event_json.clone(),
+        });
+    }
+}
+
+fn deliver_bus_event(ctx: &Ctx<'_>, event_json: &str) {
+    let Ok(function) = ctx.globals().get::<_, Function>("__opencode_deliver_bus_event") else {
+        return;
+    };
+    if let Err(error) = function.call::<_, Value>((event_json.to_string(),)) {
+        tracing::warn!(target: "plugin_rpc", error = %err_message(ctx, &error), "plugin event delivery failed");
+        let _ = ctx.drain_jobs();
+        return;
+    }
+    if let Err(error) = ctx.drain_jobs() {
+        tracing::warn!(target: "plugin_rpc", error = ?error, "plugin event job failed");
+    }
+}
+
 /// Active local Promise plugins loaded for `location`, without spawning a JS
 /// thread or triggering discovery. Never-loaded locations yield an empty
 /// list; the route layer adds the built-in browser plugin.
+/// Paths whose content/mtime changes must trigger a plugin/config reload
+/// for `location`: config documents, the local `.opencode` tree and every
+/// discovered local plugin target root (including helper files).
+fn watched_plugin_roots(location: &str) -> Vec<PathBuf> {
+    let location_key = normalize_lexical(&absolutize_path(Path::new(location)));
+    let explicit_global = std::env::var("OPENCODE_RUST_GLOBAL_CONFIG_DIR")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(|value| normalize_lexical(&absolutize_path(Path::new(&value))));
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push = |path: PathBuf| {
+        let key = normalize_lexical(&absolutize_path(&path));
+        // Watch the location tree, its config-chain ancestors, and an
+        // explicitly configured global config dir. Heuristic (`/tmp`) global
+        // config discovery can resolve to another parallel test's temp dir
+        // between polls; ignoring those roots keeps the fingerprint stable.
+        let local = key.starts_with(&location_key)
+            || key
+                .parent()
+                .is_some_and(|parent| location_key.starts_with(parent));
+        let global = explicit_global
+            .as_ref()
+            .is_some_and(|global| key.starts_with(global));
+        if (local || global) && !roots.contains(&key) {
+            roots.push(key);
+        }
+    };
+    for target in discover(location) {
+        push(target.root);
+    }
+    let local_opencode = Path::new(location).join(".opencode");
+    if local_opencode.is_dir() {
+        push(local_opencode);
+    }
+    for entry in crate::config::config_documents(location) {
+        if entry.get("type").and_then(JsonValue::as_str) != Some("document") {
+            continue;
+        }
+        let Some(path) = entry.get("path").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        let path = Path::new(path);
+        push(path.to_path_buf());
+        if let Some(parent) = path.parent() {
+            let env_plugins = parent.join("plugins");
+            if env_plugins.is_dir() {
+                push(env_plugins);
+            }
+        }
+    }
+    roots
+}
+
+fn collect_watch_files(root: &Path, out: &mut Vec<(String, u128, u64)>, depth: usize) {
+    if out.len() >= 4000 || depth > 12 {
+        return;
+    }
+    let Ok(meta) = std::fs::metadata(root) else {
+        // Missing config/plugin file: record its absence so creation is noticed.
+        out.push((root.display().to_string(), 0, 0));
+        return;
+    };
+    if meta.is_file() {
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0);
+        out.push((root.display().to_string(), modified, meta.len()));
+        return;
+    }
+    if !meta.is_dir() {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = read.flatten().map(|entry| entry.path()).collect();
+    children.sort();
+    for child in children {
+        if out.len() >= 4000 {
+            break;
+        }
+        let name = child.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        if name == "node_modules" || name == "target" || name == ".git" {
+            continue;
+        }
+        collect_watch_files(&child, out, depth + 1);
+    }
+}
+
+/// Stable fingerprint of watched plugin/config/agent/skill inputs for a
+/// location. Polled by the background location watcher.
+pub(crate) fn watch_snapshot(location: &str) -> String {
+    let mut entries: Vec<(String, u128, u64)> = Vec::new();
+    for root in watched_plugin_roots(location) {
+        collect_watch_files(&root, &mut entries, 0);
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut material = String::new();
+    for (path, modified, len) in entries {
+        material.push_str(&format!("{path}\t{modified}\t{len}\n"));
+    }
+    material
+}
+
+/// Drop the location's JS engine/registrations and load the current plugin
+/// set from disk again (upstream location reload / plugin watcher). Returns
+/// true when a fresh load was attempted.
+pub(crate) fn reload_location(location: &str) -> bool {
+    let key = location_key(location);
+    if location.trim().is_empty() {
+        let mut map = locations().lock().unwrap_or_else(|err| err.into_inner());
+        map.remove(&key);
+        map.remove(location);
+        return false;
+    }
+    let previous = {
+        let map = locations().lock().unwrap_or_else(|err| err.into_inner());
+        map.get(&key).or_else(|| map.get(location)).cloned()
+    };
+    let targets = discover(location);
+    let candidate = spawn_location(location, targets, None);
+    let candidate_failures = candidate
+        .failures
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    // A reload attempt that fails to load/activate an already running target
+    // keeps the previous generation in place while reporting the new failure.
+    let keep_previous = previous.as_ref().is_some_and(|handle| {
+        if candidate_failures.is_empty() {
+            return false;
+        }
+        let active = handle.plugins.lock().unwrap_or_else(|err| err.into_inner());
+        active.iter().any(|plugin| {
+            candidate_failures
+                .iter()
+                .any(|failure| failure.source_path == plugin.source_path)
+        })
+    });
+    let chosen = if keep_previous {
+        let old = previous.expect("checked above");
+        *old.failures.lock().unwrap_or_else(|err| err.into_inner()) = candidate_failures;
+        old
+    } else {
+        candidate
+    };
+    let mut map = locations().lock().unwrap_or_else(|err| err.into_inner());
+    if location != key {
+        map.remove(location);
+    }
+    map.insert(key, chosen);
+    true
+}
+
+pub(crate) fn failed_plugins(location: &str) -> Vec<FailedPlugin> {
+    let handle = {
+        let map = locations().lock().unwrap_or_else(|err| err.into_inner());
+        let key = location_key(location);
+        map.get(&key).or_else(|| map.get(location)).cloned()
+    };
+    let Some(handle) = handle else {
+        return Vec::new();
+    };
+    let mut failures = handle.failures.lock().unwrap_or_else(|err| err.into_inner()).clone();
+    failures.sort_by(|a, b| {
+        a.id.cmp(&b.id)
+            .then_with(|| a.source_path.cmp(&b.source_path))
+    });
+    failures
+}
+
 pub(crate) fn loaded_plugins(location: &str) -> Vec<LoadedPlugin> {
     let handle = {
         let map = locations().lock().unwrap_or_else(|err| err.into_inner());
@@ -359,32 +679,257 @@ pub(crate) fn loaded_plugins(location: &str) -> Vec<LoadedPlugin> {
     plugins
 }
 
-/// Resolve and read an active plugin's prebuilt CommonJS `./gui-experimental`
-/// bundle for `location`. Only loaded plugins are considered; an unknown id
-/// or a plugin without a resolvable bundle is [`GuiBundleLookup::NotFound`].
-pub(crate) fn gui_bundle(location: &str, plugin_id: &str) -> GuiBundleLookup {
+/// Resolve and read an active plugin's Psychoscript `./gui-experimental`
+/// manifest for `location`, optionally including its folder files.
+pub(crate) fn gui_bundle(location: &str, plugin_id: &str, include_files: bool, client_revision: Option<&str>) -> GuiBundleLookup {
     let Some(plugin) = loaded_plugins(location).into_iter().find(|plugin| plugin.id == plugin_id) else {
         return GuiBundleLookup::NotFound;
     };
-    let Some(path) = plugin.gui_path.clone() else {
+    let Some(path) = plugin.gui_manifest.clone() else {
         return GuiBundleLookup::NotFound;
     };
-    match std::fs::read_to_string(&path) {
-        Ok(code) => {
-            let options = match &plugin.options {
-                JsonValue::Object(_) => plugin.options.clone(),
-                _ => json!({}),
-            };
-            let revision = gui_revision(&plugin, &options, &code);
-            GuiBundleLookup::Found { code, revision, options }
+    let manifest = match std::fs::canonicalize(&path) {
+        Ok(path) => path,
+        Err(error) => return GuiBundleLookup::ReadFailed(error.to_string()),
+    };
+    let content = match std::fs::read_to_string(&manifest) {
+        Ok(content) => content,
+        Err(error) => return GuiBundleLookup::ReadFailed(error.to_string()),
+    };
+    let directory = manifest.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    let options = match &plugin.options {
+        JsonValue::Object(_) => plugin.options.clone(),
+        _ => json!({}),
+    };
+    let revision = gui_revision(&plugin, &options, &content);
+    let base = GuiBundleLookup::Found {
+        directory: directory.display().to_string(),
+        manifest: manifest.display().to_string(),
+        revision: revision.clone(),
+        options,
+        files: None,
+        files_error: None,
+    };
+    if !include_files {
+        return base;
+    }
+    match read_gui_files(&directory) {
+        Err(error) => match base {
+            GuiBundleLookup::Found {
+                directory,
+                manifest,
+                revision,
+                options,
+                ..
+            } => GuiBundleLookup::Found {
+                directory,
+                manifest,
+                revision,
+                options,
+                files: None,
+                files_error: Some(error),
+            },
+            other => other,
+        },
+        Ok(files) => {
+            let mut material = String::from("[");
+            material.push_str(&serde_json::to_string(&revision).unwrap_or_default());
+            material.push(',');
+            material.push('[');
+            for (index, file) in files.iter().enumerate() {
+                if index > 0 {
+                    material.push(',');
+                }
+                material.push_str(&serde_json::to_string(&json!({"path": file.path, "content": file.content})).unwrap_or_default());
+            }
+            material.push_str("]]");
+            let files_revision = crate::storage::sha256_hex(material.as_bytes());
+            if client_revision.is_some_and(|value| value == files_revision) {
+                return match base {
+                    GuiBundleLookup::Found {
+                        directory,
+                        manifest,
+                        options,
+                        ..
+                    } => GuiBundleLookup::Found {
+                        directory,
+                        manifest,
+                        revision: files_revision,
+                        options,
+                        files: None,
+                        files_error: None,
+                    },
+                    other => other,
+                };
+            }
+            match base {
+                GuiBundleLookup::Found {
+                    directory,
+                    manifest,
+                    options,
+                    ..
+                } => GuiBundleLookup::Found {
+                    directory,
+                    manifest,
+                    revision: files_revision,
+                    options,
+                    files: Some(files),
+                    files_error: None,
+                },
+                other => other,
+            }
         }
-        Err(error) => GuiBundleLookup::ReadFailed(error.to_string()),
     }
 }
 
-fn gui_revision(plugin: &LoadedPlugin, options: &JsonValue, code: &str) -> String {
-    let material = json!([plugin.id, plugin.source_path.display().to_string(), options, code,]);
+fn gui_revision(plugin: &LoadedPlugin, options: &JsonValue, manifest_content: &str) -> String {
+    let material = json!([plugin.id, plugin.source_path.display().to_string(), options, manifest_content,]);
     crate::storage::sha256_hex(serde_json::to_string(&material).unwrap_or_default().as_bytes())
+}
+
+const MAX_GUI_WALK_DEPTH: usize = 16;
+const MAX_GUI_FILES: usize = 512;
+const MAX_GUI_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_GUI_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+fn is_kept_gui_file(rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let Some(name) = parts.last().copied() else {
+        return false;
+    };
+    if name.is_empty() {
+        return false;
+    }
+    let dirs = &parts[..parts.len() - 1];
+    if dirs
+        .iter()
+        .any(|dir| dir.starts_with('.') || *dir == "node_modules" || *dir == "target")
+    {
+        return false;
+    }
+    if dirs.first().copied() == Some("icons") && dirs.len() <= 3 && name.ends_with(".svg") {
+        return true;
+    }
+    if name == "plugin.toml" {
+        return true;
+    }
+    if name.ends_with(".d.ts") {
+        return false;
+    }
+    [".js", ".jsx", ".ts", ".tsx", ".json", ".html", ".css", ".wgsl"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+}
+
+fn read_gui_files(directory: &Path) -> Result<Vec<GuiFile>, String> {
+    let Ok(root) = std::fs::canonicalize(directory) else {
+        return Ok(Vec::new());
+    };
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    visited.insert(root.clone());
+    let mut out: Vec<GuiFile> = Vec::new();
+    let mut total_bytes: usize = 0;
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        depth: usize,
+        visited: &mut HashSet<PathBuf>,
+        out: &mut Vec<GuiFile>,
+        total_bytes: &mut usize,
+    ) -> Result<(), String> {
+        if depth >= MAX_GUI_WALK_DEPTH {
+            return Ok(());
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(_) => return Ok(()),
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let full = dir.join(&name);
+            let symlink = entry.file_type().is_ok_and(|ty| ty.is_symlink());
+            let resolved = if symlink {
+                match std::fs::canonicalize(&full) {
+                    Ok(path) if path.starts_with(root) => path,
+                    _ => continue,
+                }
+            } else {
+                full.clone()
+            };
+            let meta = if symlink {
+                match std::fs::metadata(&resolved) {
+                    Ok(meta) => meta,
+                    Err(_) => continue,
+                }
+            } else {
+                match entry.metadata() {
+                    Ok(meta) => meta,
+                    Err(_) => continue,
+                }
+            };
+            if meta.is_dir() {
+                if name.starts_with('.') || name == "node_modules" || name == "target" {
+                    continue;
+                }
+                let canon_dir = if symlink {
+                    resolved.clone()
+                } else {
+                    match std::fs::canonicalize(&full) {
+                        Ok(path) if path.starts_with(root) => path,
+                        _ => continue,
+                    }
+                };
+                if !visited.insert(canon_dir) {
+                    continue;
+                }
+                walk(root, &full, depth + 1, visited, out, total_bytes)?;
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(rel_path) = full.strip_prefix(root) else {
+                continue;
+            };
+            let rel = rel_path
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !is_kept_gui_file(&rel) {
+                continue;
+            }
+            if out.len() >= MAX_GUI_FILES {
+                return Err(format!("plugin folder exceeds {MAX_GUI_FILES} file limit"));
+            }
+            if meta.len() > MAX_GUI_FILE_BYTES {
+                return Err(format!("plugin file exceeds {} MiB limit", MAX_GUI_FILE_BYTES / (1024 * 1024)));
+            }
+            let bytes = match std::fs::read(&resolved) {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            };
+            if bytes.len() as u64 > MAX_GUI_FILE_BYTES {
+                return Err(format!("plugin file exceeds {} MiB limit", MAX_GUI_FILE_BYTES / (1024 * 1024)));
+            }
+            let Ok(content) = String::from_utf8(bytes.clone()) else {
+                continue;
+            };
+            let next_total = *total_bytes + bytes.len();
+            if next_total > MAX_GUI_TOTAL_BYTES {
+                return Err(format!(
+                    "plugin folder exceeds {} MiB total size limit",
+                    MAX_GUI_TOTAL_BYTES / (1024 * 1024)
+                ));
+            }
+            *total_bytes = next_total;
+            out.push(GuiFile { path: rel, content });
+        }
+        Ok(())
+    }
+    walk(&root, &root, 0, &mut visited, &mut out, &mut total_bytes)?;
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
 }
 
 /// Full dispatch for one non-browser RPC call: lookup (id, then method)
@@ -436,12 +981,16 @@ pub(crate) fn dispatch(location: &str, rpc_id: &str, method: &str, body: &[u8]) 
 // JS thread: engine ownership, prelude, plugin loading, call execution.
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn thread_main(
     rx: mpsc::Receiver<Request>,
     targets: Vec<PluginTarget>,
     meta: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     events: Arc<Mutex<VecDeque<PluginEvent>>>,
     plugins: Arc<Mutex<Vec<LoadedPlugin>>>,
+    failures: Arc<Mutex<Vec<FailedPlugin>>>,
+    bus_subs: Arc<Mutex<HashMap<u64, Option<HashSet<String>>>>>,
+    next_bus_sub: Arc<AtomicU64>,
     location: String,
     boot: Option<JsonValue>,
     ready: mpsc::Sender<()>,
@@ -465,7 +1014,7 @@ fn thread_main(
         }
     };
     context.with(|ctx| {
-        install_host_fns(&ctx, &meta, &events, &location);
+        install_host_fns(&ctx, &meta, &events, &bus_subs, &next_bus_sub, &location);
         if let Some(boot) = boot.as_ref() {
             match serde_json::to_string(boot) {
                 Ok(text) => {
@@ -491,7 +1040,7 @@ fn thread_main(
         }
         let mut seen_plugin_ids: HashSet<String> = HashSet::new();
         for (index, target) in targets.iter().enumerate() {
-            load_plugin(&ctx, target, index, &location, &mut seen_plugin_ids, &plugins);
+            load_plugin(&ctx, target, index, &location, &mut seen_plugin_ids, &plugins, &failures);
         }
         let _ = ready.send(());
         while let Ok(request) = rx.recv() {
@@ -507,6 +1056,11 @@ fn thread_main(
                     }))
                     .unwrap_or_else(|_| Err("plugin host engine panic".to_string()));
                     let _ = reply.send(result);
+                }
+                Request::BusEvent { event_json } => {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        deliver_bus_event(&ctx, &event_json);
+                    }));
                 }
             }
         }
@@ -547,6 +1101,8 @@ fn install_host_fns(
     ctx: &Ctx<'_>,
     meta: &Arc<Mutex<HashMap<String, HashSet<String>>>>,
     events: &Arc<Mutex<VecDeque<PluginEvent>>>,
+    bus_subs: &Arc<Mutex<HashMap<u64, Option<HashSet<String>>>>>,
+    next_bus_sub: &Arc<AtomicU64>,
     location: &str,
 ) {
     if let Ok(log_fn) = Function::new(ctx.clone(), rpc_host_log) {
@@ -611,6 +1167,417 @@ fn install_host_fns(
     }) {
         let _ = ctx.globals().set("__opencode_spawn", func);
     }
+    let storage_location = location.to_string();
+    if let Ok(func) = Function::new(
+        ctx.clone(),
+        move |op: String, plugin_id: String, key: String, value: String| -> String {
+            plugin_storage_host_op(&storage_location, &op, &plugin_id, &key, &value)
+        },
+    ) {
+        let _ = ctx.globals().set("__opencode_storage", func);
+    }
+    let session_location = location.to_string();
+    if let Ok(func) = Function::new(ctx.clone(), move |op: String, payload: String| -> String {
+        plugin_session_host_op(&session_location, &op, &payload)
+    }) {
+        let _ = ctx.globals().set("__opencode_session", func);
+    }
+    // Known server event types for `ctx.event.subscribe` validation/filtering.
+    let known_types = serde_json::to_string(crate::events::SUBSCRIBE_EVENT_TYPES).unwrap_or_else(|_| "[]".to_string());
+    let known_literal = serde_json::to_string(&known_types).unwrap_or_else(|_| "\"[]\"".to_string());
+    let _ = ctx.eval::<(), _>(format!("globalThis.__opencode_known_event_types = JSON.parse({known_literal});"));
+    // `ctx.storage` behaves as a real backing store when the server app state
+    // exists; standalone host fixtures keep the in-memory fallback.
+    let storage_available = crate::app_state_for_location(location).is_some();
+    let _ = ctx.globals().set("__opencode_storage_available", storage_available);
+    let subs_for_register = Arc::clone(bus_subs);
+    let counter_for_register = Arc::clone(next_bus_sub);
+    if let Ok(func) = Function::new(ctx.clone(), move |types_json: String| -> u64 {
+        let id = counter_for_register.fetch_add(1, Ordering::Relaxed);
+        let parsed: Option<HashSet<String>> = if types_json.trim().is_empty() {
+            None
+        } else {
+            serde_json::from_str::<Vec<String>>(&types_json)
+                .ok()
+                .map(|types| types.into_iter().collect())
+        };
+        subs_for_register.lock().unwrap_or_else(|err| err.into_inner()).insert(id, parsed);
+        id
+    }) {
+        let _ = ctx.globals().set("__opencode_event_register", func);
+    }
+    let subs_for_unregister = Arc::clone(bus_subs);
+    if let Ok(func) = Function::new(ctx.clone(), move |id: u64| {
+        subs_for_unregister.lock().unwrap_or_else(|err| err.into_inner()).remove(&id);
+    }) {
+        let _ = ctx.globals().set("__opencode_event_unregister", func);
+    }
+}
+
+fn plugin_storage_host_op(location: &str, op: &str, plugin_id: &str, key: &str, value_json: &str) -> String {
+    let unavailable = || json!({"error": "plugin storage is unavailable"}).to_string();
+    let Some(state) = crate::app_state_for_location(location) else {
+        return unavailable();
+    };
+    let namespace = crate::goal::storage_prefix(plugin_id);
+    match op {
+        "get" => {
+            let full = format!("{namespace}{key}");
+            match state.engine.db.get_kv(&full) {
+                Ok(Some(value)) => json!({"found": true, "value": value}).to_string(),
+                Ok(None) => json!({"found": false}).to_string(),
+                Err(error) => json!({"error": error.to_string()}).to_string(),
+            }
+        }
+        "set" => {
+            let value: JsonValue = match serde_json::from_str(value_json) {
+                Ok(value) => value,
+                Err(error) => return json!({"error": error.to_string()}).to_string(),
+            };
+            let full = format!("{namespace}{key}");
+            match state.engine.db.put_kv(&full, &value) {
+                Ok(()) => "{}".to_string(),
+                Err(error) => json!({"error": error.to_string()}).to_string(),
+            }
+        }
+        "remove" => {
+            let full = format!("{namespace}{key}");
+            match state.engine.db.delete_kv(&full) {
+                Ok(()) => "{}".to_string(),
+                Err(error) => json!({"error": error.to_string()}).to_string(),
+            }
+        }
+        "scan" => {
+            let options: JsonValue = serde_json::from_str(key).unwrap_or_else(|_| json!({}));
+            let prefix = options.get("prefix").and_then(JsonValue::as_str).unwrap_or("");
+            let after = options.get("after").and_then(JsonValue::as_str);
+            let limit = options.get("limit").and_then(JsonValue::as_u64).unwrap_or(100).clamp(1, 1000) as usize;
+            let full_prefix = format!("{namespace}{prefix}");
+            let entries = match state.engine.db.list_kv_prefix(&full_prefix) {
+                Ok(entries) => entries,
+                Err(error) => return json!({"error": error.to_string()}).to_string(),
+            };
+            let filtered: Vec<(String, JsonValue)> = entries
+                .into_iter()
+                .filter_map(|(full_key, value)| {
+                    let suffix = full_key.strip_prefix(&namespace)?.to_string();
+                    if after.is_some_and(|after| suffix.as_str() <= after) {
+                        return None;
+                    }
+                    Some((suffix, value))
+                })
+                .collect();
+            let has_more = filtered.len() > limit;
+            let page: Vec<JsonValue> = filtered
+                .into_iter()
+                .take(limit)
+                .map(|(key, value)| json!({"key": key, "value": value}))
+                .collect();
+            let mut out = json!({"entries": page});
+            if has_more {
+                if let Some(last) = out
+                    .get("entries")
+                    .and_then(JsonValue::as_array)
+                    .and_then(|entries| entries.last())
+                    .and_then(|entry| entry.get("key"))
+                    .cloned()
+                {
+                    out["next"] = last;
+                }
+            }
+            out.to_string()
+        }
+        _ => json!({"error": format!("unknown storage op: {op}")}).to_string(),
+    }
+}
+
+fn spawn_plugin_session_wake(state: &crate::AppState, session_id: String, text: Option<String>) {
+    let engine = state.engine.clone();
+    let jobs = state.jobs.clone();
+    let bus = state.bus.clone();
+    tokio::spawn(async move {
+        while engine.is_running(&session_id) && engine.exists(&session_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        if !engine.exists(&session_id) {
+            return;
+        }
+        let result = match text {
+            Some(text) => engine.run_prompt_supervised(&session_id, text, Vec::new(), Vec::new()).await,
+            None => engine.run_prompt_wake_supervised(&session_id).await,
+        };
+        crate::job::finish_subagent(&engine, &jobs, &bus, &session_id, result.is_ok());
+    });
+}
+
+fn plugin_session_host_op(location: &str, op: &str, payload_json: &str) -> String {
+    let payload: JsonValue = serde_json::from_str(payload_json).unwrap_or_else(|_| json!({}));
+    let Some(state) = crate::app_state_for_location(location) else {
+        return json!({"error": "session host is unavailable"}).to_string();
+    };
+    let Some(handle) = crate::server_runtime() else {
+        return json!({"error": "server runtime is unavailable"}).to_string();
+    };
+    let op_owned = op.to_string();
+    let result = handle.block_on(async move { plugin_session_op_async(state, &op_owned, payload).await });
+    match result {
+        Ok(value) => json!({"value": value}).to_string(),
+        Err(error) => json!({"error": error}).to_string(),
+    }
+}
+
+async fn plugin_session_op_async(state: crate::AppState, op: &str, payload: JsonValue) -> Result<JsonValue, String> {
+    let engine = state.engine.clone();
+    let session_id = payload.get("sessionID").and_then(JsonValue::as_str).unwrap_or("").to_string();
+    match op {
+        "get" => {
+            let info = engine
+                .find_info_public(&session_id)
+                .ok_or_else(|| format!("Session not found: {session_id}"))?;
+            Ok(crate::types::session_info_wire(&info))
+        }
+        "list" => {
+            let data: Vec<JsonValue> = engine
+                .list_filtered(crate::session::ParentFilter::Any, None)
+                .iter()
+                .map(crate::types::session_info_wire)
+                .collect();
+            Ok(json!({"location": {"directory": state.directory}, "data": data}))
+        }
+        "create" => {
+            let input = crate::session::CreateSessionInput {
+                parent_id: payload.get("parentID").and_then(JsonValue::as_str).map(str::to_string),
+                location: payload.get("location").cloned().filter(|value| !value.is_null()),
+                agent: payload.get("agent").and_then(JsonValue::as_str).map(str::to_string),
+                model: payload.get("model").cloned().filter(|value| !value.is_null()),
+                title: payload.get("title").and_then(JsonValue::as_str).map(str::to_string),
+                metadata: payload.get("metadata").cloned().filter(|value| !value.is_null()),
+                permissions: payload.get("permissions").cloned().filter(|value| !value.is_null()),
+            };
+            let explicit_id = payload
+                .get("id")
+                .and_then(JsonValue::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let info = engine
+                .create_session_with_id(explicit_id, input)
+                .map_err(|error| error.to_string())?;
+            if let Some(parent_id) = info.get("parentID").and_then(JsonValue::as_str).map(str::to_string) {
+                crate::job::start_subagent(&engine, &state.jobs, &state.bus, &parent_id, &info);
+            }
+            Ok(crate::types::session_info_wire(&info))
+        }
+        "remove" => {
+            engine.delete(&session_id).map_err(|error| error.to_string())?;
+            Ok(JsonValue::Null)
+        }
+        "switchAgent" => {
+            let agent = payload
+                .get("agent")
+                .or_else(|| payload.get("agentID"))
+                .cloned()
+                .ok_or_else(|| "agent is required".to_string())?;
+            engine.switch_agent(&session_id, agent).map_err(|error| error.to_string())?;
+            Ok(JsonValue::Null)
+        }
+        "switchModel" => {
+            let model = payload.get("model").cloned().ok_or_else(|| "model is required".to_string())?;
+            engine.switch_model(&session_id, model).map_err(|error| error.to_string())?;
+            Ok(JsonValue::Null)
+        }
+        "update" => {
+            let mut patch = serde_json::Map::new();
+            for key in ["title", "metadata", "permissions", "archived", "agent", "model"] {
+                if let Some(value) = payload.get(key) {
+                    patch.insert(key.to_string(), value.clone());
+                }
+            }
+            engine
+                .patch_session(&session_id, &JsonValue::Object(patch))
+                .map_err(|error| error.to_string())?;
+            Ok(JsonValue::Null)
+        }
+        "move" => {
+            let directory = payload
+                .get("directory")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "directory is required".to_string())?
+                .to_string();
+            engine.move_session(&session_id, directory).map_err(|error| error.to_string())?;
+            Ok(JsonValue::Null)
+        }
+        "synthetic" => {
+            if !engine.exists(&session_id) {
+                return Err(format!("Session not found: {session_id}"));
+            }
+            let text = payload.get("text").and_then(JsonValue::as_str).unwrap_or("").to_string();
+            let description = payload.get("description").and_then(JsonValue::as_str);
+            let metadata = payload.get("metadata").cloned();
+            let delivery = payload.get("delivery").and_then(JsonValue::as_str).unwrap_or("steer");
+            let resume = payload.get("resume").and_then(JsonValue::as_bool) != Some(false);
+            let explicit_id = payload.get("id").and_then(JsonValue::as_str).filter(|value| !value.is_empty());
+            let msg = engine
+                .add_synthetic_full(explicit_id, &session_id, text.clone(), description, metadata.clone())
+                .map_err(|error| error.to_string())?;
+            let msg_id = msg.get("id").and_then(JsonValue::as_str).unwrap_or("").to_string();
+            let mut inbox_payload = json!({"text": text});
+            if let Some(description) = description {
+                inbox_payload["description"] = json!(description);
+            }
+            if let Some(metadata) = metadata {
+                inbox_payload["metadata"] = metadata;
+            }
+            let item = engine
+                .enqueue_with_id_checked_wake(&session_id, &msg_id, "synthetic", inbox_payload, delivery, resume)
+                .map_err(|error| error.to_string())?;
+            let revert = engine
+                .find_info_public(&session_id)
+                .is_some_and(|info| info.get("revert").is_some_and(|revert| !revert.is_null()));
+            if resume && !revert {
+                spawn_plugin_session_wake(&state, session_id.clone(), None);
+            }
+            Ok(item.to_wire())
+        }
+        "prompt" => {
+            if !engine.exists(&session_id) {
+                return Err(format!("Session not found: {session_id}"));
+            }
+            let text = payload
+                .get("text")
+                .and_then(JsonValue::as_str)
+                .or_else(|| payload.pointer("/prompt/text").and_then(JsonValue::as_str))
+                .unwrap_or("")
+                .to_string();
+            let delivery = payload.get("delivery").and_then(JsonValue::as_str).unwrap_or("steer");
+            let resume = payload.get("resume").and_then(JsonValue::as_bool) != Some(false);
+            let message_id = payload
+                .get("id")
+                .and_then(JsonValue::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| crate::types::gen_id("msg"));
+            let mut inbox_payload = json!({"text": text});
+            if let Some(metadata) = payload.get("metadata").filter(|value| value.is_object()) {
+                inbox_payload["metadata"] = metadata.clone();
+            }
+            if let Some(agents) = payload.get("agents").filter(|value| value.is_array()) {
+                inbox_payload["agents"] = agents.clone();
+            }
+            if let Some(files) = payload.get("files").filter(|value| value.is_array()) {
+                inbox_payload["files"] = files.clone();
+            }
+            if let Some(skills) = payload.get("skills").and_then(JsonValue::as_array) {
+                let directory = engine
+                    .find_info_public(&session_id)
+                    .and_then(|info| info.pointer("/location/directory").and_then(JsonValue::as_str).map(str::to_string))
+                    .unwrap_or_else(|| state.directory.clone());
+                let mut resolved = Vec::new();
+                for skill in skills {
+                    let id = skill
+                        .get("id")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| "skills[].id is required".to_string())?;
+                    let arguments = skill.get("arguments").cloned();
+                    let loaded = crate::mcp_runtime::resolve_skill_blocking(&directory, id, arguments.as_ref())?
+                        .ok_or_else(|| format!("Skill not found: {id}"))?;
+                    resolved.push(json!({"id": loaded.id, "name": loaded.name, "text": loaded.text}));
+                }
+                inbox_payload["skills"] = JsonValue::Array(resolved);
+            }
+            let item = engine
+                .enqueue_with_id_checked(&session_id, &message_id, "user", inbox_payload, delivery)
+                .map_err(|error| error.to_string())?;
+            if resume {
+                crate::routes_misc::spawn_session_run(engine.clone(), state.jobs.clone(), session_id.clone(), text);
+            }
+            Ok(item.to_wire())
+        }
+        "compact" => {
+            if !engine.exists(&session_id) {
+                return Err(format!("Session not found: {session_id}"));
+            }
+            let delivery = payload
+                .get("delivery")
+                .and_then(JsonValue::as_str)
+                .filter(|value| *value == "queue")
+                .unwrap_or("steer");
+            let compaction_id = payload
+                .get("id")
+                .and_then(JsonValue::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| crate::types::gen_id("msg"));
+            engine
+                .enqueue_with_id_checked_wake(&session_id, &compaction_id, "compaction", json!({}), delivery, true)
+                .map_err(|error| error.to_string())?;
+            let created = engine
+                .compact_async(&session_id, "manual", Some(&compaction_id), delivery, false)
+                .await
+                .map_err(|error| error.to_string())?;
+            let created_at = created
+                .pointer("/time/created")
+                .cloned()
+                .unwrap_or_else(|| json!(crate::types::now_ms()));
+            Ok(json!({
+                "id": compaction_id,
+                "sessionID": session_id,
+                "time": {"created": created_at},
+                "type": "compaction",
+                "payload": {},
+                "delivery": delivery,
+            }))
+        }
+        "generate" => {
+            let prompt = payload.get("prompt").and_then(JsonValue::as_str).unwrap_or("").to_string();
+            let files = payload.get("files").and_then(JsonValue::as_array).cloned().unwrap_or_default();
+            let skills = payload.get("skills").and_then(JsonValue::as_array).cloned().unwrap_or_default();
+            let outcome = crate::session::generate::generate(&engine, &session_id, &prompt, &files, &skills, &[])
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            Ok(json!({"text": outcome.text, "tokens": outcome.tokens, "cost": outcome.cost}))
+        }
+        "context" => {
+            let messages: Vec<JsonValue> = engine
+                .context_messages(&session_id)
+                .iter()
+                .map(crate::types::message_wire)
+                .collect();
+            Ok(JsonValue::Array(messages))
+        }
+        "wait" => {
+            while engine.is_running(&session_id) && engine.exists(&session_id) {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Ok(JsonValue::Null)
+        }
+        "interrupt" => {
+            if !engine.exists(&session_id) {
+                return Err(format!("Session not found: {session_id}"));
+            }
+            crate::session::lock_unpoisoned(&engine.cancelled).insert(session_id.clone());
+            let _ = engine.db.set_doorbell(&session_id, false);
+            Ok(json!({"interrupted": true}))
+        }
+        "command" => {
+            let name = payload
+                .get("name")
+                .or_else(|| payload.get("command"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let text = payload
+                .get("text")
+                .and_then(JsonValue::as_str)
+                .or_else(|| payload.pointer("/prompt/text").and_then(JsonValue::as_str))
+                .unwrap_or("");
+            let delivery = payload.get("delivery").and_then(JsonValue::as_str).unwrap_or("steer");
+            if name == "goal" {
+                crate::goal::handle_command(&state, &session_id, &payload, text, delivery)?;
+                return Ok(JsonValue::Null);
+            }
+            Err(format!("Command not found: {name}"))
+        }
+        _ => Err(format!("unsupported session op: {op}")),
+    }
 }
 
 /// Extract a thrown value's message (probe pattern,
@@ -656,6 +1623,51 @@ fn set_current_plugin(ctx: &Ctx<'_>, index: i64) {
     let _ = ctx.eval::<(), _>(format!("globalThis.__opencode_set_current_plugin({index})"));
 }
 
+fn target_source_path(target: &PluginTarget) -> PathBuf {
+    let root = normalize_lexical(&absolutize_path(&target.root));
+    if target.is_directory {
+        root
+    } else {
+        normalize_lexical(&absolutize_path(&target.entrypoint))
+    }
+}
+
+fn record_failed_plugin(
+    failures: &Arc<Mutex<Vec<FailedPlugin>>>,
+    target: &PluginTarget,
+    id: Option<String>,
+    message: String,
+) {
+    let entrypoint = target.entrypoint.display().to_string();
+    let (error, ref_id) = plugin_failure_message(&message, &entrypoint);
+    failures.lock().unwrap_or_else(|err| err.into_inner()).push(FailedPlugin {
+        id,
+        source_path: target_source_path(target),
+        options: target.options.clone(),
+        error,
+        ref_id,
+    });
+}
+
+fn plugin_failure_message(message: &str, entrypoint: &str) -> (String, Option<String>) {
+    for domain in ["tool", "command", "artifact", "worktree"] {
+        let needle = format!("{domain}.transform failed");
+        if message.contains(&needle) {
+            let digest = crate::storage::sha256_hex(format!("{entrypoint}:{message}").as_bytes());
+            return (
+                format!("Plugin disabled after {domain}.transform failed. Check server logs for details."),
+                Some(format!("err_{}", &digest[..8])),
+            );
+        }
+    }
+    // Untrusted JS error messages beside Expected/TypeError keep their useful
+    // setup text (upstream reports setup failure causes); otherwise trim huge
+    // engine traces to the first line.
+    let trimmed = message.trim();
+    let text = if trimmed.len() > 2000 { trimmed[..2000].to_string() } else { trimmed.to_string() };
+    (text, None)
+}
+
 #[allow(clippy::too_many_lines)]
 fn load_plugin(
     ctx: &Ctx<'_>,
@@ -664,6 +1676,7 @@ fn load_plugin(
     location: &str,
     seen_plugin_ids: &mut HashSet<String>,
     plugins: &Arc<Mutex<Vec<LoadedPlugin>>>,
+    failures: &Arc<Mutex<Vec<FailedPlugin>>>,
 ) {
     let entrypoint = target.entrypoint.display().to_string();
     set_current_plugin(ctx, index as i64);
@@ -671,6 +1684,7 @@ fn load_plugin(
         Ok(source) => source,
         Err(error) => {
             tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %error, "plugin rpc: entrypoint read failed, plugin skipped");
+            record_failed_plugin(failures, target, None, format!("Plugin failed to load: {error}"));
             rollback_plugin(ctx, index);
             set_current_plugin(ctx, -1);
             return;
@@ -681,6 +1695,7 @@ fn load_plugin(
             Ok(transpiled) => transpiled,
             Err(error) => {
                 tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %error, "plugin rpc: typescript transpile failed, plugin skipped");
+                record_failed_plugin(failures, target, None, format!("Plugin failed to load: {error}"));
                 rollback_plugin(ctx, index);
                 set_current_plugin(ctx, -1);
                 return;
@@ -692,7 +1707,9 @@ fn load_plugin(
     let declared = match Module::declare(ctx.clone(), entrypoint.clone(), source) {
         Ok(module) => module,
         Err(error) => {
-            tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %err_message(ctx, &error), "plugin rpc: module parse failed, plugin skipped");
+            let message = err_message(ctx, &error);
+            tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %message, "plugin rpc: module parse failed, plugin skipped");
+            record_failed_plugin(failures, target, None, format!("Plugin failed to load: {message}"));
             rollback_plugin(ctx, index);
             set_current_plugin(ctx, -1);
             return;
@@ -701,14 +1718,18 @@ fn load_plugin(
     let (evaluated, promise) = match declared.eval() {
         Ok(pair) => pair,
         Err(error) => {
-            tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %err_message(ctx, &error), "plugin rpc: module eval failed, plugin skipped");
+            let message = err_message(ctx, &error);
+            tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %message, "plugin rpc: module eval failed, plugin skipped");
+            record_failed_plugin(failures, target, None, format!("Plugin failed to load: {message}"));
             rollback_plugin(ctx, index);
             set_current_plugin(ctx, -1);
             return;
         }
     };
     if let Err(error) = promise.finish::<()>() {
-        tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %err_message(ctx, &error), "plugin rpc: module eval failed, plugin skipped");
+        let message = err_message(ctx, &error);
+        tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %message, "plugin rpc: module eval failed, plugin skipped");
+        record_failed_plugin(failures, target, None, format!("Plugin failed to load: {message}"));
         rollback_plugin(ctx, index);
         set_current_plugin(ctx, -1);
         return;
@@ -725,7 +1746,9 @@ fn load_plugin(
     let namespace = match evaluated.namespace() {
         Ok(namespace) => namespace,
         Err(error) => {
-            tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %err_message(ctx, &error), "plugin rpc: wrong-shape module, plugin skipped");
+            let message = err_message(ctx, &error);
+            tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %message, "plugin rpc: wrong-shape module, plugin skipped");
+            record_failed_plugin(failures, target, None, format!("Plugin failed to load: {message}"));
             rollback_plugin(ctx, index);
             set_current_plugin(ctx, -1);
             return;
@@ -741,17 +1764,19 @@ fn load_plugin(
                 // Effect-flavour plugin: `{id, effect(ctx)}`.
                 object.get::<_, Value<'_>>("effect").ok().and_then(|value| value.into_function())
             });
+        let id: Option<String> = object.get::<_, String>("id").ok().filter(|value| !value.is_empty());
         if setup.is_none() {
             tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, "plugin rpc: module has no setup/effect export, plugin skipped");
+            record_failed_plugin(failures, target, id, "Plugin failed to load: module has no setup/effect export".to_string());
             rollback_plugin(ctx, index);
             set_current_plugin(ctx, -1);
             return;
         }
-        let id: Option<String> = object.get::<_, String>("id").ok().filter(|value| !value.is_empty());
         match id {
             Some(id) => (id, setup),
             None => {
                 tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, "plugin rpc: module setup without id, plugin skipped");
+                record_failed_plugin(failures, target, None, "Plugin failed to load: module setup without id".to_string());
                 rollback_plugin(ctx, index);
                 set_current_plugin(ctx, -1);
                 return;
@@ -765,12 +1790,24 @@ fn load_plugin(
     };
     let Some(setup_fn) = setup_fn else {
         tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, "plugin rpc: wrong-shape module (no setup export), plugin skipped");
+        record_failed_plugin(
+            failures,
+            target,
+            Some(plugin_id.clone()),
+            "Plugin failed to load: module has no setup export".to_string(),
+        );
         rollback_plugin(ctx, index);
         set_current_plugin(ctx, -1);
         return;
     };
     if seen_plugin_ids.contains(&plugin_id) {
         tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, id = %plugin_id, "plugin rpc: duplicate plugin id, plugin skipped");
+        record_failed_plugin(
+            failures,
+            target,
+            Some(plugin_id.clone()),
+            format!("Duplicate plugin ID: {plugin_id}"),
+        );
         rollback_plugin(ctx, index);
         set_current_plugin(ctx, -1);
         return;
@@ -779,6 +1816,7 @@ fn load_plugin(
         Ok(value) => value,
         Err(message) => {
             tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %message, "plugin rpc: options encode failed, plugin skipped");
+            record_failed_plugin(failures, target, Some(plugin_id.clone()), format!("Plugin failed to load: {message}"));
             rollback_plugin(ctx, index);
             set_current_plugin(ctx, -1);
             return;
@@ -788,16 +1826,20 @@ fn load_plugin(
     let make_ctx: Function<'_> = match ctx.globals().get("__opencode_make_ctx") {
         Ok(function) => function,
         Err(error) => {
-            tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %err_message(ctx, &error), "plugin rpc: ctx factory missing, plugin skipped");
+            let message = err_message(ctx, &error);
+            tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %message, "plugin rpc: ctx factory missing, plugin skipped");
+            record_failed_plugin(failures, target, Some(plugin_id.clone()), format!("Plugin failed to load: {message}"));
             rollback_plugin(ctx, index);
             set_current_plugin(ctx, -1);
             return;
         }
     };
-    let plugin_ctx: Value<'_> = match make_ctx.call((options_js, location.to_string(), version)) {
+    let plugin_ctx: Value<'_> = match make_ctx.call((options_js, location.to_string(), version, plugin_id.clone())) {
         Ok(value) => value,
         Err(error) => {
-            tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %err_message(ctx, &error), "plugin rpc: ctx creation failed, plugin skipped");
+            let message = err_message(ctx, &error);
+            tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %message, "plugin rpc: ctx creation failed, plugin skipped");
+            record_failed_plugin(failures, target, Some(plugin_id.clone()), format!("Plugin failed to load: {message}"));
             rollback_plugin(ctx, index);
             set_current_plugin(ctx, -1);
             return;
@@ -812,11 +1854,14 @@ fn load_plugin(
             }
             Err(message) => {
                 tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %message, "plugin rpc: setup rejected, plugin registrations rolled back");
+                record_failed_plugin(failures, target, Some(plugin_id.clone()), message);
                 rollback_plugin(ctx, index);
             }
         },
         Err(error) => {
-            tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %err_message(ctx, &error), "plugin rpc: setup threw, plugin registrations rolled back");
+            let message = err_message(ctx, &error);
+            tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %message, "plugin rpc: setup threw, plugin registrations rolled back");
+            record_failed_plugin(failures, target, Some(plugin_id.clone()), message);
             rollback_plugin(ctx, index);
         }
     }
@@ -838,22 +1883,22 @@ fn loaded_plugin_info(target: &PluginTarget, plugin_id: &str) -> LoadedPlugin {
     } else {
         normalize_lexical(&absolutize_path(&target.entrypoint))
     };
-    let gui_path = if target.is_directory { resolve_gui_bundle(&root) } else { None };
+    let gui_manifest = if target.is_directory { resolve_gui_manifest(&root) } else { None };
     LoadedPlugin {
         id: plugin_id.to_string(),
         source_path,
         options: target.options.clone(),
-        gui_path,
+        gui_manifest,
     }
 }
 
-/// Resolve the prebuilt CommonJS GUI entrypoint for a local directory target,
-/// mirroring upstream `Host.resolve` (`plugin/src/host.ts:25-65`): a named
-/// package.json with `exports` resolves `./gui-experimental` through those
-/// exports (and never falls back to root files); otherwise conventional
-/// `gui-experimental.cjs` / `gui-experimental.js` root files are used. Only
-/// `.js`/`.cjs` files inside the target tree qualify.
-fn resolve_gui_bundle(root: &Path) -> Option<PathBuf> {
+/// Resolve the Psychoscript `plugin.toml` GUI entrypoint for a local
+/// directory target, mirroring upstream `Host.resolve` at v2.6:
+/// a named package.json with `exports` resolves `./gui-experimental`
+/// through those exports (and never falls back to root files);
+/// otherwise a root `plugin.toml` is used. Legacy `.cjs`/`.js` GUI
+/// bundles are no longer exposed.
+fn resolve_gui_manifest(root: &Path) -> Option<PathBuf> {
     let manifest = std::fs::read_to_string(root.join("package.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<JsonValue>(&text).ok());
@@ -864,19 +1909,15 @@ fn resolve_gui_bundle(root: &Path) -> Option<PathBuf> {
             .is_some_and(|name| !name.is_empty())
             && manifest.get("exports").is_some()
     });
-    if named_with_exports {
+    let candidate = if named_with_exports {
         let exports = manifest.as_ref()?.get("exports")?;
-        let candidate = resolve_export_target(exports.get("./gui-experimental")?)?;
-        let joined = normalize_lexical(&root.join(candidate));
-        return (joined.starts_with(root) && is_commonjs_gui_file(&joined)).then_some(joined);
-    }
-    for name in ["gui-experimental.cjs", "gui-experimental.js"] {
-        let candidate = root.join(name);
-        if is_commonjs_gui_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+        let target = resolve_export_target(exports.get("./gui-experimental")?)?;
+        normalize_lexical(&root.join(target))
+    } else {
+        root.join("plugin.toml")
+    };
+    (candidate.starts_with(root) && candidate.file_name().is_some_and(|name| name == "plugin.toml") && candidate.is_file())
+        .then_some(candidate)
 }
 
 fn resolve_export_target(value: &JsonValue) -> Option<&str> {
@@ -888,14 +1929,6 @@ fn resolve_export_target(value: &JsonValue) -> Option<&str> {
         JsonValue::Array(options) => options.iter().find_map(resolve_export_target),
         _ => None,
     }
-}
-
-fn is_commonjs_gui_file(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|ext| ext == "js" || ext == "cjs")
 }
 
 fn execute_call(ctx: &Ctx<'_>, id: &str, method: &str, input: &JsonValue) -> PluginOutcome {
@@ -3022,6 +4055,200 @@ export default {
             }))))
         );
         assert_eq!(drain_events(&key).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn event_subscribe_receives_forwarded_bus_events_with_location_scope() {
+        let root = temp_root("bus-sub");
+        let target = write_plugin(
+            &root,
+            "index.js",
+            r#"
+export default {
+  id: "bus-sub-plugin",
+  setup: async (ctx) => {
+    globalThis.__bus_events = [];
+    const stream = ctx.event.subscribe({ types: ["rpc.bus.probe", "session.created", "test.unknown"] });
+    (async () => {
+      for await (const event of stream) {
+        globalThis.__bus_events.push({ type: event.type, data: event.data });
+      }
+    })();
+    await ctx.rpc.register("bus-probe", {
+      list: async () => JSON.stringify(globalThis.__bus_events),
+    });
+  },
+};
+"#,
+        );
+        let key = unique_key("bus-sub");
+        ensure_loaded_with_targets(&key, vec![target]);
+        // Location-scoped event for a different location is dropped.
+        publish_bus_event(&json!({
+            "id": "evt_other", "created": 1, "type": "rpc.bus.probe", "data": {"n": 0},
+            "location": {"directory": "/definitely/other/location"}
+        }));
+        publish_bus_event(&json!({
+            "id": "evt_local", "created": 2, "type": "rpc.bus.probe", "data": {"n": 1},
+            "location": {"directory": key}
+        }));
+        publish_bus_event(&json!({
+            "id": "evt_session", "created": 3, "type": "session.created", "data": {"sessionID": "ses_x"}
+        }));
+        let outcome = dispatch(&key, "bus-probe", "list", &body(JsonValue::Null));
+        let value = match outcome {
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(value))) => value,
+            other => panic!("expected probe outcome, got {other:?}"),
+        };
+        let list: JsonValue = match value {
+            JsonValue::String(text) => serde_json::from_str(&text).expect("events json"),
+            other => panic!("expected string payload, got {other:?}"),
+        };
+        assert_eq!(
+            list,
+            json!([
+                {"type": "rpc.bus.probe", "data": {"n": 1}},
+                {"type": "session.created", "data": {"sessionID": "ses_x"}}
+            ])
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effect_event_subscribe_stream_delivers_bus_events() {
+        let root = temp_root("effect-bus");
+        let target = write_plugin(
+            &root,
+            "index.js",
+            r#"
+import { Plugin } from "@opencode/plugin/effect";
+import { Effect, Stream } from "effect";
+export default Plugin.define({
+  id: "effect-bus-plugin",
+  effect: (ctx) =>
+    Effect.gen(function* () {
+      globalThis.__effect_events = [];
+      yield* ctx.event
+        .subscribe({ types: ["session.created"] })
+        .pipe(
+          Stream.runForEach((event) =>
+            Effect.sync(() => {
+              globalThis.__effect_events.push(event.type);
+            }),
+          ),
+          Effect.forkScoped,
+        );
+      yield* ctx.rpc.register("effect-bus-probe", {
+        list: async () => JSON.stringify(globalThis.__effect_events),
+      });
+    }).pipe(Effect.asVoid, Effect.orDie),
+});
+"#,
+        );
+        let key = unique_key("effect-bus");
+        ensure_loaded_with_targets(&key, vec![target]);
+        publish_bus_event(&json!({
+            "id": "evt_effect", "created": 1, "type": "session.created", "data": {"sessionID": "ses_effect"}
+        }));
+        let outcome = dispatch(&key, "effect-bus-probe", "list", &body(JsonValue::Null));
+        let value = match outcome {
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(JsonValue::String(text)))) => text,
+            other => panic!("expected string output, got {other:?}"),
+        };
+        assert_eq!(value, r#"["session.created"]"#);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_setup_is_reported_and_reload_keeps_previous_generation() {
+        let root = temp_root("reload-retain");
+        let plugin_dir = root.join("p");
+        std::fs::create_dir_all(&plugin_dir).expect("plugin dir");
+        let write = |body: &str| {
+            std::fs::write(
+                plugin_dir.join("index.js"),
+                format!(
+                    "export default {{ id: \"retain-plugin\", setup: async (ctx) => {{ {body} }} }};\n"
+                ),
+            )
+            .expect("write plugin");
+        };
+        std::fs::write(root.join("opencode.json"), r#"{"plugins":["./p"]}"#).expect("config");
+        write(r#"await ctx.rpc.register("retain", { foo: async () => "v1" });"#);
+        let location = root.display().to_string();
+        let _ = ensure_loaded(&location);
+        assert_eq!(
+            dispatch(&location, "retain", "foo", &body(JsonValue::Null)),
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(json!("v1"))))
+        );
+        assert!(loaded_plugins(&location).iter().any(|plugin| plugin.id == "retain-plugin"));
+
+        // Broken replacement: previous active generation is retained and the
+        // failure is reported beside it.
+        write(r#"throw new Error("boom setup");"#);
+        assert!(reload_location(&location));
+        assert_eq!(
+            dispatch(&location, "retain", "foo", &body(JsonValue::Null)),
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(json!("v1"))))
+        );
+        let failures = failed_plugins(&location);
+        let failure = failures
+            .iter()
+            .find(|failure| failure.id.as_deref() == Some("retain-plugin"))
+            .expect("failed reload entry");
+        assert!(failure.error.contains("boom setup"), "{failure:?}");
+
+        // Fixed replacement takes over and clears the failure.
+        write(r#"await ctx.rpc.register("retain", { foo: async () => "v2" });"#);
+        assert!(reload_location(&location));
+        assert_eq!(
+            dispatch(&location, "retain", "foo", &body(JsonValue::Null)),
+            PluginDispatch::Outcome(PluginOutcome::Ok(Some(json!("v2"))))
+        );
+        assert!(
+            !failed_plugins(&location)
+                .iter()
+                .any(|failure| failure.id.as_deref() == Some("retain-plugin"))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transform_failure_reports_sanitized_error_and_ref() {
+        let root = temp_root("transform-fail");
+        let target = write_plugin(
+            &root,
+            "index.js",
+            r#"
+export default {
+  id: "bad-transform",
+  setup: async (ctx) => {
+    await ctx.command.transform((editor) => {
+      editor.add({ name: "never", execute: async () => {} });
+      throw new Error("private failure detail");
+    });
+  },
+};
+"#,
+        );
+        let key = unique_key("transform-fail");
+        ensure_loaded_with_targets(&key, vec![target]);
+        let failures = failed_plugins(&key);
+        let failure = failures
+            .iter()
+            .find(|failure| failure.id.as_deref() == Some("bad-transform"))
+            .expect("failed transform entry");
+        assert_eq!(
+            failure.error,
+            "Plugin disabled after command.transform failed. Check server logs for details."
+        );
+        assert!(!failure.error.contains("private failure detail"));
+        assert!(
+            failure.ref_id.as_deref().is_some_and(|value| value.starts_with("err_")),
+            "{failure:?}"
+        );
+        assert!(!loaded_plugins(&key).iter().any(|plugin| plugin.id == "bad-transform"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

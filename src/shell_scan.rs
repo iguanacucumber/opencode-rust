@@ -15,8 +15,25 @@ const ZSH_LIST_OPERATORS: &[&str] = &["&&", "||", "|&", "&!", "&|"];
 const BASH_CASE_OPERATORS: &[&str] = &[";;&", ";;", ";&", ";|", "&&", "||", "|&"];
 const ZSH_CASE_OPERATORS: &[&str] = &[";;&", ";;", ";&", ";|", "&&", "||", "|&", "&!", "&|"];
 const BASH_BINDING_BUILTINS: &[&str] = &[
-    "declare", "typeset", "local", "export", "readonly", "private", "unset", "read", "getln", "vared",
-    "getopts", "mapfile", "readarray", "compgen", "zparseopts", "zregexparse", "zformat", "zstyle", "zstat",
+    "declare",
+    "typeset",
+    "local",
+    "export",
+    "readonly",
+    "private",
+    "unset",
+    "read",
+    "getln",
+    "vared",
+    "getopts",
+    "mapfile",
+    "readarray",
+    "compgen",
+    "zparseopts",
+    "zregexparse",
+    "zformat",
+    "zstyle",
+    "zstat",
     "stat",
 ];
 const BASH_ARITHMETIC_COMPARISONS: &[&str] = &["-eq", "-ne", "-lt", "-le", "-gt", "-ge"];
@@ -24,15 +41,24 @@ const BASH_ASSIGNMENT_DECLARATIONS: &[&str] = &["declare", "typeset", "export", 
 const BASH_DECLARATIONS: &[&str] = &["declare", "typeset", "export", "readonly", "local", "unset", "unsetenv"];
 const BASH_PRECOMMANDS: &[&str] = &["builtin", "command", "time", "coproc", "!"];
 const ZSH_PRECOMMANDS: &[&str] = &["noglob", "nocorrect", "exec", "-"];
-const ZSH_ARITHMETIC_BUILTINS: &[&str] = &[
-    "integer", "float", "exit", "return", "shift", "break", "continue", "bye", "logout",
-];
+const ZSH_ARITHMETIC_BUILTINS: &[&str] = &["integer", "float", "exit", "return", "shift", "break", "continue", "bye", "logout"];
 const BASH_NON_FUNCTION_KEYWORDS: &[&str] = &[
     "if", "for", "select", "case", "then", "elif", "else", "fi", "do", "done", "in", "esac",
 ];
 const BASH_ANSI_ESCAPES: &[(char, char)] = &[
-    ('a', '\u{07}'), ('b', '\u{08}'), ('e', '\u{1b}'), ('E', '\u{1b}'), ('f', '\u{0c}'), ('n', '\n'),
-    ('r', '\r'), ('t', '\t'), ('v', '\u{0b}'), ('\\', '\\'), ('\'', '\''), ('"', '"'), ('?', '?'),
+    ('a', '\u{07}'),
+    ('b', '\u{08}'),
+    ('e', '\u{1b}'),
+    ('E', '\u{1b}'),
+    ('f', '\u{0c}'),
+    ('n', '\n'),
+    ('r', '\r'),
+    ('t', '\t'),
+    ('v', '\u{0b}'),
+    ('\\', '\\'),
+    ('\'', '\''),
+    ('"', '"'),
+    ('?', '?'),
 ];
 
 fn ansi_escape(c: char) -> Option<char> {
@@ -84,7 +110,11 @@ impl Source {
             byte += c.len_utf8();
         }
         offsets.push(byte);
-        Self { text: input.to_string(), chars, offsets }
+        Self {
+            text: input.to_string(),
+            chars,
+            offsets,
+        }
     }
     fn len(&self) -> usize {
         self.chars.len()
@@ -234,7 +264,11 @@ struct BashText {
 
 impl BashText {
     fn new() -> Self {
-        Self { word: String::new(), literal: String::new(), output: String::new() }
+        Self {
+            word: String::new(),
+            literal: String::new(),
+            output: String::new(),
+        }
     }
 }
 type TextRef = Rc<RefCell<BashText>>;
@@ -313,10 +347,7 @@ pub fn scan(input: &str, dialect: Dialect) -> ScanResult {
         Ok(r) => r,
         Err(reason) => return opaque(&reason),
     };
-    if ctx.bound_dollar
-        && ctx.bound_open
-        && (ctx.eval_sink || ((ctx.bound_bracket || ctx.sink_bracket) && ctx.variable_sink))
-    {
+    if ctx.bound_dollar && ctx.bound_open && (ctx.eval_sink || ((ctx.bound_bracket || ctx.sink_bracket) && ctx.variable_sink)) {
         return opaque("dynamic-execution");
     }
     ScanResult::Scanned(result.commands.iter().map(|c| c.borrow().clone()).collect())
@@ -360,14 +391,25 @@ fn close_bash_list(state: &mut BashState, end: usize) -> Result<BashOk, String> 
     if !state.structures.is_empty() {
         return Err("compound-command".to_string());
     }
-    Ok(BashOk { commands: std::mem::take(&mut state.commands), end })
+    Ok(BashOk {
+        commands: std::mem::take(&mut state.commands),
+        end,
+    })
 }
 
 // Anchored: /^(?:-[A-Za-z]*v)?(?:(?:dis_)?(?:functions|[gs]?aliases)|options|commands)(?:\+?=|\[|$)/
 fn variable_builder_name(word: &str) -> bool {
     let names = [
-        "functions", "dis_functions", "aliases", "dis_aliases", "galiases", "dis_galiases",
-        "saliases", "dis_saliases", "options", "commands",
+        "functions",
+        "dis_functions",
+        "aliases",
+        "dis_aliases",
+        "galiases",
+        "dis_galiases",
+        "saliases",
+        "dis_saliases",
+        "options",
+        "commands",
     ];
     let matches_at = |rest: &str| -> bool {
         for name in names {
@@ -421,8 +463,7 @@ fn finish_bash_word(state: &mut BashState) {
     let evaluation = bash_word_evaluation(state);
     if state.ctx.dialect != Dialect::Bash {
         let name_like = state.word.contains("NULLCMD")
-            || ((state.assignment_word || evaluation == Some(BashEvaluation::Binding))
-                && variable_builder_name(&state.word));
+            || ((state.assignment_word || evaluation == Some(BashEvaluation::Binding)) && variable_builder_name(&state.word));
         if name_like {
             state.invalid.get_or_insert_with(|| "dynamic-execution".to_string());
         }
@@ -473,34 +514,33 @@ fn finish_bash_word(state: &mut BashState) {
     }
     if state.redirect_target {
         let raw = state.src.slice(state.word_start, state.word_end);
-        let dup_target = raw == "-"
-            || {
-                let mut chars = raw.chars();
-                let mut ok = true;
-                let mut had_digit = false;
-                for c in chars.by_ref() {
-                    if c.is_ascii_digit() {
-                        had_digit = true;
-                    } else if c == '-' {
-                        break;
-                    } else {
-                        ok = false;
-                        break;
-                    }
+        let dup_target = raw == "-" || {
+            let mut chars = raw.chars();
+            let mut ok = true;
+            let mut had_digit = false;
+            for c in chars.by_ref() {
+                if c.is_ascii_digit() {
+                    had_digit = true;
+                } else if c == '-' {
+                    break;
+                } else {
+                    ok = false;
+                    break;
                 }
-                if ok {
-                    // after digits optional single '-' and then nothing
-                    let consumed = raw.chars().take_while(|c| c.is_ascii_digit()).count();
-                    if had_digit {
-                        let rest = &raw[consumed..];
-                        rest == "" || rest == "-"
-                    } else {
-                        false
-                    }
+            }
+            if ok {
+                // after digits optional single '-' and then nothing
+                let consumed = raw.chars().take_while(|c| c.is_ascii_digit()).count();
+                if had_digit {
+                    let rest = &raw[consumed..];
+                    rest == "" || rest == "-"
                 } else {
                     false
                 }
-            };
+            } else {
+                false
+            }
+        };
         if !state.dup_redirect || !dup_target {
             state.has_file_redirect = true;
         }
@@ -552,7 +592,11 @@ fn bash_word_evaluation(state: &BashState) -> Option<BashEvaluation> {
         }
     }
     if state.command_word_index < 0 {
-        return if state.assignment_word { Some(BashEvaluation::Deferred) } else { None };
+        return if state.assignment_word {
+            Some(BashEvaluation::Deferred)
+        } else {
+            None
+        };
     }
     let name = bash_builtin_index(state);
     if name < 0 {
@@ -560,9 +604,7 @@ fn bash_word_evaluation(state: &BashState) -> Option<BashEvaluation> {
     }
     let name = name as usize;
     let command = state.words.get(name)?.as_str();
-    if command == "let"
-        || (state.ctx.dialect != Dialect::Bash && ZSH_ARITHMETIC_BUILTINS.contains(&command))
-    {
+    if command == "let" || (state.ctx.dialect != Dialect::Bash && ZSH_ARITHMETIC_BUILTINS.contains(&command)) {
         return Some(BashEvaluation::Arithmetic);
     }
     if command == "set" {
@@ -631,17 +673,21 @@ fn bash_word_evaluation(state: &BashState) -> Option<BashEvaluation> {
                 w.starts_with("-v")
             }
         };
-        return if options.iter().any(|w| test(w)) { Some(BashEvaluation::Binding) } else { None };
+        return if options.iter().any(|w| test(w)) {
+            Some(BashEvaluation::Binding)
+        } else {
+            None
+        };
     }
     if command == "wait" {
-        let word_flag = starts_minus_flag(&state.word, |c| c == 'n' || c == 'f', |rest| {
-            rest.first() == Some(&'p')
-        });
+        let word_flag = starts_minus_flag(&state.word, |c| c == 'n' || c == 'f', |rest| rest.first() == Some(&'p'));
         let last = state.words.last().cloned().unwrap_or_default();
-        let last_flag = starts_minus_flag(&last, |c| c == 'n' || c == 'f', |rest| {
-            rest.len() == 1 && rest[0] == 'p'
-        });
-        return if word_flag || last_flag { Some(BashEvaluation::Binding) } else { None };
+        let last_flag = starts_minus_flag(&last, |c| c == 'n' || c == 'f', |rest| rest.len() == 1 && rest[0] == 'p');
+        return if word_flag || last_flag {
+            Some(BashEvaluation::Binding)
+        } else {
+            None
+        };
     }
     if command == "test" || command == "[" {
         if state.words.last().map(String::as_str) == Some("-v") {
@@ -661,8 +707,7 @@ fn bash_builtin_index(state: &BashState) -> isize {
     }
     loop {
         let word = state.words.get(name as usize).map(String::as_str).unwrap_or("");
-        let is_pre = BASH_PRECOMMANDS.contains(&word)
-            || (state.ctx.dialect != Dialect::Bash && ZSH_PRECOMMANDS.contains(&word));
+        let is_pre = BASH_PRECOMMANDS.contains(&word) || (state.ctx.dialect != Dialect::Bash && ZSH_PRECOMMANDS.contains(&word));
         if !is_pre {
             break;
         }
@@ -904,25 +949,26 @@ fn finish_bash_command(state: &mut BashState, boundary: bool, newline: bool) {
                     || ((builtin_name == "setopt"
                         || builtin_name == "unsetopt"
                         || (builtin_name == "set"
-                            && builtin_args.iter().any(|word| flag_contains(word, |c| c.is_ascii_alphanumeric(), 'o'))))
+                            && builtin_args
+                                .iter()
+                                .any(|word| flag_contains(word, |c| c.is_ascii_alphanumeric(), 'o'))))
                         && builtin_args.iter().any(|word| {
-                            flag_contains(word, |c| c.is_ascii_alphanumeric(), 'm')
-                                || {
-                                    let normalized = normalize_option_word(word);
-                                    match normalized.strip_prefix("no") {
-                                        Some(rest) => matches_glob_option(rest),
-                                        None => matches_glob_option(&normalized),
-                                    }
+                            flag_contains(word, |c| c.is_ascii_alphanumeric(), 'm') || {
+                                let normalized = normalize_option_word(word);
+                                match normalized.strip_prefix("no") {
+                                    Some(rest) => matches_glob_option(rest),
+                                    None => matches_glob_option(&normalized),
                                 }
+                            }
                         })))
             {
                 state.invalid.get_or_insert_with(|| "dynamic-execution".to_string());
             }
             if state.ctx.dialect != Dialect::Zsh
                 && builtin_name == "compgen"
-                && builtin_args.iter().any(|word| {
-                    word.starts_with('-') && (word.contains('C') || word.contains('F'))
-                })
+                && builtin_args
+                    .iter()
+                    .any(|word| word.starts_with('-') && (word.contains('C') || word.contains('F')))
             {
                 state.invalid.get_or_insert_with(|| "dynamic-execution".to_string());
             }
@@ -1039,10 +1085,7 @@ fn normalize_option_word(word: &str) -> String {
 }
 
 fn matches_glob_option(value: &str) -> bool {
-    matches!(
-        value,
-        "globsubst" | "kshglob" | "promptsubst" | "promptvars" | "aliases"
-    )
+    matches!(value, "globsubst" | "kshglob" | "promptsubst" | "promptvars" | "aliases")
 }
 
 fn trim_spaces_newlines(s: &str) -> String {
@@ -1185,11 +1228,7 @@ fn function_head_match(src: &Source, start: usize) -> Option<(usize, usize, usiz
         while matches!(src.at(j), Some(' ' | '\t')) {
             j += 1;
         }
-        if src.at(j) == Some(')') {
-            j + 1 - g3_start
-        } else {
-            0
-        }
+        if src.at(j) == Some(')') { j + 1 - g3_start } else { 0 }
     } else {
         0
     };
@@ -1232,11 +1271,7 @@ fn bash_function_head_length(src: &Source, start: usize) -> usize {
     if !valid {
         return 0;
     }
-    if function_body_ahead(src, start + total) {
-        total - g4
-    } else {
-        0
-    }
+    if function_body_ahead(src, start + total) { total - g4 } else { 0 }
 }
 
 fn do_ahead(src: &Source, index: usize) -> bool {
@@ -1245,22 +1280,19 @@ fn do_ahead(src: &Source, index: usize) -> bool {
         match src.at(i) {
             Some(' ' | '\t' | '\n' | ';') => i += 1,
             Some('\\') if src.at(i + 1) == Some('\n') => i += 2,
-            Some('#') => {
-                match src.find_char('\n', i + 1) {
-                    Some(nl) => i = nl + 1,
-                    None => {
-                        i = src.len();
-                        break;
-                    }
+            Some('#') => match src.find_char('\n', i + 1) {
+                Some(nl) => i = nl + 1,
+                None => {
+                    i = src.len();
+                    break;
                 }
-            }
+            },
             _ => break,
         }
     }
     if src.starts_with(i, "do") {
         let after = skip_line_continuations(src, i + 2);
-        return src.at(after).is_none()
-            || matches!(src.at(after), Some(' ' | '\t' | '\n' | ';' | '{' | '('));
+        return src.at(after).is_none() || matches!(src.at(after), Some(' ' | '\t' | '\n' | ';' | '{' | '('));
     }
     if src.at(i) == Some('{') {
         let after = skip_line_continuations(src, i + 1);
@@ -1478,13 +1510,8 @@ fn zsh_glob_qualifier(src: &Source, start: usize) -> Option<usize> {
     // i at ')'
     let close_end = i + 1;
     let after = skip_line_continuations(src, close_end);
-    let ok = src.at(after).is_none()
-        || matches!(src.at(after), Some(' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | ')'));
-    if ok {
-        Some(close_end - start)
-    } else {
-        None
-    }
+    let ok = src.at(after).is_none() || matches!(src.at(after), Some(' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | ')'));
+    if ok { Some(close_end - start) } else { None }
 }
 
 fn zsh_subscript_match(src: &Source, start: usize) -> Option<usize> {
@@ -1520,11 +1547,7 @@ fn zsh_subscript_match(src: &Source, start: usize) -> Option<usize> {
             break;
         }
     }
-    if src.at(i) == Some('[') {
-        Some(i + 1)
-    } else {
-        None
-    }
+    if src.at(i) == Some('[') { Some(i + 1) } else { None }
 }
 
 fn zsh_evaluates(src: &Source, index: usize) -> bool {
@@ -1706,17 +1729,10 @@ fn scan_bash(
         if ch == '\\' && index + 1 >= src.len() {
             return Err("unterminated-escape".to_string());
         }
-        if !state.assignment_word
-            && ("'\"\\".contains(ch)
-                || (ch == '$' && matches!(src.at(index + 1), Some('\'' | '"'))))
-        {
+        if !state.assignment_word && ("'\"\\".contains(ch) || (ch == '$' && matches!(src.at(index + 1), Some('\'' | '"')))) {
             state.assignment_head_unsafe = true;
         }
-        let in_case_pattern = state
-            .structures
-            .last()
-            .map(|s| s.phase == StructurePhase::Pattern)
-            .unwrap_or(false);
+        let in_case_pattern = state.structures.last().map(|s| s.phase == StructurePhase::Pattern).unwrap_or(false);
         let array = (ch == '=' || ch == '(')
             && state.assignment_word
             && state.word.chars().count() > 1
@@ -1729,7 +1745,15 @@ fn scan_bash(
                     .map(|w| BASH_ASSIGNMENT_DECLARATIONS.contains(&w.as_str()))
                     .unwrap_or(false));
         if ch == '=' && (!state.word_started || array) && src.at(index + 1) == Some('(') {
-            let end = scan_bash_nested(src, index + 2, depth, &mut *state.ctx, &mut state.nested_commands, Close::Paren, None)?;
+            let end = scan_bash_nested(
+                src,
+                index + 2,
+                depth,
+                &mut *state.ctx,
+                &mut state.nested_commands,
+                Close::Paren,
+                None,
+            )?;
             state.word_started = true;
             let piece = src.slice(index, end + 1).to_string();
             state.word.push_str(&piece);
@@ -1811,10 +1835,7 @@ fn scan_bash(
         if ch == '('
             && (array
                 || ((in_case_pattern || state.ctx.dialect == Dialect::Bash)
-                    && matches!(
-                        state.word.chars().last(),
-                        Some('?' | '*' | '+' | '@' | '!')
-                    )))
+                    && matches!(state.word.chars().last(), Some('?' | '*' | '+' | '@' | '!'))))
         {
             let mode = if array { ArrayMode::Array } else { ArrayMode::Pattern };
             let end = scan_bash_array_or_pattern(src, index, depth + 1, &mut *state.ctx, &mut state.nested_commands, mode)?;
@@ -1853,10 +1874,7 @@ fn scan_bash(
             continue;
         }
         if ch == ')' {
-            if close != Some(Close::Paren)
-                || !state.structures.is_empty()
-                || (!shared_heredocs && !state.heredocs.borrow().is_empty())
-            {
+            if close != Some(Close::Paren) || !state.structures.is_empty() || (!shared_heredocs && !state.heredocs.borrow().is_empty()) {
                 return Err("compound-command".to_string());
             }
             return close_bash_list(&mut state, index);
@@ -1892,11 +1910,7 @@ fn scan_bash(
             continue;
         }
         state.word_started = true;
-        if ch == '='
-            && !state.assignment_word
-            && !state.assignment_head_unsafe
-            && is_assignment_lhs(&state.word)
-        {
+        if ch == '=' && !state.assignment_word && !state.assignment_head_unsafe && is_assignment_lhs(&state.word) {
             state.assignment_word = true;
         }
         state.word.push(ch);
@@ -1945,11 +1959,7 @@ fn is_assignment_lhs(s: &str) -> bool {
     i == cs.len()
 }
 
-fn scan_bash_operator_or_separator(
-    state: &mut BashState,
-    index: usize,
-    depth: usize,
-) -> Result<usize, String> {
+fn scan_bash_operator_or_separator(state: &mut BashState, index: usize, depth: usize) -> Result<usize, String> {
     let src = state.src;
     let ch = src.ch(index);
     let redirect = if "<>&".contains(ch) {
@@ -1971,9 +1981,7 @@ fn scan_bash_operator_or_separator(
         if state.redirect_target {
             state.invalid.get_or_insert_with(|| "invalid-redirect".to_string());
         }
-        let fd_prefix = state.word_started
-            && !state.assignment_head_unsafe
-            && is_fd_prefix_word(&state.word);
+        let fd_prefix = state.word_started && !state.assignment_head_unsafe && is_fd_prefix_word(&state.word);
         if fd_prefix {
             state.word.clear();
             state.literal.clear();
@@ -1992,12 +2000,7 @@ fn scan_bash_operator_or_separator(
             state.redirect_word_count = Some(state.words.len());
         }
         if redir == "<<" || redir == "<<-" {
-            let delimiter = bash_heredoc_delimiter(
-                src,
-                index + redir.len(),
-                redir == "<<-",
-                state.ctx.dialect,
-            );
+            let delimiter = bash_heredoc_delimiter(src, index + redir.len(), redir == "<<-", state.ctx.dialect);
             let Some(delimiter) = delimiter else {
                 return Err("invalid-redirect".to_string());
             };
@@ -2069,9 +2072,7 @@ fn scan_bash_operator_or_separator(
         }
     }
     if let Some((kind, phase)) = structure_info {
-        if matches!(kind, StructureKind::For | StructureKind::Repeat)
-            && matches!(phase, StructurePhase::Header | StructurePhase::Do)
-        {
+        if matches!(kind, StructureKind::For | StructureKind::Repeat) && matches!(phase, StructurePhase::Header | StructurePhase::Do) {
             if separator != ";" && separator != "\n" {
                 return Err("compound-command".to_string());
             }
@@ -2165,22 +2166,13 @@ fn structure_snapshot(state: &BashState) -> Option<(StructureKind, StructurePhas
         .map(|s| (s.kind, s.phase, s.count, s.saw_else, s.saw_in, s.pattern_started, s.parenthesized))
 }
 
-fn scan_bash_command_start(
-    state: &mut BashState,
-    index: usize,
-    depth: usize,
-) -> Result<Option<usize>, String> {
+fn scan_bash_command_start(state: &mut BashState, index: usize, depth: usize) -> Result<Option<usize>, String> {
     let src = state.src;
     let ch = src.ch(index);
     let (skind, sphase, _, _, saw_in, pattern_started, parenthesized) =
         structure_snapshot(state).unwrap_or((StructureKind::If, StructurePhase::Header, 0, false, false, false, false));
     let has_structure = !state.structures.is_empty();
-    if has_structure
-        && sphase == StructurePhase::Pattern
-        && !pattern_started
-        && state.words.is_empty()
-        && ch == '('
-    {
+    if has_structure && sphase == StructurePhase::Pattern && !pattern_started && state.words.is_empty() && ch == '(' {
         if let Some(st) = state.structures.last_mut() {
             st.pattern_started = true;
         }
@@ -2207,20 +2199,8 @@ fn scan_bash_command_start(
         }
         return Ok(Some(index));
     }
-    if has_structure
-        && skind == StructureKind::For
-        && sphase == StructurePhase::Header
-        && ch == '('
-        && src.at(index + 1) != Some('(')
-    {
-        let end = scan_bash_array_or_pattern(
-            src,
-            index,
-            depth + 1,
-            state.ctx,
-            &mut state.nested_commands,
-            ArrayMode::Array,
-        )?;
+    if has_structure && skind == StructureKind::For && sphase == StructurePhase::Header && ch == '(' && src.at(index + 1) != Some('(') {
+        let end = scan_bash_array_or_pattern(src, index, depth + 1, state.ctx, &mut state.nested_commands, ArrayMode::Array)?;
         if bash_crosses_heredoc(state, index, end) {
             return Err("heredoc".to_string());
         }
@@ -2234,13 +2214,7 @@ fn scan_bash_command_start(
         }
         return Ok(Some(end));
     }
-    if has_structure
-        && skind == StructureKind::Repeat
-        && sphase == StructurePhase::Do
-        && ch != '\n'
-        && ch != '#'
-        && ch != ';'
-    {
+    if has_structure && skind == StructureKind::Repeat && sphase == StructurePhase::Do && ch != '\n' && ch != '#' && ch != ';' {
         let tok = token_re(src, index).map(|e| src.slice(index, e));
         if tok != Some("do") {
             state.structures.pop();
@@ -2252,13 +2226,7 @@ fn scan_bash_command_start(
     let (skind2, sphase2, _, _, _, _, _) =
         structure_snapshot(state).unwrap_or((StructureKind::If, StructurePhase::Header, 0, false, false, false, false));
     let has_structure2 = !state.structures.is_empty();
-    if has_structure2
-        && skind2 == StructureKind::For
-        && sphase2 == StructurePhase::Do
-        && ch != '\n'
-        && ch != '#'
-        && ch != ';'
-    {
+    if has_structure2 && skind2 == StructureKind::For && sphase2 == StructurePhase::Do && ch != '\n' && ch != '#' && ch != ';' {
         if ch != '{' || !space_continuation_ahead(src, index + 1) {
             return Err("compound-command".to_string());
         }
@@ -2277,7 +2245,9 @@ fn scan_bash_command_start(
         return Ok(Some(index));
     }
     let for_header = !state.structures.is_empty()
-        && structure_snapshot(state).map(|s| s.0 == StructureKind::For && s.1 == StructurePhase::Header).unwrap_or(false);
+        && structure_snapshot(state)
+            .map(|s| s.0 == StructureKind::For && s.1 == StructurePhase::Header)
+            .unwrap_or(false);
     let compound_open = if (at_start || for_header) && "( [".replace(' ', "").contains(ch) {
         bash_operator(src, index, &["((", "[["])?
     } else {
@@ -2288,7 +2258,11 @@ fn scan_bash_command_start(
             if for_header && !state.words.is_empty() {
                 return Err("compound-command".to_string());
             }
-            let span = if for_header { SpanKind::ForArithmetic } else { SpanKind::Arithmetic };
+            let span = if for_header {
+                SpanKind::ForArithmetic
+            } else {
+                SpanKind::Arithmetic
+            };
             let end = scan_bash_arithmetic(src, index + 2, depth, state.ctx, &mut state.commands, span)?;
             if let Some(end) = end {
                 if bash_crosses_heredoc(state, index, end) {
@@ -2333,9 +2307,7 @@ fn scan_bash_command_start(
             }
         }
     }
-    if at_start
-        && (ch == '(' || (ch == '{' && space_continuation_ahead(src, index + 1)))
-    {
+    if at_start && (ch == '(' || (ch == '{' && space_continuation_ahead(src, index + 1))) {
         let group = scan_bash(
             src,
             index + 1,
@@ -2476,18 +2448,10 @@ fn time_ahead_len(src: &Source, start: usize) -> Option<usize> {
             p = n;
         }
     }
-    if compound_ahead(src, p) {
-        Some(p - start)
-    } else {
-        None
-    }
+    if compound_ahead(src, p) { Some(p - start) } else { None }
 }
 
-fn scan_bash_keyword(
-    state: &mut BashState,
-    index: usize,
-    depth: usize,
-) -> Result<Option<usize>, String> {
+fn scan_bash_keyword(state: &mut BashState, index: usize, depth: usize) -> Result<Option<usize>, String> {
     let src = state.src;
     let ch = src.ch(index);
     if !(ch.is_ascii_alphabetic() || ch == '_') {
@@ -2547,18 +2511,9 @@ fn scan_bash_keyword(
     }
     let in_header = bash_in_header(state);
     let is_reserved = matches!(token, Some("then" | "elif" | "else" | "fi" | "do" | "done" | "esac"));
-    let phase_do = structure_snapshot(state)
-        .map(|s| s.1 == StructurePhase::Do)
-        .unwrap_or(false);
-    if is_reserved
-        && state.words.is_empty()
-        && !state.redirect_target
-        && (!in_header || (token == Some("do") && phase_do))
-    {
-        if (state.has_redirect && state.ctx.dialect != Dialect::Zsh)
-            || !end_bash_list(state)
-            || state.structures.is_empty()
-        {
+    let phase_do = structure_snapshot(state).map(|s| s.1 == StructurePhase::Do).unwrap_or(false);
+    if is_reserved && state.words.is_empty() && !state.redirect_target && (!in_header || (token == Some("do") && phase_do)) {
+        if (state.has_redirect && state.ctx.dialect != Dialect::Zsh) || !end_bash_list(state) || state.structures.is_empty() {
             return Err("compound-command".to_string());
         }
         let tok = token.unwrap();
@@ -2575,15 +2530,15 @@ fn scan_bash_keyword(
                 return Ok(Some(end_u));
             }
             "elif" | "else" => {
-                if snap2.0 != StructureKind::If
-                    || snap2.1 != StructurePhase::Body
-                    || snap2.2 == 0
-                    || snap2.3
-                {
+                if snap2.0 != StructureKind::If || snap2.1 != StructurePhase::Body || snap2.2 == 0 || snap2.3 {
                     return Err("compound-command".to_string());
                 }
                 if let Some(st) = state.structures.last_mut() {
-                    st.phase = if tok == "elif" { StructurePhase::Condition } else { StructurePhase::Body };
+                    st.phase = if tok == "elif" {
+                        StructurePhase::Condition
+                    } else {
+                        StructurePhase::Body
+                    };
                     st.saw_else = tok == "else";
                     st.count = 0;
                 }
@@ -2605,8 +2560,7 @@ fn scan_bash_keyword(
                 return Ok(Some(end_u));
             }
             "fi" | "done" | "esac" => {
-                let invalid = (tok == "fi"
-                    && (snap2.0 != StructureKind::If || snap2.1 != StructurePhase::Body || snap2.2 == 0))
+                let invalid = (tok == "fi" && (snap2.0 != StructureKind::If || snap2.1 != StructurePhase::Body || snap2.2 == 0))
                     || (tok == "done"
                         && (!matches!(
                             snap2.0,
@@ -2715,21 +2669,72 @@ struct SpanDef {
 
 fn span_def(kind: SpanKind) -> SpanDef {
     match kind {
-        SpanKind::Double => SpanDef { open: None, close: Some('"'), reject: "", mode: TextMode::Quoted },
-        SpanKind::Heredoc => SpanDef { open: None, close: None, reject: "", mode: TextMode::Quoted },
-        SpanKind::Arithmetic => SpanDef { open: Some('('), close: Some(')'), reject: ";#}", mode: TextMode::Arithmetic },
-        SpanKind::ForArithmetic => SpanDef { open: Some('('), close: Some(')'), reject: "#}", mode: TextMode::Arithmetic },
-        SpanKind::BracketArithmetic => {
-            SpanDef { open: None, close: Some(']'), reject: ";|&<>()[\n'\"\\#", mode: TextMode::Arithmetic }
-        }
-        SpanKind::Subscript => SpanDef { open: Some('['), close: Some(']'), reject: "\"}", mode: TextMode::Arithmetic },
-        SpanKind::QuotedSubscript => SpanDef { open: Some('['), close: Some(']'), reject: "\"", mode: TextMode::Quoted },
-        SpanKind::AssignmentSubscript => {
-            SpanDef { open: Some('['), close: Some(']'), reject: " \t\n\r\u{0b}\u{0c};&|<>()", mode: TextMode::Arithmetic }
-        }
-        SpanKind::ArithmeticQuote => SpanDef { open: None, close: Some('\''), reject: "()[];\"}", mode: TextMode::Quoted },
-        SpanKind::ArithmeticDouble => SpanDef { open: None, close: Some('"'), reject: "()[];}", mode: TextMode::Quoted },
-        SpanKind::ParameterQuote => SpanDef { open: None, close: Some('\''), reject: "\"}[]", mode: TextMode::Quoted },
+        SpanKind::Double => SpanDef {
+            open: None,
+            close: Some('"'),
+            reject: "",
+            mode: TextMode::Quoted,
+        },
+        SpanKind::Heredoc => SpanDef {
+            open: None,
+            close: None,
+            reject: "",
+            mode: TextMode::Quoted,
+        },
+        SpanKind::Arithmetic => SpanDef {
+            open: Some('('),
+            close: Some(')'),
+            reject: ";#}",
+            mode: TextMode::Arithmetic,
+        },
+        SpanKind::ForArithmetic => SpanDef {
+            open: Some('('),
+            close: Some(')'),
+            reject: "#}",
+            mode: TextMode::Arithmetic,
+        },
+        SpanKind::BracketArithmetic => SpanDef {
+            open: None,
+            close: Some(']'),
+            reject: ";|&<>()[\n'\"\\#",
+            mode: TextMode::Arithmetic,
+        },
+        SpanKind::Subscript => SpanDef {
+            open: Some('['),
+            close: Some(']'),
+            reject: "\"}",
+            mode: TextMode::Arithmetic,
+        },
+        SpanKind::QuotedSubscript => SpanDef {
+            open: Some('['),
+            close: Some(']'),
+            reject: "\"",
+            mode: TextMode::Quoted,
+        },
+        SpanKind::AssignmentSubscript => SpanDef {
+            open: Some('['),
+            close: Some(']'),
+            reject: " \t\n\r\u{0b}\u{0c};&|<>()",
+            mode: TextMode::Arithmetic,
+        },
+        SpanKind::ArithmeticQuote => SpanDef {
+            open: None,
+            close: Some('\''),
+            reject: "()[];\"}",
+            mode: TextMode::Quoted,
+        },
+        SpanKind::ArithmeticDouble => SpanDef {
+            open: None,
+            close: Some('"'),
+            reject: "()[];}",
+            mode: TextMode::Quoted,
+        },
+        SpanKind::ParameterQuote => SpanDef {
+            open: None,
+            close: Some('\''),
+            reject: "\"}[]",
+            mode: TextMode::Quoted,
+        },
     }
 }
 
@@ -2777,9 +2782,7 @@ fn scan_bash_span(
             index = end + 1;
             continue;
         }
-        if ch == '\\' && (span.open == Some(src.ch(index + 1)) || span.close == Some(src.ch(index + 1)))
-            && src.at(index + 1).is_some()
-        {
+        if ch == '\\' && (span.open == Some(src.ch(index + 1)) || span.close == Some(src.ch(index + 1))) && src.at(index + 1).is_some() {
             if let Some(t) = text {
                 bash_append(t, src.slice(index, index + 2));
             }
@@ -2897,8 +2900,8 @@ fn scan_bash_arithmetic(
 ) -> Result<Option<usize>, String> {
     let mut arithmetic: Vec<CmdRef> = Vec::new();
     let text = new_text();
-    let end = scan_bash_span(src, start, depth, ctx, &mut arithmetic, span, true, Some(&text))
-        .map_err(|_| "invalid-structure".to_string())?;
+    let end =
+        scan_bash_span(src, start, depth, ctx, &mut arithmetic, span, true, Some(&text)).map_err(|_| "invalid-structure".to_string())?;
     let close = bash_operator(src, end, &["))"])?;
     if close.is_none() {
         return Ok(None);
@@ -2979,10 +2982,7 @@ fn scan_bash_unit(
     if ch == '$' && ctx.dialect != Dialect::Bash && zsh_evaluates(src, index) {
         return Err("dynamic-execution".to_string());
     }
-    if ch == '$'
-        && ctx.dialect != Dialect::Bash
-        && (mode == TextMode::Word || mode == TextMode::Quoted)
-    {
+    if ch == '$' && ctx.dialect != Dialect::Bash && (mode == TextMode::Word || mode == TextMode::Quoted) {
         if let Some(bracket) = zsh_subscript_match(src, index) {
             let subscript = new_text();
             let span = if mode == TextMode::Quoted {
@@ -3001,11 +3001,7 @@ fn scan_bash_unit(
         }
     }
     let opener: Option<&'static str> = if ch == '$' {
-        bash_operator(
-            src,
-            index,
-            &["$$", "$((", "$(", "${", "$[", "$'", "$\""],
-        )?
+        bash_operator(src, index, &["$$", "$((", "$(", "${", "$[", "$'", "$\""])?
     } else if mode == TextMode::Word && (ch == '<' || ch == '>') {
         if src.at(index + 1) == Some('(') {
             Some(if ch == '<' { "<(" } else { ">(" })
@@ -3021,9 +3017,7 @@ fn scan_bash_unit(
             let Some(next_quote) = src.find_char('\'', quote_start + 1) else {
                 return Err("unterminated-quote".to_string());
             };
-            if src.slice(quote_start + 1, next_quote).contains('\\')
-                && src.slice_from_contains(next_quote + 1, "'")
-            {
+            if src.slice(quote_start + 1, next_quote).contains('\\') && src.slice_from_contains(next_quote + 1, "'") {
                 return Err("unterminated-quote".to_string());
             }
         }
@@ -3046,10 +3040,8 @@ fn scan_bash_unit(
                     None => src.find_char('\'', 0),
                 };
                 let less = next_q.map(|n| n < quote.end).unwrap_or(true);
-                let has_special = after_part.contains('#')
-                    || after_part.contains('"')
-                    || after_part.contains('\n')
-                    || after_part.contains("\\'");
+                let has_special =
+                    after_part.contains('#') || after_part.contains('"') || after_part.contains('\n') || after_part.contains("\\'");
                 less || has_special
             };
             if prev_dollar || posix_mismatch {
@@ -3064,9 +3056,7 @@ fn scan_bash_unit(
     if mode == TextMode::Arithmetic && opener == Some("$'") {
         let quote = bash_ansi_quote(src, index + 1, ctx.dialect, true)?;
         let first_quote = src.find_char('\'', index + 2);
-        if Some(quote.end) != first_quote
-            || quote.value.chars().any(|c| "()[];\"}".contains(c))
-        {
+        if Some(quote.end) != first_quote || quote.value.chars().any(|c| "()[];\"}".contains(c)) {
             return Err("invalid-structure".to_string());
         }
         if let Some(t) = text {
@@ -3104,7 +3094,16 @@ fn scan_bash_unit(
     let end: Option<usize> = if opener == Some("<(") || opener == Some(">(") {
         Some(scan_bash_nested(src, index + 2, depth, ctx, commands, Close::Paren, text)?)
     } else if (opener.is_some() && opener != Some("$'") && opener != Some("$\"")) || ch == '`' {
-        Some(scan_bash_dollar_or_backtick(src, index, depth, ctx, commands, mode != TextMode::Word, allow_bracket, text)?)
+        Some(scan_bash_dollar_or_backtick(
+            src,
+            index,
+            depth,
+            ctx,
+            commands,
+            mode != TextMode::Word,
+            allow_bracket,
+            text,
+        )?)
     } else {
         None
     };
@@ -3142,9 +3141,7 @@ fn scan_bash_parameter(
     if ctx.dialect != Dialect::Bash {
         let special = name == "NULLCMD"
             || name == "READNULLCMD"
-            || (variable_builtin_name_exact(&name)
-                && colon >= 0
-                && src.at(colon as usize).is_some_and(|c| "[=:".contains(c)));
+            || (variable_builtin_name_exact(&name) && colon >= 0 && src.at(colon as usize).is_some_and(|c| "[=:".contains(c)));
         if special {
             return Err("dynamic-execution".to_string());
         }
@@ -3205,9 +3202,27 @@ fn scan_bash_parameter(
         let unit: Option<usize> = if subscript {
             Some(scan_bash_subscript(src, index + 1, depth, ctx, commands, None, None)?)
         } else if quoted && ch == '\'' {
-            Some(scan_bash_span(src, index + 1, depth, ctx, commands, SpanKind::ParameterQuote, false, Some(text))?)
+            Some(scan_bash_span(
+                src,
+                index + 1,
+                depth,
+                ctx,
+                commands,
+                SpanKind::ParameterQuote,
+                false,
+                Some(text),
+            )?)
         } else if quoted && ch == '"' {
-            Some(scan_bash_span(src, index + 1, depth, ctx, commands, SpanKind::Double, false, Some(text))?)
+            Some(scan_bash_span(
+                src,
+                index + 1,
+                depth,
+                ctx,
+                commands,
+                SpanKind::Double,
+                false,
+                Some(text),
+            )?)
         } else {
             scan_bash_unit(
                 src,
@@ -3226,11 +3241,7 @@ fn scan_bash_parameter(
                 return Err("command-substitution".to_string());
             }
         }
-        if subscript
-            || (index == name_start
-                && src.starts_with(index, "${")
-                && unit.is_some())
-        {
+        if subscript || (index == name_start && src.starts_with(index, "${") && unit.is_some()) {
             let u = unit.unwrap();
             colon = line_continuation_end(src, u + 1) as isize;
         }
@@ -3246,8 +3257,8 @@ fn scan_bash_parameter(
 
 fn variable_builtin_name_exact(name: &str) -> bool {
     match name {
-        "functions" | "dis_functions" | "aliases" | "dis_aliases" | "galiases" | "dis_galiases"
-        | "saliases" | "dis_saliases" | "options" | "commands" => true,
+        "functions" | "dis_functions" | "aliases" | "dis_aliases" | "galiases" | "dis_galiases" | "saliases" | "dis_saliases"
+        | "options" | "commands" => true,
         _ => false,
     }
 }
@@ -3328,8 +3339,7 @@ fn scan_bash_conditional(
                             || prev.is_some_and(|p| BASH_ARITHMETIC_COMPARISONS.contains(&p))
                             || next.is_some_and(|n| BASH_ARITHMETIC_COMPARISONS.contains(&n));
                         if (minus_v && bash_evaluates_expansion(&words[at], BashEvaluation::Binding, ctx))
-                            || (arith_ctx
-                                && bash_evaluates_expansion(&words[at], BashEvaluation::Arithmetic, ctx))
+                            || (arith_ctx && bash_evaluates_expansion(&words[at], BashEvaluation::Arithmetic, ctx))
                         {
                             evaluated = true;
                             break;
@@ -3363,12 +3373,8 @@ fn scan_bash_conditional(
             if ch == ')' && paren_depth == 0 {
                 return Err("invalid-structure".to_string());
             }
-            let in_pattern = pattern_paren_depth > 0
-                || (ch == '('
-                    && matches!(
-                        words.last().map(|w| w.word.as_str()),
-                        Some("=" | "==" | "!=" | "=~")
-                    ));
+            let in_pattern =
+                pattern_paren_depth > 0 || (ch == '(' && matches!(words.last().map(|w| w.word.as_str()), Some("=" | "==" | "!=" | "=~")));
             paren_depth += if ch == '(' { 1 } else { -1 };
             if in_pattern {
                 pattern_paren_depth += if ch == '(' { 1 } else { -1 };
@@ -3379,7 +3385,11 @@ fn scan_bash_conditional(
                 continue;
             }
             flush_word(&mut words, &mut text, &mut has_word);
-            words.push(BashText { word: ch.to_string(), literal: String::new(), output: String::new() });
+            words.push(BashText {
+                word: ch.to_string(),
+                literal: String::new(),
+                output: String::new(),
+            });
             word_started = false;
             index += 1;
             continue;
@@ -3390,7 +3400,11 @@ fn scan_bash_conditional(
         }
         if unit.is_none() && pattern_paren_depth == 0 && "&|<>".contains(ch) {
             flush_word(&mut words, &mut text, &mut has_word);
-            words.push(BashText { word: ch.to_string(), literal: String::new(), output: String::new() });
+            words.push(BashText {
+                word: ch.to_string(),
+                literal: String::new(),
+                output: String::new(),
+            });
             word_started = false;
             index += 1;
             continue;
@@ -3458,11 +3472,7 @@ fn scan_bash_array_or_pattern(
             index += 1;
             continue;
         }
-        if mode == ArrayMode::Array
-            && word_started
-            && ch == '('
-            && ctx.dialect == Dialect::Zsh
-        {
+        if mode == ArrayMode::Array && word_started && ch == '(' && ctx.dialect == Dialect::Zsh {
             if let Some(len) = zsh_glob_qualifier(src, index) {
                 let end = index + len;
                 if let Some(t) = &text {
@@ -3911,7 +3921,10 @@ fn powershell_sub_expression(
         }
         index += 1;
     }
-    Some(SubExpression { skipped: next_skipped, raw_end })
+    Some(SubExpression {
+        skipped: next_skipped,
+        raw_end,
+    })
 }
 
 fn powershell_stop_parsing(src: &Source, start: usize, skipped: Option<&HashSet<usize>>) -> usize {
@@ -3926,10 +3939,7 @@ fn powershell_stop_parsing(src: &Source, start: usize, skipped: Option<&HashSet<
             quoted = !quoted;
         }
         let c = src.ch(index);
-        if c == '\r'
-            || c == '\n'
-            || ((c == '|' || (c == '&' && src.at(index + 1) == Some('&'))) && !quoted)
-        {
+        if c == '\r' || c == '\n' || ((c == '|' || (c == '&' && src.at(index + 1) == Some('&'))) && !quoted) {
             return index;
         }
         index += 1;
@@ -4003,18 +4013,14 @@ fn powershell_here_string(
                 let Some(sub) = powershell_sub_expression(src, index + 2, true, budget, skipped) else {
                     return Err("invalid-structure".to_string());
                 };
-                let result = scan_powershell_list(
-                    src,
-                    index + 2,
-                    depth + 1,
-                    budget,
-                    Some(')'),
-                    PsHash::False,
-                    Some(&sub.skipped),
-                )?;
+                let result = scan_powershell_list(src, index + 2, depth + 1, budget, Some(')'), PsHash::False, Some(&sub.skipped))?;
                 commands.extend(result.commands);
                 let raw_end = sub.raw_end.unwrap_or(0);
-                index = if sub.raw_end.is_some() && raw_end > result.end { raw_end } else { result.end };
+                index = if sub.raw_end.is_some() && raw_end > result.end {
+                    raw_end
+                } else {
+                    result.end
+                };
                 index += 1;
                 line_start = false;
                 continue;
@@ -4129,9 +4135,7 @@ fn ps_parameter_colon(word: &str) -> bool {
 }
 
 fn ps_merge_redirect(src: &Source, index: usize) -> bool {
-    src.at(index).is_some_and(|c| c.is_ascii_digit())
-        && src.at(index + 1) == Some('>')
-        && src.at(index + 2) == Some('&')
+    src.at(index).is_some_and(|c| c.is_ascii_digit()) && src.at(index + 1) == Some('>') && src.at(index + 2) == Some('&')
 }
 
 fn ps_stop_parsing_re(src: &Source, index: usize) -> bool {
@@ -4433,14 +4437,15 @@ fn ps_expression_start(src: &Source, index: usize) -> bool {
     if num_ok {
         let n = src.at(j);
         let suffix1 = matches!(n, Some('d' | 'D' | 'l' | 'L' | 'n' | 'N' | 's' | 'S' | 'y' | 'Y'));
-        let suffix_u = matches!(n, Some('u' | 'U'))
-            && matches!(src.at(j + 1), None | Some('s' | 'S' | 'y' | 'Y' | 'l' | 'L'));
+        let suffix_u = matches!(n, Some('u' | 'U')) && matches!(src.at(j + 1), None | Some('s' | 'S' | 'y' | 'Y' | 'l' | 'L'));
         if suffix_u {
             j += 2;
         } else if suffix1 {
             j += 1;
         }
-        if src.at(j).is_some_and(|c| matches!(c.to_ascii_lowercase(), 'k' | 'm' | 'g' | 't' | 'p'))
+        if src
+            .at(j)
+            .is_some_and(|c| matches!(c.to_ascii_lowercase(), 'k' | 'm' | 'g' | 't' | 'p'))
             && matches!(src.at(j + 1), Some('b' | 'B'))
         {
             j += 2;
@@ -4545,12 +4550,7 @@ impl<'a> PsState<'a> {
         }
     }
     fn after_member_operator(&self) -> bool {
-        self.indexable == PsIndexable::Member
-            && self
-                .previous_word()
-                .chars()
-                .last()
-                .is_some_and(|c| c == '.' || c == ':')
+        self.indexable == PsIndexable::Member && self.previous_word().chars().last().is_some_and(|c| c == '.' || c == ':')
     }
     fn reset_member(&mut self) {
         self.indexable = PsIndexable::False;
@@ -4599,10 +4599,7 @@ impl<'a> PsState<'a> {
                 words: self.words.clone(),
                 raw_words: self.raw_words.clone(),
                 word_ends: Some(word_ends),
-                statement_head: self.statement_head
-                    && !self.invocation
-                    && !self.expression
-                    && self.clause.is_none(),
+                statement_head: self.statement_head && !self.invocation && !self.expression && self.clause.is_none(),
                 ..Default::default()
             });
         } else if (!self.expression && self.clause.is_none() && self.invocation)
@@ -4764,8 +4761,7 @@ fn scan_powershell_list(
                 index = end + 1;
                 continue;
             } else if q == '"' && ch == '$' && src.at(index + 1) == Some('(') {
-                let Some(sub) = powershell_sub_expression(src, index + 2, false, state.budget, state.skipped)
-                else {
+                let Some(sub) = powershell_sub_expression(src, index + 2, false, state.budget, state.skipped) else {
                     return Err("invalid-structure".to_string());
                 };
                 let result = scan_powershell_list(
@@ -4811,12 +4807,7 @@ fn scan_powershell_list(
             continue;
         }
         if ch == '`' {
-            let Some((value, end)) = powershell_escape(
-                src,
-                index,
-                at_boundary || in_expression,
-                state.skipped,
-            ) else {
+            let Some((value, end)) = powershell_escape(src, index, at_boundary || in_expression, state.skipped) else {
                 return Err("unterminated-escape".to_string());
             };
             let raw_space = src.at(index + 1).is_some_and(|c| c.is_whitespace());
@@ -4846,10 +4837,7 @@ fn scan_powershell_list(
             index += 3;
             continue;
         }
-        if ch == '<'
-            && src.at(index + 1) == Some('#')
-            && (at_boundary || in_expression || state.indexable == PsIndexable::Member)
-        {
+        if ch == '<' && src.at(index + 1) == Some('#') && (at_boundary || in_expression || state.indexable == PsIndexable::Member) {
             let member_operator = state.after_member_operator();
             if state.started {
                 state.finish_word(index);
@@ -4864,17 +4852,11 @@ fn scan_powershell_list(
             continue;
         }
         let word_hash_ok = ps_word_for_hash_close(&state.word);
-        if ch == '#'
-            && (at_boundary
-                || state.indexable == PsIndexable::Member
-                || (in_expression && !(close == Some(']') && word_hash_ok)))
+        if ch == '#' && (at_boundary || state.indexable == PsIndexable::Member || (in_expression && !(close == Some(']') && word_hash_ok)))
         {
             let prev = state.previous_word();
             let member_operator = state.after_member_operator();
-            if state.clause.is_some_and(|c| c != PsClause::Member)
-                || prev.ends_with(',')
-                || member_operator
-            {
+            if state.clause.is_some_and(|c| c != PsClause::Member) || prev.ends_with(',') || member_operator {
                 state.finish_word(index);
             } else if !state.words.is_empty() || state.started || state.invocation {
                 state.finish_command(index, false);
@@ -4901,18 +4883,12 @@ fn scan_powershell_list(
             state.finish_word(index);
         }
         let maybe_redirect = !state.started
-            && (ch == '>'
-                || ch == '*'
-                || (ch.is_ascii_digit()
-                    && (!state.words.is_empty() || ps_merge_redirect(src, index))));
+            && (ch == '>' || ch == '*' || (ch.is_ascii_digit() && (!state.words.is_empty() || ps_merge_redirect(src, index))));
         if maybe_redirect {
             match powershell_redirect(src, index) {
                 RedirectParse::Invalid => return Err("invalid-redirect".to_string()),
                 RedirectParse::Redirect(redirect) => {
-                    if state.redirect_target
-                        || state.words.is_empty()
-                        || state.clause.is_some_and(|c| c != PsClause::Member)
-                    {
+                    if state.redirect_target || state.words.is_empty() || state.clause.is_some_and(|c| c != PsClause::Member) {
                         return Err("invalid-redirect".to_string());
                     }
                     state.redirect_target = !redirect.contains('&');
@@ -4927,13 +4903,7 @@ fn scan_powershell_list(
                 RedirectParse::NotRedirect => {}
             }
         }
-        if !state.started
-            && state.words.is_empty()
-            && !state.invocation
-            && !state.expression
-            && state.clause.is_none()
-            && ch == ':'
-        {
+        if !state.started && state.words.is_empty() && !state.invocation && !state.expression && state.clause.is_none() && ch == ':' {
             if let Some(len) = ps_label(src, index) {
                 index += len;
                 continue;
@@ -4949,9 +4919,7 @@ fn scan_powershell_list(
                 if let Some(key_len) = ps_keyword(src, index) {
                     let keyword = src.slice(index, index + key_len).to_ascii_lowercase();
                     let matched = if !state.words.is_empty() {
-                        (keyword == "param" && ps_param(src, index))
-                            || keyword == "class"
-                            || keyword == "enum"
+                        (keyword == "param" && ps_param(src, index)) || keyword == "class" || keyword == "enum"
                     } else {
                         (keyword == "param" && ps_param(src, index))
                             || (keyword == "foreach" && ps_foreach(src, index))
@@ -4960,20 +4928,36 @@ fn scan_powershell_list(
                             || ((keyword == "catch" || keyword == "finally") && state.after == Some(PsAfter::Try))
                             || matches!(
                                 keyword.as_str(),
-                                "if" | "for" | "while" | "do" | "switch" | "function" | "filter" | "workflow"
-                                    | "parallel" | "sequence" | "configuration" | "try" | "begin" | "process"
-                                    | "end" | "clean" | "trap" | "class" | "enum" | "data" | "dynamicparam"
-                                    | "using" | "break" | "continue"
+                                "if" | "for"
+                                    | "while"
+                                    | "do"
+                                    | "switch"
+                                    | "function"
+                                    | "filter"
+                                    | "workflow"
+                                    | "parallel"
+                                    | "sequence"
+                                    | "configuration"
+                                    | "try"
+                                    | "begin"
+                                    | "process"
+                                    | "end"
+                                    | "clean"
+                                    | "trap"
+                                    | "class"
+                                    | "enum"
+                                    | "data"
+                                    | "dynamicparam"
+                                    | "using"
+                                    | "break"
+                                    | "continue"
                             )
                     };
                     if matched {
                         state.expression = matches!(keyword.as_str(), "class" | "enum" | "break" | "continue");
                         state.clause = Some(if matches!(keyword.as_str(), "using" | "break" | "continue") {
                             PsClause::Member
-                        } else if keyword == "param"
-                            || keyword == "until"
-                            || (keyword == "while" && state.after == Some(PsAfter::Do))
-                        {
+                        } else if keyword == "param" || keyword == "until" || (keyword == "while" && state.after == Some(PsAfter::Do)) {
                             PsClause::Paren
                         } else if keyword == "do" {
                             PsClause::Do
@@ -4992,9 +4976,7 @@ fn scan_powershell_list(
                         index += key_len;
                         continue;
                     }
-                    if state.words.is_empty()
-                        && matches!(keyword.as_str(), "return" | "throw" | "exit")
-                    {
+                    if state.words.is_empty() && matches!(keyword.as_str(), "return" | "throw" | "exit") {
                         state.after = None;
                         index += key_len;
                         continue;
@@ -5050,11 +5032,7 @@ fn scan_powershell_list(
             let Some(end) = powershell_braced_variable(src, index, state.skipped) else {
                 return Err("invalid-structure".to_string());
             };
-            if !state.started
-                && state.words.is_empty()
-                && !state.invocation
-                && hash != PsHash::Switch
-            {
+            if !state.started && state.words.is_empty() && !state.invocation && hash != PsHash::Switch {
                 state.expression = true;
             }
             let dynamic_member = state.after_member_operator();
@@ -5076,9 +5054,7 @@ fn scan_powershell_list(
             }
             continue;
         }
-        let opener: Option<usize> = if (ch == '$' || (at_boundary && ch == '@'))
-            && src.at(index + 1) == Some('(')
-        {
+        let opener: Option<usize> = if (ch == '$' || (at_boundary && ch == '@')) && src.at(index + 1) == Some('(') {
             Some(index + 1)
         } else if at_boundary && ch == '@' && src.at(index + 1) == Some('{') {
             Some(index + 1)
@@ -5089,9 +5065,7 @@ fn scan_powershell_list(
                     || state.indexable != PsIndexable::False
                     || (!state.started
                         && !state.invocation
-                        && (state.words.is_empty()
-                            || state.clause == Some(PsClause::Block)
-                            || state.clause == Some(PsClause::Try)))))
+                        && (state.words.is_empty() || state.clause == Some(PsClause::Block) || state.clause == Some(PsClause::Try)))))
         {
             Some(index)
         } else {
@@ -5105,15 +5079,9 @@ fn scan_powershell_list(
             let is_method_call = ch == '('
                 && opener == token_index
                 && state.member_chain_start.is_some()
-                && ((state.indexable == PsIndexable::Member
-                    && state.started
-                    && !state.word.ends_with('.')
-                    && !state.word.ends_with(':'))
-                    || (state.indexable == PsIndexable::Closed
-                        && !state.started
-                        && state.has_member_access));
-            let standalone_block =
-                at_boundary || in_expression || ch == '(' || open_char == '{';
+                && ((state.indexable == PsIndexable::Member && state.started && !state.word.ends_with('.') && !state.word.ends_with(':'))
+                    || (state.indexable == PsIndexable::Closed && !state.started && state.has_member_access));
+            let standalone_block = at_boundary || in_expression || ch == '(' || open_char == '{';
             let block_close = if open_char == '(' {
                 ')'
             } else if open_char == '[' {
@@ -5192,9 +5160,7 @@ fn scan_powershell_list(
                 state.has_member_access = dynamic_member_opener;
             }
             if (state.clause == Some(PsClause::Paren) && ch == '(')
-                || (state.clause.is_some()
-                    && state.clause != Some(PsClause::Paren)
-                    && ch == '{')
+                || (state.clause.is_some() && state.clause != Some(PsClause::Paren) && ch == '{')
             {
                 let completed = match state.clause {
                     Some(PsClause::Do) => Some(PsAfter::Do),
@@ -5258,18 +5224,13 @@ fn scan_powershell_list(
             None
         };
         if let Some(sep) = separator {
-            if close == Some(']')
-                && (sep == ";" || sep == "|" || sep == "||" || sep == "&&" || sep == "&")
-            {
+            if close == Some(']') && (sep == ";" || sep == "|" || sep == "||" || sep == "&&" || sep == "&") {
                 return Err("invalid-structure".to_string());
             }
             if sep == "\n" || sep == "\r" || sep == "\r\n" {
                 let prev = state.previous_word();
                 let member_operator = state.after_member_operator();
-                if state.clause.is_some_and(|c| c != PsClause::Member)
-                    || prev.ends_with(',')
-                    || member_operator
-                {
+                if state.clause.is_some_and(|c| c != PsClause::Member) || prev.ends_with(',') || member_operator {
                     state.finish_word(index);
                     index += sep.chars().count();
                     if !member_operator {
@@ -5290,12 +5251,7 @@ fn scan_powershell_list(
             index += sep.chars().count();
             continue;
         }
-        if !state.started
-            && state.words.is_empty()
-            && !state.invocation
-            && hash != PsHash::Switch
-            && ps_expression_start(src, index)
-        {
+        if !state.started && state.words.is_empty() && !state.invocation && hash != PsHash::Switch && ps_expression_start(src, index) {
             state.expression = true;
         }
         if (at_boundary || state.after_member_operator()) && ch == '$' {
@@ -5311,22 +5267,21 @@ fn scan_powershell_list(
                 state.reset_member();
             }
         } else if state.indexable == PsIndexable::Closed {
-            let new_indexable = if (ch == '.'
-                && src.at(index + 1) != Some('.')
-                && (src.at(index + 1).is_none_or(|c| !c.is_whitespace()) || in_expression))
-                || (!state.started && ch == ':' && src.at(index + 1) == Some(':'))
-                || (!state.started
-                    && ch == '?'
-                    && src.at(index + 1) == Some('.')
-                    && src.at(index + 2) != Some('.')
-                    && (src.at(index + 2).is_none_or(|c| !c.is_whitespace()) || in_expression))
-            {
-                PsIndexable::Member
-            } else if !state.started && ch == '?' && src.at(index + 1) == Some('[') {
-                PsIndexable::Closed
-            } else {
-                PsIndexable::False
-            };
+            let new_indexable =
+                if (ch == '.' && src.at(index + 1) != Some('.') && (src.at(index + 1).is_none_or(|c| !c.is_whitespace()) || in_expression))
+                    || (!state.started && ch == ':' && src.at(index + 1) == Some(':'))
+                    || (!state.started
+                        && ch == '?'
+                        && src.at(index + 1) == Some('.')
+                        && src.at(index + 2) != Some('.')
+                        && (src.at(index + 2).is_none_or(|c| !c.is_whitespace()) || in_expression))
+                {
+                    PsIndexable::Member
+                } else if !state.started && ch == '?' && src.at(index + 1) == Some('[') {
+                    PsIndexable::Closed
+                } else {
+                    PsIndexable::False
+                };
             state.indexable = new_indexable;
             if state.indexable == PsIndexable::Member {
                 state.has_member_access = true;
@@ -5334,19 +5289,16 @@ fn scan_powershell_list(
                 state.reset_member();
             }
         } else if state.indexable == PsIndexable::Variable {
-            let new_indexable = if (ch == '.'
-                && src.at(index + 1) != Some('.')
-                && (src.at(index + 1).is_none_or(|c| !c.is_whitespace()) || in_expression))
-                || (ch == ':' && src.at(index + 1) == Some(':'))
-            {
-                PsIndexable::Member
-            } else if (ch == '.' && src.at(index + 1) == Some('.'))
-                || (!is_unicode_wordish(ch) && ch != ':' && ch != '?')
-            {
-                PsIndexable::False
-            } else {
-                PsIndexable::Variable
-            };
+            let new_indexable =
+                if (ch == '.' && src.at(index + 1) != Some('.') && (src.at(index + 1).is_none_or(|c| !c.is_whitespace()) || in_expression))
+                    || (ch == ':' && src.at(index + 1) == Some(':'))
+                {
+                    PsIndexable::Member
+                } else if (ch == '.' && src.at(index + 1) == Some('.')) || (!is_unicode_wordish(ch) && ch != ':' && ch != '?') {
+                    PsIndexable::False
+                } else {
+                    PsIndexable::Variable
+                };
             state.indexable = new_indexable;
             if state.indexable == PsIndexable::Member {
                 state.has_member_access = true;
@@ -5356,11 +5308,8 @@ fn scan_powershell_list(
         } else if state.indexable == PsIndexable::Member {
             let new_indexable = if ch == '.' && src.at(index + 1) == Some('.') {
                 PsIndexable::False
-            } else if (ch == '.'
-                && (src.at(index + 1).is_none_or(|c| !c.is_whitespace()) || in_expression))
-                || (ch == ':'
-                    && (src.at(index + 1) == Some(':')
-                        || (index > 0 && src.at(index - 1) == Some(':'))))
+            } else if (ch == '.' && (src.at(index + 1).is_none_or(|c| !c.is_whitespace()) || in_expression))
+                || (ch == ':' && (src.at(index + 1) == Some(':') || (index > 0 && src.at(index - 1) == Some(':'))))
                 || (ch == '?' && src.at(index + 1) == Some('.') && src.at(index + 2) != Some('.'))
                 || is_unicode_wordish(ch)
             {
@@ -5399,7 +5348,10 @@ fn scan_powershell_list(
     {
         return Err("dynamic-command-name".to_string());
     }
-    Ok(PsListResult { commands: state.commands, end: index })
+    Ok(PsListResult {
+        commands: state.commands,
+        end: index,
+    })
 }
 
 pub fn scan_powershell(input: &str) -> ScanResult {
@@ -5409,8 +5361,18 @@ pub fn scan_powershell(input: &str) -> ScanResult {
     if input.chars().any(|c| {
         matches!(
             c,
-            '\0' | '\u{0085}' | '\u{2013}' | '\u{2014}' | '\u{2015}' | '\u{2018}' | '\u{2019}'
-                | '\u{201a}' | '\u{201b}' | '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{feff}'
+            '\0' | '\u{0085}'
+                | '\u{2013}'
+                | '\u{2014}'
+                | '\u{2015}'
+                | '\u{2018}'
+                | '\u{2019}'
+                | '\u{201a}'
+                | '\u{201b}'
+                | '\u{201c}'
+                | '\u{201d}'
+                | '\u{201e}'
+                | '\u{feff}'
         )
     }) {
         return opaque("invalid-structure");

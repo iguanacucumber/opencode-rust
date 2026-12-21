@@ -385,7 +385,6 @@ pub fn default_agent_rules() -> Vec<Rule> {
     ]
 }
 
-
 /// Outcome of upstream `Permission.evaluateInput` once hooks and the
 /// optional `Unattended` ruleset are applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -393,8 +392,12 @@ pub enum UnattendedDecision {
     Allow,
     /// Ask the user. `required` is true for a managed `experimental.tool.auto`
     /// denial (which also strips save candidates).
-    Ask { required: bool },
-    Deny { message: String },
+    Ask {
+        required: bool,
+    },
+    Deny {
+        message: String,
+    },
 }
 
 /// Apply registry `Unattended` semantics (upstream `Permission.evaluateInput`):
@@ -416,14 +419,18 @@ pub fn evaluate_unattended(
     if hook_effect != "deny" && policy_ask {
         return match unattended {
             None => UnattendedDecision::Ask { required: true },
-            Some(_) => UnattendedDecision::Deny { message: unattended_message },
+            Some(_) => UnattendedDecision::Deny {
+                message: unattended_message,
+            },
         };
     }
     if hook_effect != "ask" || unattended.is_none() {
         return match hook_effect {
             "allow" => UnattendedDecision::Allow,
             "ask" => UnattendedDecision::Ask { required: false },
-            _ => UnattendedDecision::Deny { message: format!("Permission denied: {action}") },
+            _ => UnattendedDecision::Deny {
+                message: format!("Permission denied: {action}"),
+            },
         };
     }
     let rules = unattended.unwrap().to_vec();
@@ -432,12 +439,12 @@ pub fn evaluate_unattended(
     } else {
         from_rules(rules)
     };
-    if (pre_hook_effect == "ask" || !resources.is_empty())
-        && evaluate_all(&settled, action, resources) == "allow"
-    {
+    if (pre_hook_effect == "ask" || !resources.is_empty()) && evaluate_all(&settled, action, resources) == "allow" {
         UnattendedDecision::Allow
     } else {
-        UnattendedDecision::Deny { message: unattended_message }
+        UnattendedDecision::Deny {
+            message: unattended_message,
+        }
     }
 }
 
@@ -704,5 +711,4 @@ mod tests {
             }
         );
     }
-
 }
