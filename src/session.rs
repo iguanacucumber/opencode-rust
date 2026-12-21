@@ -1136,6 +1136,17 @@ impl Engine {
         true
     }
 
+    /// Load only a DB-only session's info row into memory. Transcript and
+    /// inbox stay lazy in SQLite, so viewing/updating a large history does
+    /// not pin its whole transcript in RAM.
+    pub fn hydrate_session_info(&self, id: &str) -> bool {
+        let Some(info) = self.find_info(id) else {
+            return false;
+        };
+        self.ensure_info_loaded(id, &info);
+        true
+    }
+
     /// Public read-only session info helper for bootstrap recovery.
     pub fn find_info_public(&self, id: &str) -> Option<Value> {
         self.find_info(id)
@@ -1147,6 +1158,19 @@ impl Engine {
             return Some(info);
         }
         self.db.get_session(id).ok().flatten()
+    }
+
+    /// Populate an info-only memory entry for a DB-only session. No-op when
+    /// the session is already in memory (any loaded transcript is kept).
+    fn ensure_info_loaded(&self, id: &str, info: &Value) {
+        if lock_unpoisoned(&self.sessions).contains_key(id) {
+            return;
+        }
+        lock_unpoisoned(&self.sessions).entry(id.to_string()).or_insert(SessionState {
+            info: info.clone(),
+            messages: Vec::new(),
+            messages_loaded: false,
+        });
     }
 
     /// Populate memory from `info` (already resolved via `find_info`) when
@@ -1164,6 +1188,53 @@ impl Engine {
             messages_loaded: true,
         });
         self.ensure_inbox_loaded(id);
+    }
+
+    /// Drop a session's cached transcript once every RAM message is already
+    /// durable, keeping only its tiny info row. Skipped while the session is
+    /// running or if any RAM-only message would be lost; `messages()` then
+    /// reads straight from SQLite and `ensure_messages_loaded` reloads on the
+    /// next prompt. This bounds idle memory after large sessions finish.
+    pub(crate) fn release_loaded_transcript(&self, id: &str) {
+        let candidates: Vec<String> = {
+            let sessions = lock_unpoisoned(&self.sessions);
+            let Some(state) = sessions.get(id).filter(|state| state.messages_loaded) else {
+                return;
+            };
+            if state.messages.is_empty() || lock_unpoisoned(&self.running).contains(id) {
+                return;
+            }
+            state
+                .messages
+                .iter()
+                .map(|message| message.get("id").and_then(Value::as_str).unwrap_or("").to_string())
+                .collect()
+        };
+        let Ok(durable) = self.db.message_ids(id) else {
+            return;
+        };
+        let durable: HashSet<&str> = durable.iter().map(String::as_str).collect();
+        if candidates.iter().any(|message_id| message_id.is_empty() || !durable.contains(message_id.as_str())) {
+            return;
+        }
+        let mut sessions = lock_unpoisoned(&self.sessions);
+        if lock_unpoisoned(&self.running).contains(id) {
+            return;
+        }
+        if let Some(state) = sessions.get_mut(id)
+            && state.messages_loaded
+            && !state.messages.is_empty()
+            && state.messages.iter().all(|message| {
+                message
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|message_id| durable.contains(message_id))
+            })
+        {
+            state.messages.clear();
+            state.messages.shrink_to_fit();
+            state.messages_loaded = false;
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<Value> {
@@ -1746,14 +1817,17 @@ impl Engine {
                 .insert_message(&new_id, m)
                 .map_err(|e| storage_permanent_error(&e).unwrap_or_else(|| SessionError::Storage(e.to_string())))?;
         }
+        // All copied rows are durable above; keep the fork info-only so a
+        // large fork does not duplicate the transcript in RAM.
         lock_unpoisoned(&self.sessions).insert(
             new_id.clone(),
             SessionState {
                 info: info.clone(),
-                messages: copied,
-                messages_loaded: true,
+                messages: Vec::new(),
+                messages_loaded: false,
             },
         );
+        let _ = copied;
         crate::codemode::repl_fork(&self.db, id, &new_id, copied_seq);
         let event_data = serde_json::json!({
             "sessionID": new_id,
@@ -1772,6 +1846,7 @@ impl Engine {
             let payload = serde_json::json!({"text": notice, "description": "Fork notice"});
             let _ = self.enqueue_with_id_checked_wake(&new_id, &notice_id, "synthetic", payload, "steer", false);
         }
+        self.release_loaded_transcript(id);
         Ok(info)
     }
 
@@ -2673,7 +2748,7 @@ impl Engine {
     /// `archived: false` removes it. Prompt, shell and synthetic paths never
     /// touch the archived state, so an archived session stays archived.
     pub fn patch_session(&self, id: &str, patch: &Value) -> Result<Value, SessionError> {
-        let previous_info = self.load_or_get(id).map_err(|_| SessionError::NotFound(id.to_string()))?.0;
+        let previous_info = self.find_info(id).ok_or_else(|| SessionError::NotFound(id.to_string()))?;
         let was_archived = previous_info.pointer("/time/archived").is_some_and(|v| !v.is_null());
         let patch = patch.clone();
         let renamed_title = patch
@@ -2850,7 +2925,7 @@ impl Engine {
             Ok(_) => return Err(SessionError::NotDir(dest_str)),
             Err(_) => return Err(SessionError::DirMissing(dest_str)),
         }
-        self.ensure_loaded(id, &info);
+        self.ensure_info_loaded(id, &info);
         let children: Vec<String> = self
             .list_filtered(ParentFilter::ChildrenOf(id), None)
             .into_iter()
@@ -2912,7 +2987,8 @@ impl Engine {
         description: Option<&str>,
         metadata: Option<Value>,
     ) -> anyhow::Result<Value> {
-        self.load_or_get(id)?;
+        let info = self.find_info(id).context("session not found")?;
+        self.ensure_info_loaded(id, &info);
         let mut msg = serde_json::json!({
             "id": message_id.map(str::to_string).unwrap_or_else(|| gen_id("msg")), "sessionID": id, "role": "synthetic",
             "type": "synthetic", "text": text,
@@ -4539,6 +4615,7 @@ impl Engine {
         lock_unpoisoned(&self.running).insert(session_id.to_string());
         let result = self.run_prompt_inner_mode(session_id, text, files, &trace_headers, false).await;
         lock_unpoisoned(&self.running).remove(session_id);
+        self.release_loaded_transcript(session_id);
         result
     }
 
@@ -4587,14 +4664,16 @@ impl Engine {
             lock_unpoisoned(&self.running).remove(session_id);
             result
         };
-        match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+        let outcome = match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
             Ok(result) => result,
             Err(_) => {
                 tracing::error!("{}", format_run_prompt_panic_log_line(session_id));
                 lock_unpoisoned(&self.running).remove(session_id);
                 Err(anyhow::anyhow!("run_prompt panicked for session {session_id}"))
             }
-        }
+        };
+        self.release_loaded_transcript(session_id);
+        outcome
     }
 
     async fn run_prompt_inner_mode(

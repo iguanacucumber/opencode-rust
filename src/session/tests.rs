@@ -2176,6 +2176,48 @@ fn update_info_keeps_transcript_lazy_and_hydrates_on_demand() {
     }
 }
 
+/// Info-only session reads/updates must not pull a large transcript into
+/// RAM; finished transcripts are evicted back to SQLite when idle.
+#[test]
+fn info_access_stays_lazy_and_idle_transcript_evicts() {
+    let engine = engine_with_fixture();
+    assert!(engine.hydrate_session_info("ses_test"));
+    {
+        let guard = engine.sessions.lock().unwrap();
+        let state = guard.get("ses_test").expect("info entry");
+        assert!(!state.messages_loaded);
+        assert!(state.messages.is_empty());
+    }
+    engine.patch_session("ses_test", &serde_json::json!({"title": "Lazy"})).unwrap();
+    engine.add_synthetic("ses_test", "lazy note".to_string()).unwrap();
+    {
+        let guard = engine.sessions.lock().unwrap();
+        let state = guard.get("ses_test").unwrap();
+        assert!(!state.messages_loaded, "patch/synthetic stay lazy");
+        assert!(state.messages.is_empty());
+    }
+    assert_eq!(engine.messages("ses_test").len(), fixture_messages().len() + 1);
+
+    let (_, loaded) = engine.load_or_get("ses_test").unwrap();
+    assert_eq!(loaded.len(), fixture_messages().len() + 1);
+    assert!(engine.sessions.lock().unwrap().get("ses_test").unwrap().messages_loaded);
+
+    // A running session keeps its working transcript.
+    engine.running.lock().unwrap().insert("ses_test".to_string());
+    engine.release_loaded_transcript("ses_test");
+    assert!(engine.sessions.lock().unwrap().get("ses_test").unwrap().messages_loaded);
+    engine.running.lock().unwrap().remove("ses_test");
+
+    engine.release_loaded_transcript("ses_test");
+    {
+        let guard = engine.sessions.lock().unwrap();
+        let state = guard.get("ses_test").unwrap();
+        assert!(!state.messages_loaded);
+        assert!(state.messages.is_empty());
+    }
+    assert_eq!(engine.messages("ses_test").len(), fixture_messages().len() + 1);
+}
+
 /// Commit edge cases: nothing staged is an idempotent no-op (204), unknown
 /// session is NotFound, and a staged boundary that no longer exists is an
 /// internal defect (state left untouched, never a typed MessageNotFound 404).
@@ -2924,6 +2966,10 @@ async fn codemode_execute_runs_nested_builtin_tools_and_input_blocks() {
         .unwrap();
     let id = info["id"].as_str().unwrap().to_string();
     engine.run_prompt(&id, "run code".to_string()).await.expect("prompt loop");
+    assert!(
+        !engine.sessions.lock().unwrap().get(&id).unwrap().messages_loaded,
+        "finished prompt must release the cached transcript"
+    );
     assert_eq!(std::fs::read_to_string(root.join("out.txt")).unwrap(), "hello from input");
     let messages = engine.messages(&id);
     let tool = messages

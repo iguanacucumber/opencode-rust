@@ -987,7 +987,7 @@ async fn get_session(State(s): State<AppState>, Path(id): Path<String>) -> impl 
         return (StatusCode::INTERNAL_SERVER_ERROR, axum::body::Body::empty()).into_response();
     }
     if s.engine.get(&id).is_none() {
-        s.engine.hydrate_session(&id);
+        s.engine.hydrate_session_info(&id);
     }
     match s.engine.get(&id) {
         Some(v) => Json(json!({"data": crate::types::session_info_wire(&v)})).into_response(),
@@ -1196,7 +1196,7 @@ async fn session_move(State(s): State<AppState>, Path(id): Path<String>, Json(bo
 
 async fn session_shell(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
     if s.engine.get(&id).is_none() {
-        s.engine.hydrate_session(&id);
+        s.engine.hydrate_session_info(&id);
     }
     let Some(info) = s.engine.get(&id) else {
         return (
@@ -1454,7 +1454,7 @@ async fn session_prompt(
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    if s.engine.get(&id).is_none() && !s.engine.hydrate_session(&id) {
+    if s.engine.get(&id).is_none() && !s.engine.hydrate_session_info(&id) {
         return (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError","sessionID":id}))).into_response();
     }
     if let Some(m) = body.get("model") {
@@ -1926,13 +1926,14 @@ async fn session_import(State(s): State<AppState>, headers: axum::http::HeaderMa
     };
     match s.engine.db.get_session(&id) {
         Ok(Some(info)) => {
-            let messages = s.engine.db.list_messages(&id).unwrap_or_default();
+            // The import already persisted every message; keep the session
+            // info-only in RAM and let transcript reads/prompts load from DB.
             crate::session::lock_unpoisoned(&s.engine.sessions).insert(
                 id.clone(),
                 session::SessionState {
                     info: info.clone(),
-                    messages,
-                    messages_loaded: true,
+                    messages: Vec::new(),
+                    messages_loaded: false,
                 },
             );
             Json(json!({"data": info})).into_response()
