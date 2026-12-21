@@ -25,15 +25,15 @@ Parity target: OpenCode v2.6.6. 212/212 V2 spec operations registered; behaviora
 <!-- BENCH:START -->
 ### CI release benchmark (auto-updated)
 
-_Auto-updated by CI (`bench` job, `scripts/bench-release.sh`) on 2026-12-21 — commit `6d1f536`, binary sha256 `a132163464c9…`, host Linux x86_64 (2 CPUs). CI runners vary; treat as a trend signal, not comparable to the local measurements above._
+_Auto-updated by CI (`bench` job, `scripts/bench-release.sh`) on 2026-12-21 — commit `e0b4dcd`, binary sha256 `a0f0608ad68f…`, host Linux x86_64 (2 CPUs). CI runners vary; treat as a trend signal, not comparable to the local measurements above._
 
 | Metric | CI release bench |
 |---|---:|
-| Cold startup → first `/api/info` (50 ms poll) | 86.5 ms |
-| Idle RSS (ready + 0.2 s, pre-refresh) | 29.7 MiB (30440 KiB) |
-| `/api/model` latency (n=100, sequential curl) | 0.523 ms avg (p95 1.252) |
-| `/api/info` latency (n=100, sequential curl) | 0.412 ms avg (p95 0.454) |
-| Binary size | 33.5 MiB (35,153,680 B) |
+| Cold startup → first `/api/info` (50 ms poll) | 79.6 ms |
+| Idle RSS (ready + 0.2 s, pre-refresh) | 24.3 MiB (24868 KiB) |
+| `/api/model` latency (n=100, sequential curl) | 0.541 ms avg (p95 0.650) |
+| `/api/info` latency (n=100, sequential curl) | 0.267 ms avg (p95 0.293) |
+| Binary size | 33.6 MiB (35,200,016 B) |
 <!-- BENCH:END -->
 
 <!-- OFFICIAL-TESTS:START -->
