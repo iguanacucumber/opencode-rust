@@ -813,6 +813,9 @@ pub(crate) async fn machine_add(State(s): State<crate::AppState>, headers: Heade
         false
     } else {
         crate::machine_iroh::init_home_relays(&s.directory);
+        // The endpoint serves lazily now; minting the first invite is what
+        // starts the inbound accept loop (idempotent; no-op once spawned).
+        crate::tunnel_ws::spawn_machine_iroh_serve();
         tokio::time::timeout(std::time::Duration::from_secs(5), crate::machine_iroh::home_endpoint())
             .await
             .ok()

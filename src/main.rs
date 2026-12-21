@@ -3899,17 +3899,14 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    // Iroh machine-link serve loop: same machines gate as the WS
-    // link route (`routes_misc::machines_enabled` on the server
-    // directory); flag off → no loop, WS-only. Record the directory's
-    // `experimental.machine_relays` before the serve loop's first
-    // `home_endpoint()` bind so the singleton binds with the
-    // configured relay mode (unset preserves the N0 default). Spawn
-    // is a no-op when the home endpoint cannot bind. (`state` moves
-    // into the router below, before the listener binds.)
+    // Iroh machine-link endpoint is bound lazily on first use (minting an
+    // invite or dialing a reach), not at idle startup: binding the N0
+    // endpoint eagerly keeps a relay client and discovery state alive even
+    // when no machine is paired. Record the directory's
+    // `experimental.machine_relays` up front so that first bind still uses
+    // the configured relay mode (unset preserves the N0 default).
     if state.workerd.is_none() && crate::routes_misc::machines_enabled(&state.directory) {
         crate::machine_iroh::init_home_relays(&state.directory);
-        crate::tunnel_ws::spawn_machine_iroh_serve();
     }
 
     state.space_store.set_bus(state.bus.space_bus.clone());

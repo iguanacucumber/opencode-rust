@@ -158,7 +158,20 @@ fn effort_variant(effort: &str) -> Value {
 }
 
 fn effort_variants(efforts: &[&str]) -> Arc<[Value]> {
-    efforts.iter().map(|effort| effort_variant(effort)).collect::<Vec<_>>().into()
+    // Share whole variant slices per effort list as well as individual
+    // variant values. Without this, every model built its own deep-cloned
+    // `Value` trees for the same effort list before `intern_models` ran at
+    // the end of the parse, inflating peak catalog memory by several MiB.
+    static VARIANTS: OnceLock<std::sync::Mutex<HashMap<String, Arc<[Value]>>>> = OnceLock::new();
+    let cache = VARIANTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let key = efforts.join("\0");
+    let mut cache = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(existing) = cache.get(&key) {
+        return Arc::clone(existing);
+    }
+    let built: Arc<[Value]> = efforts.iter().map(|effort| effort_variant(effort)).collect::<Vec<_>>().into();
+    cache.insert(key, Arc::clone(&built));
+    built
 }
 
 /// Curated fallback catalog (filtered to the two supported providers).
@@ -400,6 +413,98 @@ fn variants_for(raw: &impl RawFields) -> Arc<[Value]> {
     Arc::from([])
 }
 
+/// Owned counterpart of [`capabilities_for`] for the streaming parser:
+/// moves parsed `Value` fields into the final capabilities map instead of
+/// cloning their BTreeMap nodes.
+fn capabilities_for_owned(raw: &mut RawModel) -> Value {
+    if let Some(capabilities) = raw.capabilities.take().filter(|v| !v.is_null()) {
+        return capabilities;
+    }
+    let mut capabilities = Map::new();
+    let mut insert_bool = |key: &str, value: Option<bool>| {
+        if let Some(value) = value {
+            capabilities.insert(key.to_owned(), json!(value));
+        }
+    };
+    insert_bool("tools", raw.tool_call.as_ref().and_then(Value::as_bool));
+    insert_bool("temperature", raw.temperature.as_ref().and_then(Value::as_bool));
+    insert_bool("reasoning", raw.reasoning.as_ref().and_then(Value::as_bool));
+    insert_bool("attachment", raw.attachment.as_ref().and_then(Value::as_bool));
+    if let Some(freeform) = raw.freeform.take().filter(|value| value.is_array()) {
+        capabilities.insert("freeform".to_owned(), freeform);
+    }
+    if let Some(mut modalities) = raw.modalities.take()
+        && let Some(map) = modalities.as_object_mut()
+    {
+        for side in ["input", "output"] {
+            if let Some(value) = map.remove(side).filter(|v| !v.is_null()) {
+                capabilities.insert(side.to_owned(), value);
+            }
+        }
+    }
+    if capabilities.is_empty() {
+        default_capabilities()
+    } else {
+        Value::Object(capabilities)
+    }
+}
+
+fn variants_for_owned(raw: &mut RawModel) -> Arc<[Value]> {
+    if let Some(Value::Array(items)) = raw.variants.take() {
+        let variants: Vec<Value> = items.into_iter().filter(Value::is_object).collect();
+        if !variants.is_empty() {
+            return variants.into();
+        }
+    }
+    let efforts = explicit_efforts(raw);
+    if !efforts.is_empty() {
+        return effort_variants(&efforts.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    if has_reasoning_options(raw) {
+        return Arc::from([]);
+    }
+    if is_reasoning(raw) {
+        return effort_variants(DEFAULT_REASONING_EFFORTS);
+    }
+    Arc::from([])
+}
+
+fn value_into_string(value: Option<Value>) -> Option<String> {
+    match value {
+        Some(Value::String(text)) if !text.is_empty() => Some(text),
+        _ => None,
+    }
+}
+
+fn to_model_info_owned(provider: &ProviderCatalog, key: Option<&str>, mut raw: RawModel) -> Option<ModelInfo> {
+    let id = value_into_string(raw.id.take())
+        .or_else(|| key.filter(|s| !s.is_empty()).map(str::to_owned))?;
+    let name = value_into_string(raw.name.take()).unwrap_or_else(|| id.clone());
+    let variants = variants_for_owned(&mut raw);
+    let capabilities = capabilities_for_owned(&mut raw);
+    let cost = raw.cost.take().filter(|v| !v.is_null()).map(Arc::from);
+    let limit = raw.limit.take().filter(|v| !v.is_null()).map(Arc::from);
+    let model_type = value_into_string(raw.model_type.take()).unwrap_or_else(|| "chat".to_owned());
+    let family = value_into_string(raw.family.take());
+    Some(ModelInfo {
+        id: id.clone(),
+        model_id: id,
+        provider_id: provider.provider_id.to_owned(),
+        model_type,
+        family,
+        name,
+        package: Some(provider.package.to_owned()),
+        settings: json!({"baseURL": provider.base_url}).into(),
+        headers: provider.headers.clone().into(),
+        capabilities: capabilities.into(),
+        variants,
+        cost,
+        limit,
+        enabled: true,
+        status: Some("active".to_owned()),
+    })
+}
+
 fn to_model_info(provider: &ProviderCatalog, key: Option<&str>, raw: &impl RawFields) -> Option<ModelInfo> {
     if !raw.is_object() {
         return None;
@@ -502,16 +607,67 @@ struct ParsedModelsDev {
 /// parser: `supported_providers` order, object-shaped model maps sorted
 /// by key, arrays in document order.
 fn parse_models_dev_payload(bytes: &[u8]) -> Result<ParsedModelsDev, serde_json::Error> {
-    let mut catalog = serde_json::from_slice::<ModelsDevCatalog>(bytes)?;
-    intern_models(&mut catalog.models);
+    let catalog = serde_json::from_slice::<ModelsDevCatalog>(bytes)?;
     Ok(ParsedModelsDev {
         models: catalog.models,
         voices: catalog.voices,
     })
 }
 
+/// Parse a models.dev payload from any reader without materializing the
+/// full response body. Live refresh pipes HTTP chunks through a bounded
+/// channel into a blocking `serde_json::from_reader` pass; the parser
+/// drops each chunk as soon as it is consumed, so a ~7 MiB models.dev
+/// response no longer leaves a retainer-sized heap allocation behind.
+fn parse_models_dev_reader<R: std::io::Read>(reader: R) -> Result<ParsedModelsDev, serde_json::Error> {
+    let catalog = serde_json::from_reader::<R, ModelsDevCatalog>(reader)?;
+    Ok(ParsedModelsDev {
+        models: catalog.models,
+        voices: catalog.voices,
+    })
+}
+
+/// Bounded-channel adapter from async HTTP chunks to `std::io::Read`.
+struct ChannelReader {
+    receiver: tokio::sync::mpsc::Receiver<std::io::Result<bytes::Bytes>>,
+    chunk: bytes::Bytes,
+    offset: usize,
+}
+
+impl ChannelReader {
+    fn new(receiver: tokio::sync::mpsc::Receiver<std::io::Result<bytes::Bytes>>) -> Self {
+        Self {
+            receiver,
+            chunk: bytes::Bytes::new(),
+            offset: 0,
+        }
+    }
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.offset >= self.chunk.len() {
+            match self.receiver.blocking_recv() {
+                Some(Ok(chunk)) => {
+                    self.chunk = chunk;
+                    self.offset = 0;
+                }
+                Some(Err(error)) => return Err(error),
+                None => return Ok(0),
+            }
+        }
+        let count = (self.chunk.len() - self.offset).min(buf.len());
+        buf[..count].copy_from_slice(&self.chunk[self.offset..self.offset + count]);
+        self.offset += count;
+        Ok(count)
+    }
+}
+
 fn parse_models_dev_bytes(bytes: &[u8]) -> Result<Vec<ModelInfo>, serde_json::Error> {
-    parse_models_dev_payload(bytes).map(|parsed| parsed.models)
+    parse_models_dev_reader(std::io::Cursor::new(bytes)).map(|parsed| parsed.models)
 }
 
 #[derive(Default)]
@@ -544,12 +700,14 @@ impl<'de> serde::de::Visitor<'de> for ModelsDevVisitor {
     {
         let providers = supported_providers();
         let mut buckets: Vec<ProviderBucket> = providers.iter().map(|_| ProviderBucket::default()).collect();
+        let mut pool = InternPool::default();
         let mut voices = VoiceCatalog::new();
         while let Some(provider_id) = map.next_key::<String>()? {
             if let Some(index) = providers.iter().position(|provider| provider.provider_id == provider_id) {
                 map.next_value_seed(ProviderSeed {
                     provider: &providers[index],
                     bucket: &mut buckets[index],
+                    pool: &mut pool,
                 })?;
             } else if is_voice_provider(&provider_id) {
                 let mut provider_voices = Vec::new();
@@ -990,6 +1148,7 @@ impl<'de> serde::de::Visitor<'de> for VoiceModelVisitor {
 struct ProviderSeed<'a> {
     provider: &'a ProviderCatalog,
     bucket: &'a mut ProviderBucket,
+    pool: &'a mut InternPool,
 }
 
 impl<'de> serde::de::DeserializeSeed<'de> for ProviderSeed<'_> {
@@ -1002,6 +1161,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for ProviderSeed<'_> {
         deserializer.deserialize_any(ProviderVisitor {
             provider: self.provider,
             bucket: self.bucket,
+            pool: self.pool,
         })
     }
 }
@@ -1009,6 +1169,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for ProviderSeed<'_> {
 struct ProviderVisitor<'a> {
     provider: &'a ProviderCatalog,
     bucket: &'a mut ProviderBucket,
+    pool: &'a mut InternPool,
 }
 
 impl<'de> serde::de::Visitor<'de> for ProviderVisitor<'_> {
@@ -1027,6 +1188,7 @@ impl<'de> serde::de::Visitor<'de> for ProviderVisitor<'_> {
                 map.next_value_seed(ModelsSeed {
                     provider: self.provider,
                     bucket: self.bucket,
+                    pool: self.pool,
                 })?;
             } else {
                 map.next_value::<serde::de::IgnoredAny>()?;
@@ -1077,6 +1239,7 @@ impl<'de> serde::de::Visitor<'de> for ProviderVisitor<'_> {
 struct ModelsSeed<'a> {
     provider: &'a ProviderCatalog,
     bucket: &'a mut ProviderBucket,
+    pool: &'a mut InternPool,
 }
 
 impl<'de> serde::de::DeserializeSeed<'de> for ModelsSeed<'_> {
@@ -1089,6 +1252,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for ModelsSeed<'_> {
         deserializer.deserialize_any(ModelsVisitor {
             provider: self.provider,
             bucket: self.bucket,
+            pool: self.pool,
         })
     }
 }
@@ -1096,6 +1260,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for ModelsSeed<'_> {
 struct ModelsVisitor<'a> {
     provider: &'a ProviderCatalog,
     bucket: &'a mut ProviderBucket,
+    pool: &'a mut InternPool,
 }
 
 impl<'de> serde::de::Visitor<'de> for ModelsVisitor<'_> {
@@ -1115,7 +1280,8 @@ impl<'de> serde::de::Visitor<'de> for ModelsVisitor<'_> {
                 provider: self.provider,
                 key: Some(&key),
             })?;
-            if let Some(model) = model {
+            if let Some(mut model) = model {
+                self.pool.intern_model(&mut model);
                 self.bucket.entries.push((key, model));
             }
         }
@@ -1130,7 +1296,8 @@ impl<'de> serde::de::Visitor<'de> for ModelsVisitor<'_> {
             provider: self.provider,
             key: None,
         })? {
-            if let Some(model) = model {
+            if let Some(mut model) = model {
+                self.pool.intern_model(&mut model);
                 self.bucket.entries.push((String::new(), model));
             }
         }
@@ -1183,6 +1350,7 @@ struct RawModel {
     temperature: Option<Value>,
     attachment: Option<Value>,
     modalities: Option<Value>,
+    freeform: Option<Value>,
     reasoning: Option<Value>,
     reasoning_options: Option<Value>,
     reasoning_options_camel: Option<Value>,
@@ -1204,6 +1372,7 @@ impl RawFields for RawModel {
             "temperature" => self.temperature.as_ref(),
             "attachment" => self.attachment.as_ref(),
             "modalities" => self.modalities.as_ref(),
+            "freeform" => self.freeform.as_ref(),
             "reasoning" => self.reasoning.as_ref(),
             "reasoning_options" => self.reasoning_options.as_ref(),
             "reasoningOptions" => self.reasoning_options_camel.as_ref(),
@@ -1267,6 +1436,7 @@ impl<'de> serde::de::Visitor<'de> for ModelVisitor<'_> {
                 "temperature" => raw.temperature = Some(map.next_value()?),
                 "attachment" => raw.attachment = Some(map.next_value()?),
                 "modalities" => raw.modalities = Some(map.next_value()?),
+                "freeform" => raw.freeform = Some(map.next_value()?),
                 "reasoning" => raw.reasoning = Some(map.next_value()?),
                 "reasoning_options" => raw.reasoning_options = Some(map.next_value()?),
                 "reasoningOptions" => raw.reasoning_options_camel = Some(map.next_value()?),
@@ -1279,7 +1449,7 @@ impl<'de> serde::de::Visitor<'de> for ModelVisitor<'_> {
                 }
             }
         }
-        Ok(to_model_info(self.provider, self.key, &raw))
+        Ok(to_model_info_owned(self.provider, self.key, raw))
     }
 
     // Non-object model entries are skipped, like `to_model_info`'s object
@@ -1484,61 +1654,109 @@ pub fn merge_models(mut models: Vec<ModelInfo>, extra: Vec<ModelInfo>) -> Vec<Mo
 /// maps are transient and dropped on return. Idempotent: re-running on
 /// already-interned models is a no-op in effect.
 pub fn intern_models(models: &mut [ModelInfo]) {
-    fn intern<T: serde::Serialize + ?Sized>(
-        map: &mut HashMap<String, Arc<T>>,
-        seen_ptrs: &mut HashMap<usize, Arc<T>>,
-        current: &Arc<T>,
-    ) -> Arc<T> {
-        // Already-shared values from an earlier intern pass reuse the
-        // canonical Arc without serializing again (idempotent re-runs on
-        // startup/refresh stay cheap); distinct ptrs with equal content
-        // still hash through the canonical string map.
-        let ptr = std::ptr::from_ref::<T>(current) as *const () as usize;
-        if let Some(shared) = seen_ptrs.get(&ptr) {
-            return Arc::clone(shared);
-        }
-        let key = serde_json::to_string(current).unwrap_or_default();
-        let canonical = Arc::clone(map.entry(key).or_insert_with(|| Arc::clone(current)));
-        seen_ptrs.insert(ptr, Arc::clone(&canonical));
-        canonical
+    let mut pool = InternPool::default();
+    for model in models {
+        pool.intern_model(model);
     }
-    let mut settings: HashMap<String, Arc<Value>> = HashMap::new();
-    let mut settings_ptrs: HashMap<usize, Arc<Value>> = HashMap::new();
-    let mut capabilities: HashMap<String, Arc<Value>> = HashMap::new();
-    let mut capabilities_ptrs: HashMap<usize, Arc<Value>> = HashMap::new();
-    let mut variants: HashMap<String, Arc<[Value]>> = HashMap::new();
-    let mut variants_ptrs: HashMap<usize, Arc<[Value]>> = HashMap::new();
-    let mut headers: HashMap<String, Arc<BTreeMap<String, String>>> = HashMap::new();
-    let mut headers_ptrs: HashMap<usize, Arc<BTreeMap<String, String>>> = HashMap::new();
-    let mut costs: HashMap<String, Arc<Value>> = HashMap::new();
-    let mut costs_ptrs: HashMap<usize, Arc<Value>> = HashMap::new();
-    let mut limits: HashMap<String, Arc<Value>> = HashMap::new();
-    let mut limits_ptrs: HashMap<usize, Arc<Value>> = HashMap::new();
-    for model in models.iter_mut() {
-        model.settings = intern(&mut settings, &mut settings_ptrs, &model.settings);
-        model.capabilities = intern(&mut capabilities, &mut capabilities_ptrs, &model.capabilities);
-        model.variants = intern(&mut variants, &mut variants_ptrs, &model.variants);
-        model.headers = intern(&mut headers, &mut headers_ptrs, &model.headers);
+}
+
+fn intern_shared<T: serde::Serialize + ?Sized>(
+    map: &mut HashMap<String, Arc<T>>,
+    seen_ptrs: &mut HashMap<usize, Arc<T>>,
+    current: &Arc<T>,
+) -> Arc<T> {
+    // Already-shared values from an earlier intern pass reuse the canonical
+    // Arc without serializing again. Only canonical pointers are cached:
+    // caching a temporary pointer that is about to be freed would let a
+    // later allocation at the same address alias an unrelated value.
+    let ptr = std::ptr::from_ref::<T>(current) as *const () as usize;
+    if let Some(shared) = seen_ptrs.get(&ptr) {
+        return Arc::clone(shared);
+    }
+    let key = serde_json::to_string(current).unwrap_or_default();
+    let canonical = match map.get(&key) {
+        Some(existing) => Arc::clone(existing),
+        None => {
+            let inserted = Arc::clone(current);
+            map.insert(key, Arc::clone(&inserted));
+            inserted
+        }
+    };
+    let canonical_ptr = std::ptr::from_ref::<T>(&canonical) as *const () as usize;
+    seen_ptrs.entry(canonical_ptr).or_insert_with(|| Arc::clone(&canonical));
+    canonical
+}
+
+#[derive(Default)]
+struct InternPool {
+    settings: HashMap<String, Arc<Value>>,
+    settings_ptrs: HashMap<usize, Arc<Value>>,
+    capabilities: HashMap<String, Arc<Value>>,
+    capabilities_ptrs: HashMap<usize, Arc<Value>>,
+    variants: HashMap<String, Arc<[Value]>>,
+    variants_ptrs: HashMap<usize, Arc<[Value]>>,
+    headers: HashMap<String, Arc<BTreeMap<String, String>>>,
+    headers_ptrs: HashMap<usize, Arc<BTreeMap<String, String>>>,
+    costs: HashMap<String, Arc<Value>>,
+    costs_ptrs: HashMap<usize, Arc<Value>>,
+    limits: HashMap<String, Arc<Value>>,
+    limits_ptrs: HashMap<usize, Arc<Value>>,
+}
+
+impl InternPool {
+    /// Share identical catalog JSON across every model seen by this pool.
+    /// Streaming parse calls this after each model so unique `Value` trees
+    /// are shared immediately and duplicates never raise peak memory.
+    fn intern_model(&mut self, model: &mut ModelInfo) {
+        model.settings = intern_shared(&mut self.settings, &mut self.settings_ptrs, &model.settings);
+        model.capabilities = intern_shared(&mut self.capabilities, &mut self.capabilities_ptrs, &model.capabilities);
+        model.variants = intern_shared(&mut self.variants, &mut self.variants_ptrs, &model.variants);
+        model.headers = intern_shared(&mut self.headers, &mut self.headers_ptrs, &model.headers);
         if let Some(current) = &model.cost {
-            let shared = intern(&mut costs, &mut costs_ptrs, current);
-            model.cost = Some(shared);
+            model.cost = Some(intern_shared(&mut self.costs, &mut self.costs_ptrs, current));
         }
         if let Some(current) = &model.limit {
-            let shared = intern(&mut limits, &mut limits_ptrs, current);
-            model.limit = Some(shared);
+            model.limit = Some(intern_shared(&mut self.limits, &mut self.limits_ptrs, current));
         }
     }
 }
 
 async fn fetch_live_catalog() -> anyhow::Result<(Vec<ModelInfo>, VoiceCatalog)> {
-    let body = crate::http_client()
+    use futures_util::StreamExt as _;
+
+    let response = crate::http_client()
         .get(MODELS_DEV_URL)
         .send()
         .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-    let parsed = parse_models_dev_payload(&body)?;
+        .error_for_status()?;
+    // Stream the body into a parked parser thread instead of buffering the
+    // whole models.dev document (~7 MiB) in memory first. Four chunks in
+    // flight is enough to keep the socket busy without retaining the body.
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(4);
+    let parse_task = tokio::task::spawn_blocking(move || parse_models_dev_reader(ChannelReader::new(rx)));
+    let mut stream = response.bytes_stream();
+    let mut stream_error: Option<reqwest::Error> = None;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(chunk) => {
+                if tx.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+            }
+            Err(error) => {
+                stream_error = Some(error);
+                break;
+            }
+        }
+    }
+    drop(tx);
+    let parsed = parse_task
+        .await
+        .map_err(|error| anyhow::anyhow!("models.dev parser task failed: {error}"))?;
+    if let Some(error) = stream_error {
+        return Err(error.into());
+    }
+    let parsed = parsed?;
     Ok((parsed.models, parsed.voices))
 }
 
@@ -1602,6 +1820,7 @@ pub fn is_reasoning_model(model: &ModelInfo) -> bool {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use serde_json::json;
 
@@ -1693,6 +1912,42 @@ mod tests {
                 "streaming/value parse mismatch for {payload}"
             );
         }
+    }
+
+    #[test]
+    fn streaming_parse_matches_value_parser_for_freeform_and_shares_variants() {
+        let payload = json!({
+            "opencode-go": {"models": {
+                "a": {
+                    "id": "a", "name": "A",
+                    "tool_call": true, "temperature": false,
+                    "attachment": true, "reasoning": true,
+                    "freeform": [{"type": "grammar"}],
+                    "modalities": {"input": ["text"], "output": ["text"]},
+                    "reasoning_options": [{"type": "effort", "values": ["low", "high"]}],
+                    "cost": {"input": 1}, "limit": {"context": 10}
+                },
+                "b": {
+                    "id": "b", "name": "B",
+                    "tool_call": true, "temperature": false,
+                    "attachment": true, "reasoning": true,
+                    "freeform": [{"type": "grammar"}],
+                    "modalities": {"input": ["text"], "output": ["text"]},
+                    "reasoning_options": [{"type": "effort", "values": ["low", "high"]}],
+                    "cost": {"input": 1}, "limit": {"context": 20}
+                }
+            }}
+        });
+        let bytes = serde_json::to_vec(&payload).expect("serialize payload");
+        let models = parse_models_dev_bytes(&bytes).expect("streaming parse");
+        assert_eq!(models, parse_models_dev(&payload));
+        assert_eq!(models[0].capabilities.get("freeform"), Some(&json!([{"type": "grammar"}])));
+        // Identical variant slices and capability trees are shared as soon
+        // as each streamed model is interned, before the next model arrives.
+        assert!(Arc::ptr_eq(&models[0].variants, &models[1].variants));
+        assert!(Arc::ptr_eq(&models[0].capabilities, &models[1].capabilities));
+        assert!(Arc::ptr_eq(&models[0].cost.as_ref().unwrap(), &models[1].cost.as_ref().unwrap()));
+        assert!(!Arc::ptr_eq(&models[0].limit.as_ref().unwrap(), &models[1].limit.as_ref().unwrap()));
     }
 
     #[test]
