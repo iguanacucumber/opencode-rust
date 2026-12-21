@@ -23,6 +23,55 @@ scripts/bench.sh
 # idle_rss_kb<TAB>model_n<TAB>model_avg_ms<TAB>...
 ```
 
+## Long-context workload benchmark
+
+`scripts/bench-workload.py` (run by `scripts/bench-readme.sh` after
+`scripts/bench-release.sh` in the CI `bench` job) exercises a realistic
+loaded session against the real server binary with deterministic local
+fixtures — no live provider or network access:
+
+1. Starts a throwaway server with hermetic config/cache directories and a
+   local OpenAI-compatible mock provider (dead `HTTPS_PROXY` blocks the
+   background models.dev refresh so it does not add noise) plus a temporary
+   SQLite DB and project directory.
+2. Seeds a session to ~200K estimated context tokens
+   (`BENCH_CONTEXT_TOKENS`, default 200000). The prompt-level skill is
+   attached on the workload turn, and the project contains:
+   - skill `.opencode/skills/bench/SKILL.md`,
+   - local QuickJS plugin `./bench-plugin` registered as tool `bench_plugin`,
+   - local stdio MCP server `benchmcp` exposing `ping` as `benchmcp_ping`,
+   - 8 generated PNG fixtures (`BENCH_IMAGE_BYTES`, default 256 KiB each).
+3. Sends one workload turn whose mock response requests 8 `subagent` tool
+   calls, 8 `read` calls on the PNGs, one `skill` load, one plugin tool call,
+   and one MCP tool call. All 8 subagent provider requests meet at a barrier
+   in the mock provider, so the benchmark fails unless all 8 run
+   concurrently. Child completions are then released one at a time so each
+   `<background-result>` parent wake is exercised serially and measured.
+4. Measures the server process for the whole workload window:
+   - RAM: `/proc/<pid>/status` `VmHWM` (peak RSS) + 10 ms `VmRSS` sampling
+     and final `VmRSS`; `idle_rss_kb` is sampled after readiness settle,
+   - CPU: `/proc/<pid>/stat` `utime` + `stime` delta (user/sys/total ms) and
+     `cpu_pct = cpu_ms / wall_ms * 100` (can exceed 100% on multi-core
+     runners; it is server-process CPU, not MCP child process CPU).
+5. Verifies all 8 image tool results, 8 distinct completed subagent jobs,
+   the 8 synthetic completion notices, skill/plugin/MCP tool results, and
+   the plugin/skill inventory before printing one TSV header + data row.
+
+Reproduce locally after a release build:
+
+```sh
+python3 scripts/bench-workload.py --bin target/release/opencode-rust
+scripts/bench-readme.sh   # runs release bench + workload, rewrites README section
+```
+
+Caveats: the mock provider stubs model latency/token usage, so this measures
+server-side request serialization, tool execution, context retention, plugin
+hook/QuickJS overhead, image read/externalization, MCP call overhead, and
+subagent session/wake handling — not provider network or model compute time.
+Image fixtures are synthetic PNG-signature files of fixed byte size (the read
+tool base64-encodes them without decoding pixels). Numbers are single-run on
+shared CI runners; compare trends, not exact values.
+
 ## Results — 2026-12-12
 
 Single run, one machine, sequential curl (new connection per
