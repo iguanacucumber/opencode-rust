@@ -950,28 +950,16 @@ pub(crate) async fn session_skill_activate(
         "content": [{"type": "text", "text": text.clone()}],
         "time": {"created": crate::types::now_ms()},
     });
-    let loaded_messages = s.engine.messages(&id);
+    s.engine.hydrate_session_info(&id);
+    s.engine.db.insert_message(&id, &msg).ok();
     {
         let mut guard = s.engine.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.contains_key(&id) {
-            guard.insert(
-                id.clone(),
-                crate::session::SessionState {
-                    info: info.clone(),
-                    messages: loaded_messages.clone(),
-                    messages_loaded: true,
-                },
-            );
-        }
-        if let Some(sess) = guard.get_mut(&id) {
-            if !sess.messages_loaded {
-                sess.messages = loaded_messages;
-                sess.messages_loaded = true;
-            }
+        if let Some(sess) = guard.get_mut(&id)
+            && sess.messages_loaded
+        {
             sess.messages.push(msg.clone());
         }
     }
-    s.engine.db.insert_message(&id, &msg).ok();
     let event_data = json!({"id": skill_id, "name": skill_name, "text": text});
     s.engine.emit_session_event(&id, "session.skill.activated", event_data.clone());
     let resume = parsed.get("resume").and_then(Value::as_bool).unwrap_or(true);
