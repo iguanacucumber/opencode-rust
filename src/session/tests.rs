@@ -1866,6 +1866,110 @@ fn externalize_skips_missing_or_invalid_data() {
     assert_eq!(engine.db.list_blob_hashes().unwrap(), vec![crate::storage::sha256_hex(b"hello")]);
 }
 
+/// With `experimental.media_blob` on (the default dev channel), new tool
+/// results externalize inline `data:` images before storage, old inline rows
+/// migrate lazily row-by-row when loaded, and fork copies re-record blob refs
+/// under the fork's own message ids.
+#[test]
+fn tool_media_externalizes_migrates_and_forks_refs() {
+    use base64::Engine as _;
+    let root = move_temp_root("tool-media");
+    let directory = root.display().to_string();
+    let engine = engine_at(&directory);
+    let info = engine
+        .create_session_with(CreateSessionInput {
+            title: Some("Tool media".to_string()),
+            location: Some(serde_json::json!({"directory": directory})),
+            ..Default::default()
+        })
+        .expect("create session");
+    assert!(crate::config::experimental_media_blob(&directory));
+    let sid = info.get("id").and_then(Value::as_str).unwrap().to_string();
+    let png = b"\x89PNG\r\n\x1a\nsmall-tool-media";
+    let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+    let data_uri = format!("data:image/png;base64,{encoded}");
+    let hash = crate::storage::sha256_hex(png);
+    let msg = serde_json::json!({
+        "id": "msg_tool_media",
+        "sessionID": sid,
+        "type": "assistant",
+        "role": "assistant",
+        "agent": "build",
+        "model": {"id": "m", "providerID": "p"},
+        "content": [{
+            "type": "tool", "id": "call_1", "name": "read", "executed": false,
+            "state": {"status": "completed", "input": {}, "content": [
+                {"type": "text", "text": "Image read successfully: shot.png [image/png]"},
+                {"type": "file", "uri": data_uri, "mime": "image/png", "name": "shot.png"}
+            ]},
+            "time": {"created": 1, "ran": 1, "completed": 1}
+        }],
+        "time": {"created": 1, "completed": 2}
+    });
+    engine.push_message(&sid, msg.clone());
+
+    let ref_uri = format!("media:{hash}");
+    let stored = engine.db.list_messages(&sid).unwrap();
+    assert_eq!(stored[0]["content"][0]["state"]["content"][1]["uri"], serde_json::json!(ref_uri));
+    assert_eq!(engine.db.get_blob(&hash).unwrap(), Some((png.to_vec(), "image/png".to_string())));
+    assert!(
+        engine.db.refs_for_blob(&hash).unwrap().iter().any(|r| {
+            r["sessionID"] == serde_json::json!(sid) && r["messageID"] == serde_json::json!("msg_tool_media")
+        })
+    );
+    let chat = engine.to_chat(&sid);
+    let tool = chat.iter().find(|m| m.role == "tool").expect("tool message");
+    let content = tool.content.as_ref().and_then(Value::as_array).expect("tool content");
+    let media_data = content
+        .iter()
+        .find_map(|part| part.pointer("/media/data").and_then(Value::as_str))
+        .expect("hydrated media data");
+    assert_eq!(media_data, encoded);
+
+    // Simulate a pre-externalization DB row (inline data URI) under a fresh
+    // DB-only session; loading it migrates the row and records refs.
+    let legacy_id = "ses_legacy_media";
+    engine
+        .db
+        .upsert_session(&serde_json::json!({
+            "id": legacy_id,
+            "directory": directory,
+            "location": {"directory": directory},
+            "time": {"created": 10, "updated": 10}
+        }))
+        .unwrap();
+    let mut legacy = msg.clone();
+    legacy["id"] = serde_json::json!("msg_legacy_media");
+    legacy["sessionID"] = serde_json::json!(legacy_id);
+    legacy["content"][0]["state"]["content"][1]["uri"] = serde_json::json!(data_uri);
+    engine.db.insert_message(legacy_id, &legacy).unwrap();
+    assert!(engine.hydrate_session(legacy_id));
+    let migrated = engine.db.list_messages(legacy_id).unwrap();
+    assert_eq!(migrated[0]["content"][0]["state"]["content"][1]["uri"], serde_json::json!(ref_uri));
+    assert!(engine.db.refs_for_blob(&hash).unwrap().iter().any(|r| {
+        r["sessionID"] == serde_json::json!(legacy_id) && r["messageID"] == serde_json::json!("msg_legacy_media")
+    }));
+
+    // Forking the externalized session records refs for the copied message id.
+    let fork = engine.fork_session_before(&sid, None).expect("fork");
+    let fork_id = fork.get("id").and_then(Value::as_str).unwrap().to_string();
+    let fork_messages = engine.db.list_messages(&fork_id).unwrap();
+    let fork_message_id = fork_messages
+        .iter()
+        .find(|m| m["type"] == "assistant")
+        .and_then(|m| m["id"].as_str())
+        .expect("fork copied assistant message")
+        .to_string();
+    assert!(
+        engine.db.refs_for_blob(&hash).unwrap().iter().any(|r| {
+            r["sessionID"] == serde_json::json!(fork_id) && r["messageID"] == serde_json::json!(fork_message_id)
+        }),
+        "fork copy must record its own blob ref: {:?}",
+        engine.db.refs_for_blob(&hash).unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// An already-external `media:<hash>` ref passes through as a
 /// ref part without needing inline bytes.
 #[test]

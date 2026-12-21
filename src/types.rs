@@ -117,6 +117,21 @@ pub trait Provider: Send + Sync {
         trace_headers: &'a [(String, String)],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>>;
 
+    /// Owned-message variant used by production call paths so providers can
+    /// release the materialized transcript before serializing/sending the
+    /// request body. Defaults to borrowing through `stream_chat` for simple
+    /// test providers.
+    fn stream_chat_owned<'a>(
+        &'a self,
+        model: &'a ModelInfo,
+        messages: Vec<ChatMessage>,
+        tools: &'a [ToolDef],
+        session_id: &'a str,
+        trace_headers: &'a [(String, String)],
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
+        Box::pin(async move { self.stream_chat(model, &messages, tools, session_id, trace_headers).await })
+    }
+
     /// Transcribe audio with a transcription model. Providers that do not
     /// implement the media API fail with a provider error.
     fn transcribe<'a>(

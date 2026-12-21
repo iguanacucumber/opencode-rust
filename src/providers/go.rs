@@ -225,7 +225,7 @@ pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]
     body.insert("model".to_owned(), Value::String(model.model_id.clone()));
     body.insert(
         "messages".to_owned(),
-        serde_json::to_value(crate::providers::openai_compatible_messages_with_custom(messages, &customs))?,
+        crate::providers::openai_compatible_messages_value(messages, &customs)?,
     );
     body.insert("stream".to_owned(), Value::Bool(true));
     body.insert("stream_options".to_owned(), json!({ "include_usage": true }));
@@ -1252,6 +1252,17 @@ impl Provider for GoProvider {
         session_id: &'a str,
         trace_headers: &'a [(String, String)],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
+        self.stream_chat_owned(model, messages.to_vec(), tools, session_id, trace_headers)
+    }
+
+    fn stream_chat_owned<'a>(
+        &'a self,
+        model: &'a ModelInfo,
+        messages: Vec<ChatMessage>,
+        tools: &'a [ToolDef],
+        session_id: &'a str,
+        trace_headers: &'a [(String, String)],
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
         Box::pin(async move {
             // Only the env-var *name* appears in errors, never the key.
             if self.resolved_api_key().is_none() {
@@ -1266,13 +1277,13 @@ impl Provider for GoProvider {
             let custom_fields = crate::providers::freeform::custom_fields(model, tools);
             let (body, headers, url, label) = match kind {
                 NativeApi::Anthropic => (
-                    build_anthropic_body(model, messages, tools)?,
+                    build_anthropic_body(model, &messages, tools)?,
                     self.build_native_headers(model, session_id, trace_headers),
                     native_url_for(&self.base_url, model),
                     "anthropic",
                 ),
                 NativeApi::Responses => (
-                    build_responses_body(model, messages, tools)?,
+                    build_responses_body(model, &messages, tools)?,
                     self.build_headers(model, session_id, trace_headers),
                     native_url_for(&self.base_url, model),
                     "responses",
@@ -1281,16 +1292,28 @@ impl Provider for GoProvider {
                     let base = self.base_url.trim_end_matches('/');
                     let path = chat_path_for(model);
                     (
-                        build_body(model, messages, tools)?,
+                        build_body(model, &messages, tools)?,
                         self.build_headers(model, session_id, trace_headers),
                         format!("{base}{path}"),
                         "chat",
                     )
                 }
             };
-            let response = crate::providers::with_retry(&self.retry, || apply_headers(self.client.post(&url), &headers).json(&body).send())
-                .await
-                .with_context(|| format!("opencode-go {label} request failed"))?;
+            drop(messages);
+            let body_bytes = serde_json::to_vec(&body).context("serialize opencode-go request body")?;
+            drop(body);
+            let needs_json_content_type = !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+            let response = crate::providers::with_retry(&self.retry, || {
+                let request = apply_headers(self.client.post(&url), &headers);
+                let request = if needs_json_content_type {
+                    request.header(reqwest::header::CONTENT_TYPE, "application/json")
+                } else {
+                    request
+                };
+                request.body(body_bytes.clone()).send()
+            })
+            .await
+            .with_context(|| format!("opencode-go {label} request failed"))?;
             let status = response.status();
             if !status.is_success() {
                 let text = truncate_body(&response.text().await.unwrap_or_default(), 512);

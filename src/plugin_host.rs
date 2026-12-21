@@ -2296,7 +2296,29 @@ pub(crate) async fn call_plugin_tool_async(location: &str, id: &str, input: &Jso
         })
 }
 
+/// Whether `location` has an active plugin. Lets hook callers skip building
+/// and serializing rich payloads when no plugin can consume them.
+pub(crate) fn has_active_plugins(location: &str) -> bool {
+    crate::plugin_rpc::loaded_location_has_active_plugins(location).unwrap_or(false)
+}
+
+/// Async variant: first-time plugin discovery/loading runs on the blocking
+/// pool (QuickJS setup can take milliseconds), then later calls use the
+/// cached registry state synchronously.
+pub(crate) async fn has_active_plugins_async(location: &str) -> bool {
+    if let Some(active) = crate::plugin_rpc::loaded_location_has_active_plugins(location) {
+        return active;
+    }
+    let location = location.to_string();
+    tokio::task::spawn_blocking(move || crate::plugin_rpc::location_has_active_plugins(&location))
+        .await
+        .unwrap_or(false)
+}
+
 pub(crate) async fn trigger_hook_async(location: &str, domain: &str, name: &str, event: &JsonValue) -> Result<JsonValue, String> {
+    if !has_active_plugins_async(location).await {
+        return Ok(event.clone());
+    }
     let location = location.to_string();
     let domain = domain.to_string();
     let name = name.to_string();

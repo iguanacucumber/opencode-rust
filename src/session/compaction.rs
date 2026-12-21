@@ -139,10 +139,9 @@ fn compaction_jobs_enabled(directory: &str) -> bool {
 /// Select the verbatim recent tail kept beside the summary
 /// (`splitConversation`). Returns the first kept message id, or `None` when
 /// the whole conversation is summarized and no tail is kept.
-fn select_keep_id(engine: &Engine, id: &str, previous: Option<&Value>, keep: u64) -> Result<Option<String>, String> {
-    let messages = engine.context_messages(id);
+fn select_keep_id(messages: &[Value], previous: Option<&Value>, keep: u64) -> Result<Option<String>, String> {
     let mut entries: Vec<(String, String, bool)> = Vec::new();
-    for message in &messages {
+    for message in messages {
         let text = recent_text_for_message(message);
         if text.is_empty() {
             continue;
@@ -215,6 +214,9 @@ async fn apply_compaction_hook(
     messages: &mut Vec<ChatMessage>,
     options: &mut Value,
 ) -> Result<HookOutcome, String> {
+    if !crate::plugin_host::has_active_plugins_async(directory).await {
+        return Ok(HookOutcome { result: None });
+    }
     let event = json!({
         "sessionID": session_id,
         "agent": agent,
@@ -451,7 +453,8 @@ impl Engine {
         allow_running: bool,
     ) -> Result<Value, SessionError> {
         let info = self.find_info(id).ok_or_else(|| SessionError::NotFound(id.to_string()))?;
-        self.ensure_loaded(id, &info);
+        self.ensure_info_loaded(id, &info);
+        self.migrate_inline_tool_media(id);
         if !allow_running {
             self.ensure_not_running(id)?;
         }
@@ -471,17 +474,14 @@ impl Engine {
         if reason == "manual" {
             self.deliver_pending_inbox_id(id, &compaction_id);
         }
-        let previous = self
-            .context_messages(id)
-            .into_iter()
-            .next()
-            .filter(|message| is_completed_compaction(message));
+        let context = self.context_messages(id);
+        let previous = context.first().cloned().filter(is_completed_compaction);
         let previous_legacy = previous
             .as_ref()
             .and_then(|message| message.get("summary").and_then(Value::as_str))
             .is_some_and(|summary| summary.contains("## Additional Context"));
         let keep = compaction_keep_tokens(&directory);
-        let split = select_keep_id(self, id, previous.as_ref(), keep);
+        let split = select_keep_id(&context, previous.as_ref(), keep);
         let keep_id = match split {
             Ok(value) => value,
             Err(error) => return self.publish_compaction_unavailable(id, reason, input_id, delivery, &error),
@@ -495,10 +495,11 @@ impl Engine {
         self.emit_session_event(id, "session.compaction.started", started_data);
 
         let mut messages: Vec<ChatMessage> = self
-            .to_chat_values(Some(id), self.context_messages(id).iter())
+            .to_chat_values(Some(id), context.iter())
             .into_iter()
             .filter(|message| message.role != "system")
             .collect();
+        drop(context);
         let mut system = system_prompt(&directory);
         let mut options = json!({});
         let hook_outcome = apply_compaction_hook(&directory, id, &agent_id, &model, &mut system, &mut messages, &mut options)
@@ -535,17 +536,31 @@ impl Engine {
             let request_model = apply_options_to_model(&model, &options);
             let mut request_messages = messages;
             if !system.is_empty() {
-                request_messages.insert(0, ChatMessage::text("system", system));
+                request_messages.insert(0, ChatMessage::text("system", system.clone()));
             }
             let mut last_text = String::new();
             for attempt in 0..2 {
-                let mut attempt_messages = request_messages.clone();
+                let mut attempt_messages = if attempt == 0 {
+                    std::mem::take(&mut request_messages)
+                } else {
+                    // Retry path: rebuild the base transcript instead of
+                    // retaining/cloning a full media-laden copy across attempts.
+                    let mut rebuilt: Vec<ChatMessage> = self
+                        .to_chat_values(Some(id), self.context_messages(id).iter())
+                        .into_iter()
+                        .filter(|message| message.role != "system")
+                        .collect();
+                    if !system.is_empty() {
+                        rebuilt.insert(0, ChatMessage::text("system", system.clone()));
+                    }
+                    rebuilt
+                };
                 attempt_messages.push(ChatMessage::text("user", prompt.clone()));
                 if attempt == 1 {
                     attempt_messages.push(ChatMessage::text("user", NUDGE));
                 }
                 let result = self
-                    .stream_compaction_request(provider.as_ref(), &request_model, &attempt_messages, id)
+                    .stream_compaction_request(provider.as_ref(), &request_model, attempt_messages, id)
                     .await;
                 if result.usage.is_object() {
                     let (tokens, cost) = recorded_usage(&request_model, &result.usage);
@@ -710,7 +725,7 @@ impl Engine {
         &self,
         provider: &dyn Provider,
         model: &ModelInfo,
-        messages: &[ChatMessage],
+        messages: Vec<ChatMessage>,
         session_id: &str,
     ) -> CompactionRequestResult {
         let mut result = CompactionRequestResult {
@@ -719,7 +734,7 @@ impl Engine {
             finish: None,
             error: None,
         };
-        match provider.stream_chat(model, messages, &[], session_id, &[]).await {
+        match provider.stream_chat_owned(model, messages, &[], session_id, &[]).await {
             Ok(mut stream) => {
                 while let Some(event) = stream.next().await {
                     match event {
@@ -795,15 +810,21 @@ impl Engine {
         });
         let reserve = buffer.unwrap_or_else(|| (context_window * 0.15).max(16_000.0));
         let ceiling = (context_window - reserve).max(0.0);
-        let messages = self.context_messages(id);
-        if messages
-            .last()
-            .is_some_and(|message| message.get("type").and_then(Value::as_str) == Some("compaction"))
-        {
+        let (last_is_compaction, estimated) = match self.cached_context_token_estimate(id) {
+            Some(cached) => cached,
+            None => {
+                let messages = self.context_messages(id);
+                let last_is_compaction = messages
+                    .last()
+                    .is_some_and(|message| message.get("type").and_then(Value::as_str) == Some("compaction"));
+                let estimated = estimate_tokens(messages.iter().map(message_char_estimate).sum());
+                (last_is_compaction, estimated)
+            }
+        };
+        if last_is_compaction {
             return false;
         }
-        let estimated = estimate_tokens(messages.iter().map(message_char_estimate).sum()) as f64;
-        if estimated < ceiling {
+        if (estimated as f64) < ceiling {
             return false;
         }
         let result = self.compact_async(id, "auto", None, "steer", true).await;

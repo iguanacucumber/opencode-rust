@@ -79,6 +79,9 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 chrono-tz = "0.9"
 # Buffered/streaming gzip for ETag/304 and /api/event parity (upstream compression middleware).
 flate2 = "1"
+# Safe wrapper around glibc malloc_trim/mallopt; keeps unsafe_code forbidden
+# in the server crate while allowing freed request/media buffers to return to the OS.
+allocator-trim = { path = "crates/allocator-trim" }
 
 [dev-dependencies]
 # Black-box machine-link interop test (tests/official_experimental.rs

@@ -2125,7 +2125,10 @@ async fn session_compact(State(s): State<AppState>, Path(id): Path<String>, body
             e => (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e.to_string()))).into_response(),
         };
     }
-    match s.engine.compact_async(&id, "manual", Some(&compaction_id), delivery, false).await {
+    let result = s.engine.compact_async(&id, "manual", Some(&compaction_id), delivery, false).await;
+    s.engine.release_loaded_transcript(&id);
+    allocator_trim::trim();
+    match result {
         Ok(msg) => {
             let response_id = msg.get("id").cloned().unwrap_or(json!(compaction_id));
             let created = msg.pointer("/time/created").cloned().unwrap_or(json!(crate::types::now_ms()));
@@ -3616,8 +3619,17 @@ async fn shutdown_signal() {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Must run before the tokio runtime spawns worker threads so glibc uses
+    // one arena and returns freed media/request buffers promptly.
+    allocator_trim::configure();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(server_main())
+}
+
+async fn server_main() -> anyhow::Result<()> {
     let cli_args: Vec<String> = std::env::args().collect();
     // Hidden detached PTY daemon mode (spawned by the server itself
     // in `OPENCODE_RUST_PTY_ROOT` mode): owns terminals on the

@@ -6,7 +6,7 @@ pub mod openrouter;
 use crate::types::{
     ChatMessage, ModelInfo, Provider, ProviderInfo, StreamEvent, TranscriptionInput, TranscriptionOutput, TranscriptionTiming,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -1011,14 +1011,100 @@ fn tool_object_text(map: &serde_json::Map<String, Value>) -> String {
 /// filename?}`.
 #[must_use]
 pub fn internal_media_part(mime: &str, data_b64: &str, name: Option<&str>) -> Value {
-    let mut part = serde_json::json!({
-        "type": "media",
-        "media": {"type": "base64", "mime": mime, "data": data_b64},
-    });
+    internal_media_part_owned(mime.to_owned(), data_b64.to_owned(), name)
+}
+
+/// Owned-string variant of [`internal_media_part`] that moves the base64
+/// payload into the JSON value instead of cloning it a second time. Large
+/// media payloads make this copy difference significant.
+pub fn internal_media_part_owned(mime: String, data_b64: String, name: Option<&str>) -> Value {
+    let mut media = Map::new();
+    media.insert("type".to_string(), Value::String("base64".to_string()));
+    media.insert("mime".to_string(), Value::String(mime));
+    media.insert("data".to_string(), Value::String(data_b64));
+    let mut part = Map::new();
+    part.insert("type".to_string(), Value::String("media".to_string()));
+    part.insert("media".to_string(), Value::Object(media));
     if let Some(name) = name.filter(|name| !name.is_empty()) {
-        part["filename"] = Value::String(name.to_owned());
+        part.insert("filename".to_string(), Value::String(name.to_owned()));
     }
-    part
+    Value::Object(part)
+}
+
+fn data_url_mime(url: &str) -> Option<Option<String>> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, _) = rest.split_once(',')?;
+    let mime = meta
+        .split(';')
+        .next()
+        .map(|mime| mime.trim().to_ascii_lowercase())
+        .filter(|mime| !mime.is_empty());
+    Some(mime)
+}
+
+/// Cheap metadata extraction for a media content part (mime + filename)
+/// without cloning its base64 payload. Returns `None` for non-media parts.
+pub(crate) fn media_part_meta(part: &Value) -> Option<(String, Option<String>)> {
+    let kind = part.get("type").and_then(Value::as_str)?;
+    let name_of = |part: &Value| {
+        part.get("filename")
+            .or_else(|| part.get("name"))
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    };
+    if kind == "media" {
+        let media = part.get("media")?;
+        let mime = media
+            .get("mime")
+            .or_else(|| media.get("mediaType"))
+            .and_then(Value::as_str)?
+            .to_string();
+        return Some((mime, name_of(part)));
+    }
+    if kind == "image_url" || kind == "video_url" {
+        let wrapper = part.get(kind)?;
+        let url = wrapper.get("url").and_then(Value::as_str).or_else(|| wrapper.as_str())?;
+        let mime = data_url_mime(url)?
+            .unwrap_or_else(|| if kind == "image_url" { "image/png" } else { "video/mp4" }.to_string());
+        return Some((mime, name_of(part)));
+    }
+    if kind == "input_audio" {
+        let audio = part.get("input_audio")?;
+        let data = audio.get("data").and_then(Value::as_str)?;
+        let format = audio
+            .get("format")
+            .and_then(Value::as_str)
+            .unwrap_or("wav")
+            .trim()
+            .to_ascii_lowercase();
+        let mime = match data_url_mime(data) {
+            Some(Some(mime)) => mime,
+            Some(None) => format!("audio/{format}"),
+            None => match format.as_str() {
+                "mp3" | "mpeg" => "audio/mpeg".to_string(),
+                "wav" | "wave" => "audio/wav".to_string(),
+                other if !other.is_empty() => format!("audio/{other}"),
+                _ => "audio/wav".to_string(),
+            },
+        };
+        return Some((mime, None));
+    }
+    if kind == "file" {
+        let file = part.get("file")?;
+        let data_url = file.get("file_data").and_then(Value::as_str)?;
+        let mime = data_url_mime(data_url)?.unwrap_or_else(|| "application/pdf".to_string());
+        return Some((mime, name_of(part)));
+    }
+    None
+}
+
+fn is_canonical_internal_media_part(part: &Value) -> bool {
+    part.get("type").and_then(Value::as_str) == Some("media")
+        && part.pointer("/media/type").and_then(Value::as_str) == Some("base64")
+        && part.pointer("/media/mime").and_then(Value::as_str).is_some()
+        && part.pointer("/media/data").and_then(Value::as_str).is_some()
+        && part.get("filename").is_none_or(Value::is_string)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1222,16 +1308,26 @@ pub(crate) fn filter_unsupported_media(messages: &mut [ChatMessage], model: &Mod
             continue;
         };
         for part in parts.iter_mut() {
-            let Some(media) = media_part_data(part) else {
+            let Some((mime, name)) = media_part_meta(part) else {
                 continue;
             };
-            if let Some(error) = unsupported_media_replacement(&media, model) {
+            // The replacement decision only needs mime/name; avoid cloning the
+            // base64 payload just to test support.
+            let meta = ContentMedia {
+                mime,
+                data: String::new(),
+                name,
+            };
+            if let Some(error) = unsupported_media_replacement(&meta, model) {
                 *part = serde_json::json!({"type": "text", "text": error});
-            } else {
+            } else if !is_canonical_internal_media_part(part)
+                && let Some(media) = media_part_data(part)
+            {
                 // Normalize any already-lowered media part back to the
                 // canonical internal shape so every adapter shares one
                 // lowering path.
-                *part = internal_media_part(&media.mime, &media.data, media.name.as_deref());
+                let ContentMedia { mime, data, name } = media;
+                *part = internal_media_part_owned(mime, data, name.as_deref());
             }
         }
     }
@@ -1284,6 +1380,69 @@ pub(crate) fn openai_compatible_messages_with_custom(messages: &[ChatMessage], c
         .collect();
     freeform::rewrite_chat_tool_calls(&mut out, customs);
     out
+}
+
+/// Build one OpenAI-compatible message object from already-owned content and
+/// borrowed small fields. Moves `content` instead of cloning it again, and
+/// applies the same tool-error normalization and custom-tool call rewrite as
+/// [`openai_compatible_messages_with_custom`].
+pub(crate) fn openai_compatible_message_value_owned(
+    role: &str,
+    content: Option<Value>,
+    tool_calls: Option<&Value>,
+    tool_call_id: Option<&str>,
+    name: Option<&str>,
+    customs: &freeform::CustomTools,
+) -> Value {
+    let mut object = Map::new();
+    object.insert("role".to_owned(), Value::String(role.to_owned()));
+    if let Some(content) = content {
+        object.insert("content".to_owned(), content);
+    }
+    if let Some(tool_calls) = tool_calls {
+        let mut tool_calls = tool_calls.clone();
+        if !customs.is_empty() && role.eq_ignore_ascii_case("assistant") {
+            freeform::rewrite_chat_tool_calls_value(&mut tool_calls, customs);
+        }
+        object.insert("tool_calls".to_owned(), tool_calls);
+    }
+    if let Some(tool_call_id) = tool_call_id {
+        object.insert("tool_call_id".to_owned(), Value::String(tool_call_id.to_owned()));
+    }
+    if let Some(name) = name {
+        object.insert("name".to_owned(), Value::String(name.to_owned()));
+    }
+    Value::Object(object)
+}
+
+pub(crate) fn openai_compatible_message_value(message: &ChatMessage, customs: &freeform::CustomTools) -> Value {
+    let content = message.content.as_ref().map(|content| {
+        if content_is_tool_error(Some(content)) {
+            Value::String(message_content_text(Some(content)))
+        } else {
+            content.clone()
+        }
+    });
+    openai_compatible_message_value_owned(
+        &message.role,
+        content,
+        message.tool_calls.as_ref(),
+        message.tool_call_id.as_deref(),
+        message.name.as_deref(),
+        customs,
+    )
+}
+
+/// Directly lower `messages` into the JSON array value for a request body,
+/// avoiding the intermediate cloned `Vec<ChatMessage>` + second serialization
+/// pass that duplicates large base64 media payloads.
+pub(crate) fn openai_compatible_messages_value(messages: &[ChatMessage], customs: &freeform::CustomTools) -> anyhow::Result<Value> {
+    Ok(Value::Array(
+        messages
+            .iter()
+            .map(|message| openai_compatible_message_value(message, customs))
+            .collect(),
+    ))
 }
 
 /// Stateful OpenAI chat-completions SSE parser. It carries custom
@@ -1679,7 +1838,7 @@ pub async fn generate_text_traced(
     }
     messages.push(ChatMessage::text("user", prompt.to_owned()));
     let mut stream = provider
-        .stream_chat(&model, &messages, &[], "generate", trace_headers)
+        .stream_chat_owned(&model, messages, &[], "generate", trace_headers)
         .await
         .map_err(|e| provider_error(e.to_string()))?;
     use futures_util::StreamExt;

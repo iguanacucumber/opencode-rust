@@ -681,7 +681,7 @@ async fn run_chat_transcription(
         ));
     };
     let stateless_session = crate::types::gen_id("ses");
-    let mut stream = match provider.stream_chat(&model, &messages, &[], &stateless_session, &[]).await {
+    let mut stream = match provider.stream_chat_owned(&model, messages, &[], &stateless_session, &[]).await {
         Ok(stream) => stream,
         Err(error) => return Err(media_provider_failure(provider_id, error)),
     };

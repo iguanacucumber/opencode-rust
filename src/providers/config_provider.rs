@@ -2514,94 +2514,148 @@ fn openai_audio_format(mime: &str) -> String {
     }
 }
 
-fn openai_media_part(media: &crate::providers::ContentMedia) -> Option<Value> {
-    let bare = media.mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    let data_url = format!("data:{bare};base64,{}", media.data);
+fn openai_media_part_owned(media: crate::providers::ContentMedia) -> Option<Value> {
+    let crate::providers::ContentMedia { mime, data, name } = media;
+    let bare = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     if bare.starts_with("audio/") {
-        return Some(json!({
-            "type": "input_audio",
-            "input_audio": {
-                "data": media.data,
-                "format": openai_audio_format(&bare),
-            }
-        }));
+        let mut audio = Map::new();
+        audio.insert("data".to_string(), Value::String(data));
+        audio.insert("format".to_string(), Value::String(openai_audio_format(&bare)));
+        let mut part = Map::new();
+        part.insert("type".to_string(), Value::String("input_audio".to_string()));
+        part.insert("input_audio".to_string(), Value::Object(audio));
+        return Some(Value::Object(part));
     }
-    if bare == "application/pdf" {
-        return Some(json!({
-            "type": "file",
-            "file": {
-                "filename": media.name.as_deref().unwrap_or("document.pdf"),
-                "file_data": data_url,
-            }
-        }));
+    let is_pdf = bare == "application/pdf";
+    let is_video = bare.starts_with("video/");
+    let is_image = bare.starts_with("image/");
+    if !is_pdf && !is_video && !is_image {
+        return None;
     }
-    if bare.starts_with("video/") {
-        return Some(json!({"type": "video_url", "video_url": {"url": data_url}}));
+    let mut data_url = String::with_capacity("data:;base64,".len() + bare.len() + data.len());
+    data_url.push_str("data:");
+    data_url.push_str(&bare);
+    data_url.push_str(";base64,");
+    data_url.push_str(&data);
+    drop(data);
+    let mut part = Map::new();
+    if is_pdf {
+        let mut file = Map::new();
+        file.insert(
+            "filename".to_string(),
+            Value::String(name.unwrap_or_else(|| "document.pdf".to_string())),
+        );
+        file.insert("file_data".to_string(), Value::String(data_url));
+        part.insert("type".to_string(), Value::String("file".to_string()));
+        part.insert("file".to_string(), Value::Object(file));
+        return Some(Value::Object(part));
     }
-    if bare.starts_with("image/") {
-        return Some(json!({"type": "image_url", "image_url": {"url": data_url}}));
-    }
-    None
+    let (kind, key) = if is_video {
+        ("video_url", "video_url")
+    } else {
+        ("image_url", "image_url")
+    };
+    let mut wrapper = Map::new();
+    wrapper.insert("url".to_string(), Value::String(data_url));
+    part.insert("type".to_string(), Value::String(kind.to_string()));
+    part.insert(key.to_string(), Value::Object(wrapper));
+    Some(Value::Object(part))
+}
+
+fn openai_text_part_value(text: &str) -> Value {
+    let mut part = Map::new();
+    part.insert("type".to_string(), Value::String("text".to_string()));
+    part.insert("text".to_string(), Value::String(text.to_owned()));
+    Value::Object(part)
 }
 
 /// Lower canonical internal media parts (and already-lowered OpenAI content
-/// parts) for Chat Completions. Tool-result media is hoisted into a trailing
-/// `user` attachment message, mirroring upstream `openai-chat.ts`
-/// `lowerToolMessages`/`flushAttachments`.
-fn lower_openai_chat_messages(messages: &[ChatMessage], customs: &crate::providers::freeform::CustomTools) -> Vec<ChatMessage> {
-    let mut out: Vec<ChatMessage> = Vec::new();
+/// parts) for Chat Completions into the wire JSON array. Tool-result media is
+/// hoisted into a trailing `user` attachment message, mirroring upstream
+/// `openai-chat.ts` `lowerToolMessages`/`flushAttachments`.
+fn lower_openai_chat_messages_value(
+    messages: &[ChatMessage],
+    customs: &crate::providers::freeform::CustomTools,
+) -> anyhow::Result<Value> {
+    use crate::providers::{
+        content_is_tool_error, media_part_data, media_part_meta, message_content_text, openai_compatible_message_value,
+        openai_compatible_message_value_owned,
+    };
+    let mut out: Vec<Value> = Vec::new();
     let mut pending_attachments: Vec<Value> = Vec::new();
-    let flush = |out: &mut Vec<ChatMessage>, pending: &mut Vec<Value>| {
+    let flush = |out: &mut Vec<Value>, pending: &mut Vec<Value>| {
         if pending.is_empty() {
             return;
         }
-        out.push(ChatMessage {
-            role: "user".to_string(),
-            content: Some(Value::Array(std::mem::take(pending))),
-            tool_calls: None,
-            tool_call_id: None,
-            name: None,
-        });
+        out.push(openai_compatible_message_value_owned(
+            "user",
+            Some(Value::Array(std::mem::take(pending))),
+            None,
+            None,
+            None,
+            customs,
+        ));
     };
     for message in messages {
         let role = message.role.as_str();
+        let tool_calls = message.tool_calls.as_ref();
+        let tool_call_id = message.tool_call_id.as_deref();
+        let name = message.name.as_deref();
         if role != "tool" && role != "system" {
             flush(&mut out, &mut pending_attachments);
         }
         if role == "tool" {
             let items_opt = message.content.as_ref().and_then(Value::as_array);
-            let has_media = items_opt.is_some_and(|parts| parts.iter().any(|part| crate::providers::media_part_data(part).is_some()));
+            let has_media = items_opt.is_some_and(|parts| parts.iter().any(|part| media_part_meta(part).is_some()));
             if has_media {
-                let items = message.content.as_ref().and_then(Value::as_array).cloned().unwrap_or_default();
-                let mut texts: Vec<String> = Vec::new();
-                for item in &items {
-                    if let Some(media) = crate::providers::media_part_data(item) {
-                        let Some(lowered) = openai_media_part(&media) else {
+                let mut text_buf = String::new();
+                let mut any_text = false;
+                for item in items_opt.map(Vec::as_slice).unwrap_or(&[]) {
+                    if media_part_meta(item).is_some() {
+                        let Some(media) = media_part_data(item) else {
                             continue;
                         };
-                        if let Some(name) = media.name.as_deref().filter(|name| !name.is_empty()) {
-                            if lowered.get("type").and_then(Value::as_str) != Some("file") {
-                                pending_attachments.push(json!({"type": "text", "text": name}));
-                            }
+                        let media_name = media.name.clone();
+                        let Some(lowered) = openai_media_part_owned(media) else {
+                            continue;
+                        };
+                        if let Some(name) = media_name.as_deref().filter(|name| !name.is_empty())
+                            && lowered.get("type").and_then(Value::as_str) != Some("file")
+                        {
+                            pending_attachments.push(openai_text_part_value(name));
                         }
                         pending_attachments.push(lowered);
                     } else if let Some(text) = item.get("text").and_then(Value::as_str).or_else(|| item.as_str()) {
-                        texts.push(text.to_string());
+                        if any_text {
+                            text_buf.push('\n');
+                        }
+                        text_buf.push_str(text);
+                        any_text = true;
                     }
                 }
-                let mut tool_message = message.clone();
-                tool_message.content = Some(Value::String(texts.join("\n")));
-                out.push(tool_message);
+                out.push(openai_compatible_message_value_owned(
+                    role,
+                    Some(Value::String(text_buf)),
+                    tool_calls,
+                    tool_call_id,
+                    name,
+                    customs,
+                ));
             } else if let Some(items) = items_opt {
                 let texts: Vec<&str> = items
                     .iter()
                     .filter_map(|item| item.as_str().or_else(|| item.get("text").and_then(Value::as_str)))
                     .collect();
-                let mut tool_message = message.clone();
-                tool_message.content = Some(Value::String(texts.join("\n")));
-                out.push(tool_message);
+                out.push(openai_compatible_message_value_owned(
+                    role,
+                    Some(Value::String(texts.join("\n"))),
+                    tool_calls,
+                    tool_call_id,
+                    name,
+                    customs,
+                ));
             } else {
-                out.push(message.clone());
+                out.push(openai_compatible_message_value(message, customs));
             }
             continue;
         }
@@ -2609,14 +2663,35 @@ fn lower_openai_chat_messages(messages: &[ChatMessage], customs: &crate::provide
             && let Some(parts) = message.content.as_ref().and_then(Value::as_array)
         {
             let has_cache_control = parts.iter().any(|part| part.get("cache_control").is_some());
-            let contains_media = parts.iter().any(|part| crate::providers::media_part_data(part).is_some());
-            if contains_media || !has_cache_control {
+            let contains_media = parts.iter().any(|part| media_part_meta(part).is_some());
+            if !contains_media && !has_cache_control {
+                let mut joined = String::new();
+                for part in parts {
+                    let text = part.as_str().or_else(|| part.get("text").and_then(Value::as_str)).unwrap_or("");
+                    if !text.is_empty() {
+                        joined.push_str(text);
+                    }
+                }
+                out.push(openai_compatible_message_value_owned(
+                    role,
+                    Some(Value::String(joined)),
+                    tool_calls,
+                    tool_call_id,
+                    name,
+                    customs,
+                ));
+                continue;
+            }
+            if contains_media {
                 let mut content: Vec<Value> = Vec::new();
                 let mut all_text = !has_cache_control;
                 for part in parts {
-                    if let Some(media) = crate::providers::media_part_data(part) {
-                        if let Some(lowered) = openai_media_part(&media) {
-                            if !matches!(lowered.get("type").and_then(Value::as_str), Some("text")) {
+                    if media_part_meta(part).is_some() {
+                        let Some(media) = media_part_data(part) else {
+                            continue;
+                        };
+                        if let Some(lowered) = openai_media_part_owned(media) {
+                            if lowered.get("type").and_then(Value::as_str) != Some("text") {
                                 all_text = false;
                             }
                             content.push(lowered);
@@ -2628,29 +2703,35 @@ fn lower_openai_chat_messages(messages: &[ChatMessage], customs: &crate::provide
                         if part.get("cache_control").is_some() {
                             all_text = false;
                         }
-                        content.push(json!({"type": "text", "text": text}));
+                        content.push(openai_text_part_value(text));
                     }
                 }
-                let mut lowered = message.clone();
-                if all_text {
-                    lowered.content = Some(Value::String(
+                let content = if all_text {
+                    Value::String(
                         content
                             .iter()
                             .filter_map(|part| part.get("text").and_then(Value::as_str))
                             .collect::<Vec<_>>()
                             .join(""),
-                    ));
+                    )
                 } else {
-                    lowered.content = Some(Value::Array(content));
-                }
-                out.push(lowered);
+                    Value::Array(content)
+                };
+                out.push(openai_compatible_message_value_owned(
+                    role,
+                    Some(content),
+                    tool_calls,
+                    tool_call_id,
+                    name,
+                    customs,
+                ));
                 continue;
             }
         }
-        out.push(message.clone());
+        out.push(openai_compatible_message_value(message, customs));
     }
     flush(&mut out, &mut pending_attachments);
-    crate::providers::openai_compatible_messages_with_custom(&out, customs)
+    Ok(Value::Array(out))
 }
 
 /// Pure: build the `OpenAI` chat-completions request body. Extra
@@ -2659,7 +2740,8 @@ fn lower_openai_chat_messages(messages: &[ChatMessage], customs: &crate::provide
 /// `stream`; tools are emitted only when non-empty.
 ///
 /// # Errors
-/// Returns an error only when `messages` cannot be serialized.
+/// Returns an error only if `messages` cannot be serialized, which
+/// cannot happen for the plain [`ChatMessage`] data model.
 pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
     let mut body = Map::new();
     if let Some(settings) = model.settings.as_object() {
@@ -2672,11 +2754,7 @@ pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]
     }
     let customs = crate::providers::freeform::custom_tools(model, tools);
     body.insert("model".into(), Value::String(model.model_id.clone()));
-    body.insert(
-        "messages".into(),
-        serde_json::to_value(lower_openai_chat_messages(messages, &customs))
-            .context("serialize chat messages for config provider request")?,
-    );
+    body.insert("messages".into(), lower_openai_chat_messages_value(messages, &customs)?);
     body.insert("stream".into(), Value::Bool(true));
     body.insert("stream_options".into(), json!({"include_usage": true}));
     if tools.is_empty() {
@@ -5001,27 +5079,37 @@ impl Provider for ConfigProvider {
         session_id: &'a str,
         trace_headers: &'a [(String, String)],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
+        self.stream_chat_owned(model, messages.to_vec(), tools, session_id, trace_headers)
+    }
+
+    fn stream_chat_owned<'a>(
+        &'a self,
+        model: &'a ModelInfo,
+        messages: Vec<ChatMessage>,
+        tools: &'a [ToolDef],
+        session_id: &'a str,
+        trace_headers: &'a [(String, String)],
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
         Box::pin(async move {
-            let mut request_body_bytes: Option<Vec<u8>> = None;
             let custom_fields = crate::providers::freeform::custom_fields(model, tools);
             let (body, url) = match self.transport {
                 Transport::ChatCompletions => (
-                    build_body(model, messages, tools)
+                    build_body(model, &messages, tools)
                         .with_context(|| format!("build config provider request body for model {}", model.model_id))?,
                     join_base_path(&self.base_url, CHAT_COMPLETIONS_PATH),
                 ),
                 Transport::AnthropicMessages => (
-                    build_anthropic_body(model, messages, tools)
+                    build_anthropic_body(model, &messages, tools)
                         .with_context(|| format!("build config anthropic request body for model {}", model.model_id))?,
                     anthropic_messages_url(&self.base_url),
                 ),
                 Transport::GoogleGenerateContent => (
-                    build_google_body(model, messages, tools)
+                    build_google_body(model, &messages, tools)
                         .with_context(|| format!("build config google request body for model {}", model.model_id))?,
                     google_stream_url(&self.base_url, &model.model_id),
                 ),
                 Transport::GoogleVertex => {
-                    let body = build_google_body(model, messages, tools)
+                    let body = build_google_body(model, &messages, tools)
                         .with_context(|| format!("build config google vertex request body for model {}", model.model_id))?;
                     let project = self.resolve_vertex_project().await?;
                     let location = self.vertex_location_value();
@@ -5042,25 +5130,26 @@ impl Provider for ConfigProvider {
                     (body, url)
                 }
                 Transport::AzureChatCompletions => (
-                    build_body(model, messages, tools)
+                    build_body(model, &messages, tools)
                         .with_context(|| format!("build config azure request body for model {}", model.model_id))?,
                     azure_chat_url(&self.base_url, self.api_version.as_deref().unwrap_or(AZURE_DEFAULT_API_VERSION)),
                 ),
-                Transport::Bedrock => {
-                    let body = build_bedrock_body(model, messages, tools)
-                        .with_context(|| format!("build config bedrock request body for model {}", model.model_id))?;
-                    let bytes = serde_json::to_vec(&body).context("serialize config bedrock request body")?;
-                    request_body_bytes = Some(bytes);
-                    (body, bedrock_converse_url(&self.base_url, &model.model_id))
-                }
-                Transport::BedrockMantle => {
-                    let body = build_body(model, messages, tools)
-                        .with_context(|| format!("build config bedrock mantle request body for model {}", model.model_id))?;
-                    let bytes = serde_json::to_vec(&body).context("serialize config bedrock mantle request body")?;
-                    request_body_bytes = Some(bytes);
-                    (body, join_base_path(&self.base_url, CHAT_COMPLETIONS_PATH))
-                }
+                Transport::Bedrock => (
+                    build_bedrock_body(model, &messages, tools)
+                        .with_context(|| format!("build config bedrock request body for model {}", model.model_id))?,
+                    bedrock_converse_url(&self.base_url, &model.model_id),
+                ),
+                Transport::BedrockMantle => (
+                    build_body(model, &messages, tools)
+                        .with_context(|| format!("build config bedrock mantle request body for model {}", model.model_id))?,
+                    join_base_path(&self.base_url, CHAT_COMPLETIONS_PATH),
+                ),
             };
+            // The request body is fully built: release the materialized model
+            // transcript before serializing bytes and sending the request.
+            drop(messages);
+            let request_body_bytes = serde_json::to_vec(&body).context("serialize config provider request body")?;
+            drop(body);
             let mut headers: Vec<(String, String)> = self.headers.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
             // Config model headers repeat the provider headers in the
             // catalog; `push_header` replaces instead of duplicating.
@@ -5140,7 +5229,7 @@ impl Provider for ConfigProvider {
                                 self.region.clone()
                             };
                             let datetime = current_amz_datetime();
-                            let bytes = request_body_bytes.as_deref().unwrap_or_default();
+                            let bytes = request_body_bytes.as_slice();
                             let signed = sign_aws_sigv4(
                                 "POST",
                                 &url,
@@ -5163,14 +5252,15 @@ impl Provider for ConfigProvider {
                     }
                 }
             }
+            let needs_json_content_type = !has_header(&headers, "content-type");
             let send = crate::providers::with_retry(&self.retry, || {
                 let request = apply_headers(self.client.post(&url), &headers);
-                let request = if let Some(bytes) = &request_body_bytes {
-                    request.body(bytes.clone())
+                let request = if needs_json_content_type {
+                    request.header(reqwest::header::CONTENT_TYPE, "application/json")
                 } else {
-                    request.json(&body)
+                    request
                 };
-                request.send()
+                request.body(request_body_bytes.clone()).send()
             });
             let timeout = timeout_for(model, self.timeout);
             let response = match timeout {

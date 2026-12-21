@@ -522,6 +522,9 @@ async fn apply_generate_hook(
     messages: &mut Vec<ChatMessage>,
     tools: &mut Vec<ToolDef>,
 ) -> Result<Value, String> {
+    if !crate::plugin_host::has_active_plugins_async(directory).await {
+        return Ok(Value::Null);
+    }
     let system_parts: Vec<Value> = if system.is_empty() {
         Vec::new()
     } else {
@@ -848,7 +851,7 @@ pub(crate) async fn generate(
     crate::providers::filter_unsupported_media(&mut messages, &model);
 
     let mut stream = provider
-        .stream_chat(&model, &messages, &tool_defs, session_id, trace_headers)
+        .stream_chat_owned(&model, messages, &tool_defs, session_id, trace_headers)
         .await
         .map_err(|error| provider_failure(&pid, error))?;
     use futures_util::StreamExt as _;

@@ -174,7 +174,7 @@ pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]
     body.insert("model".into(), Value::String(model.model_id.clone()));
     body.insert(
         "messages".into(),
-        serde_json::to_value(crate::providers::openai_compatible_messages_with_custom(messages, &customs))
+        crate::providers::openai_compatible_messages_value(messages, &customs)
             .context("serialize chat messages for openrouter request")?,
     );
     body.insert("stream".into(), Value::Bool(true));
@@ -676,16 +676,27 @@ impl Provider for OpenRouterProvider {
         session_id: &'a str,
         trace_headers: &'a [(String, String)],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
+        self.stream_chat_owned(model, messages.to_vec(), tools, session_id, trace_headers)
+    }
+
+    fn stream_chat_owned<'a>(
+        &'a self,
+        model: &'a ModelInfo,
+        messages: Vec<ChatMessage>,
+        tools: &'a [ToolDef],
+        session_id: &'a str,
+        trace_headers: &'a [(String, String)],
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
         Box::pin(async move {
             let key = self.resolved_api_key().context("OPENROUTER_API_KEY not set")?;
             let use_responses = responses_supported(model);
             let base = self.base_url.trim_end_matches('/');
             let (mut body, url) = if use_responses {
-                let body = build_responses_body(model, messages, tools)
+                let body = build_responses_body(model, &messages, tools)
                     .with_context(|| format!("build openrouter responses request body for model {}", model.model_id))?;
                 (body, format!("{base}{RESPONSES_PATH}"))
             } else {
-                let body = build_body(model, messages, tools)
+                let body = build_body(model, &messages, tools)
                     .with_context(|| format!("build openrouter request body for model {}", model.model_id))?;
                 (body, format!("{base}/chat/completions"))
             };
@@ -705,6 +716,9 @@ impl Provider for OpenRouterProvider {
                     body.remove("variant");
                 }
             }
+            drop(messages);
+            let body_bytes = serde_json::to_vec(&body).context("serialize openrouter request body")?;
+            drop(body);
             let resp = crate::providers::with_retry(&self.retry, || {
                 let mut request = self
                     .client
@@ -712,7 +726,8 @@ impl Provider for OpenRouterProvider {
                     .bearer_auth(key.as_str())
                     .header("HTTP-Referer", "https://opencode.ai/")
                     .header("X-Title", "opencode")
-                    .header("x-opencode-session", session_id);
+                    .header("x-opencode-session", session_id)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json");
                 // Echo inbound trace context, guarded against duplicates in
                 // `model.headers` (see `applicable_trace_headers`). Invalid
                 // names/values are dropped rather than panicking in
@@ -725,7 +740,7 @@ impl Provider for OpenRouterProvider {
                         request = request.header(name, value);
                     }
                 }
-                request.json(&body).send()
+                request.body(body_bytes.clone()).send()
             })
             .await
             .with_context(|| format!("send openrouter request to {url}"))?;

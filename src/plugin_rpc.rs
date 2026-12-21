@@ -281,6 +281,34 @@ fn ensure_loaded_with_targets(location: &str, targets: Vec<PluginTarget>) -> Arc
     handle
 }
 
+/// If `location` is already resolved in the plugin registry, whether it has
+/// active loaded plugins. `None` means the location has not been loaded yet.
+pub(crate) fn loaded_location_has_active_plugins(location: &str) -> Option<bool> {
+    if location.trim().is_empty() {
+        return None;
+    }
+    let key = location_key(location);
+    let existing = {
+        let map = locations().lock().unwrap_or_else(|err| err.into_inner());
+        map.get(&key).or_else(|| map.get(location)).cloned()
+    }?;
+    let active = existing.plugins.lock().unwrap_or_else(|err| err.into_inner());
+    Some(!active.is_empty())
+}
+
+/// Load `location` (discover + initialize configured plugins once) and report
+/// whether any plugin actually became active. Discovering targets without
+/// loading them would treat broken plugins as active and force every hook
+/// caller to build rich JSON payloads for a host that never registers.
+pub(crate) fn location_has_active_plugins(location: &str) -> bool {
+    if location.trim().is_empty() {
+        return false;
+    }
+    let handle = ensure_loaded(location);
+    let active = handle.plugins.lock().unwrap_or_else(|err| err.into_inner());
+    !active.is_empty()
+}
+
 /// Send a host operation to the location's JS thread. Public within the
 /// crate for `plugin_host`'s tool/hook/command/artifact APIs. Returns
 /// [`crate::plugin_host::NO_PLUGIN_HOST`] when the location has no loaded

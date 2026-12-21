@@ -2712,6 +2712,38 @@ impl Db {
         Ok(())
     }
 
+    /// First message row after `after_rowid` whose compact JSON contains a
+    /// tool-result data URI. Used by the lazy inline-media migration to scan
+    /// old sessions one row at a time instead of loading the whole transcript.
+    pub fn first_message_row_with_data_uri(
+        &self,
+        session_id: &str,
+        after_rowid: i64,
+    ) -> anyhow::Result<Option<(i64, String, String)>> {
+        let c = self.conn.lock().unwrap();
+        let row = c
+            .query_row(
+                "SELECT rowid, id, data_json FROM messages \
+                 WHERE session_id = ?1 AND rowid > ?2 AND data_json LIKE '%\"uri\":\"data:%' \
+                 ORDER BY rowid ASC LIMIT 1",
+                rusqlite::params![session_id, after_rowid],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Replace a message row's JSON without changing its id, seq, or
+    /// timestamps. Used by lazy media externalization backfill.
+    pub fn update_message_data_json(&self, session_id: &str, message_id: &str, msg: &Value) -> anyhow::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE messages SET data_json = ?1 WHERE id = ?2 AND session_id = ?3",
+            rusqlite::params![msg.to_string(), message_id, session_id],
+        )?;
+        Ok(())
+    }
+
     pub fn list_messages(&self, session_id: &str) -> anyhow::Result<Vec<Value>> {
         let c = self.conn.lock().unwrap();
         let mut stmt = c.prepare("SELECT id, data_json FROM messages WHERE session_id=?1 ORDER BY time_created, id")?;
