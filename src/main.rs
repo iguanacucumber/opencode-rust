@@ -34,6 +34,7 @@ mod routes_misc;
 mod server_info;
 mod service_status;
 mod session;
+mod simd;
 mod session_asset;
 mod shell_parse;
 mod shell_scan;

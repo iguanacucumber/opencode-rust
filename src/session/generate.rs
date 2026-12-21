@@ -9,7 +9,6 @@
 //! usage.
 
 use super::*;
-use base64::Engine as _;
 
 pub(crate) const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
@@ -344,7 +343,7 @@ fn materialize_file(engine: &Engine, input: &Value) -> Result<MaterializedFile, 
         mention,
         mime: mime.clone(),
         kind: MaterializedKind::Media {
-            data_b64: base64::engine::general_purpose::STANDARD.encode(&content),
+            data_b64: crate::simd::base64_encode(&content),
             mime,
         },
         source_uri: resolved_source_uri,

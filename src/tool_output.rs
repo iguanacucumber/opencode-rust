@@ -62,27 +62,15 @@ pub fn limits_for(directory: &str) -> Limits {
 }
 
 pub fn count_lines(text: &str) -> usize {
-    if text.is_empty() {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
         return 0;
     }
-    let bytes = text.as_bytes();
-    let mut count = 1usize;
-    let mut index = bytes.iter().position(|byte| *byte == b'\n');
-    while let Some(position) = index {
-        if position >= bytes.len() - 1 {
-            break;
-        }
-        count += 1;
-        index = bytes[position + 1..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map(|offset| position + 1 + offset);
-    }
-    count
+    memchr::memchr_iter(b'\n', bytes).count() + usize::from(!bytes.ends_with(b"\n"))
 }
 
 pub fn newlines_in(bytes: &[u8]) -> usize {
-    bytes.iter().filter(|byte| **byte == b'\n').count()
+    memchr::memchr_iter(b'\n', bytes).count()
 }
 
 /// Find a UTF-8 character crossing `cut`; a valid prefix at a live EOF has
@@ -164,7 +152,7 @@ fn start_end(bytes: &[u8], limit: usize, count: usize, whole: bool, tail_start: 
     }
     let mut end = 0usize;
     for _ in 0..count {
-        let next = bytes[end..].iter().position(|byte| *byte == b'\n').map(|offset| end + offset);
+        let next = memchr::memchr(b'\n', &bytes[end..]).map(|offset| end + offset);
         match next {
             Some(next) if next < bound => end = next + 1,
             _ => {
@@ -174,10 +162,7 @@ fn start_end(bytes: &[u8], limit: usize, count: usize, whole: bool, tail_start: 
                 if bytes.get(bound) == Some(&b'\n') && bound + 1 < tail_start {
                     return bound + 1;
                 }
-                let line_end = bytes[..bound]
-                    .iter()
-                    .rposition(|byte| *byte == b'\n')
-                    .map_or(0, |position| position + 1);
+                let line_end = memchr::memrchr(b'\n', &bytes[..bound]).map_or(0, |position| position + 1);
                 if line_end > bound / 2 {
                     return line_end;
                 }
@@ -199,10 +184,7 @@ fn end_start(bytes: &[u8], from: usize, count: usize) -> usize {
     let mut start = bytes.len() - usize::from(bytes.last() == Some(&b'\n'));
     for _ in 0..count {
         let previous = if start > 0 {
-            bytes[..start]
-                .iter()
-                .rposition(|byte| *byte == b'\n')
-                .map(|position| position as isize)
+            memchr::memrchr(b'\n', &bytes[..start]).map(|position| position as isize)
         } else {
             None
         };
@@ -210,10 +192,7 @@ fn end_start(bytes: &[u8], from: usize, count: usize) -> usize {
             if min_from == 0 || bytes[min_from - 1] == b'\n' {
                 return min_from;
             }
-            let line_start = bytes[min_from..]
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(0, |position| min_from + position + 1);
+            let line_start = memchr::memchr(b'\n', &bytes[min_from..]).map_or(0, |position| min_from + position + 1);
             if line_start > 0 && line_start < bytes.len() && (line_start - min_from) < (bytes.len() - min_from) / 2 {
                 return line_start;
             }

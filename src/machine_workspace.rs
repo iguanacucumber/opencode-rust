@@ -399,7 +399,7 @@ impl WorkspaceRegistry {
     pub fn read_workspace_file_value(&self, name: &str, path: &str) -> (u16, Value) {
         let (status, outcome) = self.read_workspace_file(name, path);
         match outcome {
-            WorkspaceFileOutcome::Bytes(bytes) => (status, Value::String(String::from_utf8_lossy(&bytes).into_owned())),
+            WorkspaceFileOutcome::Bytes(bytes) => (status, Value::String(crate::simd::lossy_utf8_owned(&bytes))),
             WorkspaceFileOutcome::Error(body) => (status, body),
         }
     }

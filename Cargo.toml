@@ -28,6 +28,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rusqlite = { version = "0.44", features = ["bundled", "blob", "serialize"] }
 anyhow = "1"
 bytes = "1"
+# Safe SIMD-accelerated byte scanning / UTF-8 validation (already in the
+# locked dependency graph via serde_json and iroh; no new crate downloads).
+memchr = "2.8"
+simdutf8 = "0.1"
 portable-pty = "0.9"
 # Network interface enumeration for /api/info connection URLs (already in the lock graph via portable-pty).
 nix = { version = "0.28", default-features = false, features = ["net"] }
@@ -39,7 +43,9 @@ sha2 = "0.10"
 aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
 # Vertex AI service-account JWT assertions: RS256 signing via ring (already in
 # the rustls dependency tree) and base64url for JWT segments/form bodies.
-base64 = "0.22"
+# 0.23 is already in the lock graph (reqwest 0.13/hyper-util) and exposes the
+# runtime-detected AVX2/NEON Simd engine used by src/simd.rs.
+base64 = "0.23"
 ring = "0.17"
 # Machine-link Noise XX + Ed25519 home identity (src/machine_noise.rs;
 # MSRV/size measured in a scratch crate under /tmp, 2026-12-13). Exact pins keep

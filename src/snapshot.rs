@@ -128,7 +128,8 @@ fn worktree_for(directory: &str) -> Option<PathBuf> {
     if code != 0 {
         return None;
     }
-    let text = String::from_utf8_lossy(&out).trim().to_string();
+    let out_text = crate::simd::lossy_utf8(&out);
+    let text = out_text.trim().to_string();
     if text.is_empty() {
         return None;
     }
@@ -347,7 +348,8 @@ fn capture_in(worktree: &Path, scope: &str, store: &Path) -> Result<Option<Strin
     if code != 0 {
         return Err(format!("snapshot write-tree failed: {}", String::from_utf8_lossy(&stderr).trim()));
     }
-    let tree = String::from_utf8_lossy(&out).trim().to_string();
+    let out_text = crate::simd::lossy_utf8(&out);
+    let tree = out_text.trim().to_string();
     if tree.is_empty() {
         return Err("snapshot write-tree returned no id".to_string());
     }
@@ -505,7 +507,7 @@ pub fn diff(
     patch_cmd.extend(path_args);
     let patch_refs = patch_cmd.iter().map(String::as_str).collect::<Vec<_>>();
     let (_, patch_out, _) = git_store(&store, None, None, &patch_refs, None)?;
-    let patch_text = String::from_utf8_lossy(&patch_out[..patch_out.len().min(MAX_TOTAL_PATCH_BYTES)]).into_owned();
+    let patch_text = crate::simd::lossy_utf8_owned(&patch_out[..patch_out.len().min(MAX_TOTAL_PATCH_BYTES)]);
     let mut patches: HashMap<String, String> = HashMap::new();
     let chunks = split_patch_chunks(&patch_text);
     for (chunk_index, chunk) in chunks.iter().enumerate() {
@@ -575,7 +577,7 @@ fn tree_entry(store: &Path, tree: &str, file: &str) -> Result<Option<TreeEntry>,
     if code != 0 {
         return Err(format!("snapshot ls-tree failed for {file}"));
     }
-    let text = String::from_utf8_lossy(&out);
+    let text = crate::simd::lossy_utf8(&out);
     let Some(record) = text.split('\0').find(|item| !item.is_empty()) else {
         return Ok(None);
     };

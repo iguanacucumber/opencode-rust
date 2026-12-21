@@ -774,6 +774,15 @@ fn format_vt<L: EventListener>(term: &Term<L>) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// Convert arbitrary title bytes to UTF-8, using SIMD validation on the common
+/// valid path and `from_utf8_lossy`'s replacement behavior on malformed input.
+fn lossy_string(bytes: &[u8]) -> String {
+    match simdutf8::basic::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 /// Bounded replay ring for one hub child's captured output.
 ///
 /// Mirrors the upstream daemon's `ReplayBuffer`
@@ -837,7 +846,7 @@ impl OutputBuffer {
         data.extend_from_slice(chunk);
         let mut i = 0usize;
         while i < data.len() {
-            let Some(rel) = data[i..].iter().position(|b| *b == 0x1b) else {
+            let Some(rel) = memchr::memchr(0x1b, &data[i..]) else {
                 break;
             };
             let esc = i + rel;
@@ -852,19 +861,21 @@ impl OutputBuffer {
             }
             // OSC: find BEL or ST (ESC \) terminator.
             let mut term: Option<(usize, usize)> = None;
-            let mut j = esc + 2;
-            while j < data.len() {
-                match data[j] {
-                    0x07 => {
-                        term = Some((j, j + 1));
-                        break;
-                    }
-                    0x1b if j + 1 < data.len() && data[j + 1] == b'\\' => {
-                        term = Some((j, j + 2));
-                        break;
-                    }
-                    _ => j += 1,
+            let mut search = esc + 2;
+            while search < data.len() {
+                let Some(rel) = memchr::memchr2(0x07, 0x1b, &data[search..]) else {
+                    break;
+                };
+                let j = search + rel;
+                if data[j] == 0x07 {
+                    term = Some((j, j + 1));
+                    break;
                 }
+                if j + 1 < data.len() && data[j + 1] == b'\\' {
+                    term = Some((j, j + 2));
+                    break;
+                }
+                search = j + 1;
             }
             let Some((term_start, next)) = term else {
                 if data.len() - esc <= OSC_PENDING_CAP {
@@ -873,10 +884,10 @@ impl OutputBuffer {
                 return;
             };
             let content = &data[esc + 2..term_start];
-            if let Some(semi) = content.iter().position(|b| *b == b';') {
+            if let Some(semi) = memchr::memchr(b';', content) {
                 let code = &content[..semi];
                 if code == b"0" || code == b"2" {
-                    let title = String::from_utf8_lossy(&content[semi + 1..]).into_owned();
+                    let title = lossy_string(&content[semi + 1..]);
                     self.shell_title = if title.is_empty() { None } else { Some(title) };
                 }
             }
@@ -3912,6 +3923,36 @@ mod tests {
     }
 
     #[test]
+    fn osc_title_scan_handles_lone_esc_non_st_and_invalid_utf8() {
+        let mut buffer = OutputBuffer::with_capacity(0);
+        // Lone trailing ESC is carried to the next chunk intact.
+        buffer.append(b"\x1b");
+        assert_eq!(buffer.shell_title, None);
+        buffer.append(b"]2;lone-esc\x07");
+        assert_eq!(buffer.shell_title.as_deref(), Some("lone-esc"));
+
+        // Unterminated OSC is carried across chunks; a later ST completes it.
+        buffer.append(b"\x1b]2;unterminated");
+        assert_eq!(buffer.shell_title.as_deref(), Some("lone-esc"));
+        buffer.append(b"-tail\x1b\\");
+        assert_eq!(buffer.shell_title.as_deref(), Some("unterminated-tail"));
+
+        // A lone ESC inside the payload that does not start ST is skipped.
+        buffer.append(b"\x1b]2;x\x1bYtitle\x07");
+        assert_eq!(buffer.shell_title.as_deref(), Some("x\x1bYtitle"));
+
+        // A trailing ESC inside the OSC payload waits for a possible ST.
+        buffer.append(b"\x1b]2;pending\x1b");
+        assert_eq!(buffer.shell_title.as_deref(), Some("x\x1bYtitle"));
+        buffer.append(b"\\");
+        assert_eq!(buffer.shell_title.as_deref(), Some("pending"));
+
+        // Invalid UTF-8 in the title is replaced lossily.
+        buffer.append(b"\x1b]2;bad\xff\x07");
+        assert_eq!(buffer.shell_title.as_deref(), Some("bad\u{fffd}"));
+    }
+
+    #[test]
     fn hub_child_output_captured_while_detached_without_any_attach() {
         let hub = PtyHub::new();
         let id = hub
@@ -4511,28 +4552,11 @@ pub fn persistent_daemon_dir_name() -> String {
     format!("{}-{}-{}-{}-{}", hex(0..4), hex(4..6), hex(6..8), hex(8..10), hex(10..16))
 }
 
-/// Standard base64 (with padding) encoding, for protocol-9
-/// `checkpoint_base64` fields (no base64 crate in this workspace).
+/// Standard base64 (with padding) encoding for protocol-9
+/// `checkpoint_base64` fields and replay/worker frames.
 #[must_use]
 pub fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        out.push(TABLE[(b[0] >> 2) as usize] as char);
-        out.push(TABLE[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(b[2] & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
+    crate::simd::base64_encode(bytes)
 }
 
 /// Standard base64 decoding (with padding), inverse of
@@ -9512,71 +9536,17 @@ mod vt_checkpoint_tests {
 // non-object input) gets no reply, and an unknown method carrying an
 // `id` gets `-32601`.
 
-/// Standard-alphabet base64 (padded), local to this module so the export
-/// format does not depend on another module's encode helper.
+/// Standard-alphabet base64 (padded) for the persistent export format,
+/// delegated to the shared SIMD encoder.
 fn pty_b64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    for chunk in bytes.chunks(3) {
-        let mut n: u32 = 0;
-        for (i, b) in chunk.iter().enumerate() {
-            n |= (*b as u32) << (16 - 8 * i);
-        }
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
-    }
-    out
+    crate::simd::base64_encode(bytes)
 }
 
 /// Inverse of [`pty_b64_encode`]: whitespace ignored, `=` padding optional
 /// but trailing-only, urlsafe `-_` accepted alongside `+/`. `None` for a
 /// lone trailing sextet (`len % 4 == 1`) or any non-alphabet byte.
 fn pty_b64_decode(input: &str) -> Option<Vec<u8>> {
-    let mut vals: Vec<u32> = Vec::with_capacity(input.len());
-    let mut seen_pad = false;
-    for &b in input.as_bytes() {
-        match b {
-            b'=' => seen_pad = true,
-            b if b.is_ascii_whitespace() => {}
-            b if !seen_pad => {
-                let v = match b {
-                    b'A'..=b'Z' => u32::from(b - b'A'),
-                    b'a'..=b'z' => u32::from(b - b'a' + 26),
-                    b'0'..=b'9' => u32::from(b - b'0' + 52),
-                    b'+' | b'-' => 62,
-                    b'/' | b'_' => 63,
-                    _ => return None,
-                };
-                vals.push(v);
-            }
-            _ => return None,
-        }
-    }
-    if vals.len() % 4 == 1 {
-        return None;
-    }
-    let mut out: Vec<u8> = Vec::with_capacity(vals.len() * 3 / 4);
-    for chunk in vals.chunks(4) {
-        let mut n: u32 = 0;
-        for &v in chunk {
-            n = (n << 6) | v;
-        }
-        n <<= 6 * (4 - chunk.len());
-        out.push((n >> 16) as u8);
-        if chunk.len() > 2 {
-            out.push((n >> 8) as u8);
-        }
-        if chunk.len() > 3 {
-            out.push(n as u8);
-        }
-    }
-    Some(out)
+    crate::simd::base64_decode_lenient(input)
 }
 
 impl PersistentPtyHub {

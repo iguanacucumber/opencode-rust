@@ -878,7 +878,6 @@ pub(crate) fn project_id_for_directory(directory: &str, server_directory: &str) 
 /// `{uri:"media:<hash>"}` or inline `{data,mime}`) into the canonical
 /// internal base64 media part consumed by provider adapters.
 fn stored_media_part(db: &Db, part: &Value) -> Option<Value> {
-    use base64::Engine as _;
     if let Some(media) = crate::providers::media_part_data(part) {
         let crate::providers::ContentMedia { mime, data, name } = media;
         return Some(crate::providers::internal_media_part_owned(mime, data, name.as_deref()));
@@ -900,7 +899,7 @@ fn stored_media_part(db: &Db, part: &Value) -> Option<Value> {
                 payload.to_string()
             } else {
                 let decoded = crate::oauth_flow::percent_decode_pub(payload, false);
-                base64::engine::general_purpose::STANDARD.encode(decoded.as_bytes())
+                crate::simd::base64_encode(decoded.as_bytes())
             };
             let declared = parts
                 .first()
@@ -915,7 +914,7 @@ fn stored_media_part(db: &Db, part: &Value) -> Option<Value> {
                     .filter(|mime| !mime.is_empty())
                     .or_else(|| (!stored_mime.is_empty()).then_some(stored_mime))
                     .unwrap_or_else(|| "application/octet-stream".to_string());
-                let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                let data = crate::simd::base64_encode(&bytes);
                 return Some(crate::providers::internal_media_part_owned(mime, data, name.as_deref()));
             }
         }
@@ -930,7 +929,7 @@ fn stored_media_part(db: &Db, part: &Value) -> Option<Value> {
                 .filter(|mime| !mime.is_empty())
                 .or_else(|| (!stored_mime.is_empty()).then_some(stored_mime))
                 .unwrap_or_else(|| "application/octet-stream".to_string());
-            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let data = crate::simd::base64_encode(&bytes);
             return Some(crate::providers::internal_media_part_owned(mime, data, name.as_deref()));
         }
     }
@@ -8709,22 +8708,8 @@ fn decode_message_cursor(input: &str) -> Result<MessageCursor, MessageListError>
     Ok(MessageCursor { id, order, direction })
 }
 
-const BASE64URL_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
 fn base64url_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let n = u32::from_be_bytes([0, chunk[0], chunk.get(1).copied().unwrap_or(0), chunk.get(2).copied().unwrap_or(0)]);
-        out.push(BASE64URL_ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(BASE64URL_ALPHABET[(n >> 12) as usize & 63] as char);
-        if chunk.len() > 1 {
-            out.push(BASE64URL_ALPHABET[(n >> 6) as usize & 63] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(BASE64URL_ALPHABET[n as usize & 63] as char);
-        }
-    }
-    out
+    crate::simd::base64url_encode(data)
 }
 
 /// Strict-ish base64url decode: optional trailing `=` padding is accepted,
@@ -8734,8 +8719,11 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
     if trimmed.is_empty() || trimmed.len() % 4 == 1 {
         return None;
     }
-    let mut vals: Vec<u32> = Vec::with_capacity(trimmed.len());
-    for &b in trimmed.as_bytes() {
+    let bytes = trimmed.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() / 4 * 3);
+    let mut acc: u32 = 0;
+    let mut count = 0usize;
+    for &b in bytes {
         let v = match b {
             b'A'..=b'Z' => u32::from(b - b'A'),
             b'a'..=b'z' => u32::from(b - b'a' + 26),
@@ -8744,20 +8732,23 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
             b'_' => 63,
             _ => return None,
         };
-        vals.push(v);
-    }
-    let mut out: Vec<u8> = Vec::with_capacity(vals.len() * 3 / 4);
-    for chunk in vals.chunks(4) {
-        let mut n: u32 = 0;
-        for &v in chunk {
-            n = (n << 6) | v;
+        acc = (acc << 6) | v;
+        count += 1;
+        if count == 4 {
+            out.push((acc >> 16) as u8);
+            out.push((acc >> 8) as u8);
+            out.push(acc as u8);
+            acc = 0;
+            count = 0;
         }
-        n <<= 6 * (4 - chunk.len());
+    }
+    if count > 0 {
+        let n = acc << (6 * (4 - count));
         out.push((n >> 16) as u8);
-        if chunk.len() > 2 {
+        if count > 2 {
             out.push((n >> 8) as u8);
         }
-        if chunk.len() > 3 {
+        if count > 3 {
             out.push(n as u8);
         }
     }
@@ -8772,45 +8763,7 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
 /// (`len % 4 == 1`), padding followed by payload, or any
 /// non-alphabet byte is rejected (`None`).
 pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let mut vals: Vec<u32> = Vec::with_capacity(input.len());
-    let mut seen_pad = false;
-    for &b in input.as_bytes() {
-        match b {
-            b'=' => seen_pad = true,
-            b if b.is_ascii_whitespace() => {}
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'-' | b'_' if !seen_pad => {
-                let v = match b {
-                    b'A'..=b'Z' => u32::from(b - b'A'),
-                    b'a'..=b'z' => u32::from(b - b'a' + 26),
-                    b'0'..=b'9' => u32::from(b - b'0' + 52),
-                    b'+' | b'-' => 62,
-                    b'/' | b'_' => 63,
-                    _ => unreachable!("guarded by the match arm"),
-                };
-                vals.push(v);
-            }
-            _ => return None,
-        }
-    }
-    if vals.len() % 4 == 1 {
-        return None;
-    }
-    let mut out: Vec<u8> = Vec::with_capacity(vals.len() * 3 / 4);
-    for chunk in vals.chunks(4) {
-        let mut n: u32 = 0;
-        for &v in chunk {
-            n = (n << 6) | v;
-        }
-        n <<= 6 * (4 - chunk.len());
-        out.push((n >> 16) as u8);
-        if chunk.len() > 2 {
-            out.push((n >> 8) as u8);
-        }
-        if chunk.len() > 3 {
-            out.push(n as u8);
-        }
-    }
-    Some(out)
+    crate::simd::base64_decode_lenient(input)
 }
 
 /// A session's location directory: `location.directory`, falling back to
