@@ -1036,6 +1036,15 @@ fn event_active_heartbeat_ms(value: &Value) -> Option<u64> {
     value.get("params")?.get("heartbeatMs")?.as_u64().filter(|ms| *ms > 0)
 }
 
+/// Convert arbitrary frame bytes to UTF-8, using SIMD validation on the common
+/// valid path and `from_utf8_lossy`'s replacement behavior on malformed input.
+fn lossy_string(bytes: &[u8]) -> String {
+    match simdutf8::basic::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 struct LiveSseParser {
     line: Vec<u8>,
     data_lines: Vec<String>,
@@ -1081,20 +1090,27 @@ impl LiveSseParser {
     }
 
     fn feed(&mut self, bytes: &[u8], out: &mut Vec<String>) -> Result<(), String> {
-        for &byte in bytes {
-            if byte == b'\n' {
-                if self.line.last() == Some(&b'\r') {
-                    self.line.pop();
-                }
-                let text = String::from_utf8_lossy(&self.line).into_owned();
-                self.line.clear();
-                self.on_line(&text, out)?;
-            } else {
-                self.line.push(byte);
-                if self.line.len() > MAX_FRAME_BYTES {
-                    return Err(format!("MCP SSE line exceeded {MAX_FRAME_BYTES} bytes"));
-                }
+        let mut start = 0usize;
+        for pos in memchr::memchr_iter(b'\n', bytes) {
+            let segment = &bytes[start..pos];
+            if self.line.len().saturating_add(segment.len()) > MAX_FRAME_BYTES {
+                return Err(format!("MCP SSE line exceeded {MAX_FRAME_BYTES} bytes"));
             }
+            self.line.extend_from_slice(segment);
+            if self.line.last() == Some(&b'\r') {
+                self.line.pop();
+            }
+            let text = lossy_string(&self.line);
+            self.line.clear();
+            self.on_line(&text, out)?;
+            start = pos + 1;
+        }
+        let tail = &bytes[start..];
+        if !tail.is_empty() {
+            if self.line.len().saturating_add(tail.len()) > MAX_FRAME_BYTES {
+                return Err(format!("MCP SSE line exceeded {MAX_FRAME_BYTES} bytes"));
+            }
+            self.line.extend_from_slice(tail);
         }
         Ok(())
     }
@@ -1104,7 +1120,7 @@ impl LiveSseParser {
             if self.line.last() == Some(&b'\r') {
                 self.line.pop();
             }
-            let text = String::from_utf8_lossy(&self.line).into_owned();
+            let text = lossy_string(&self.line);
             self.line.clear();
             self.on_line(&text, out)?;
         }
@@ -2171,7 +2187,7 @@ fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Re
                 Ok(FrameRead::Line(line))
             };
         }
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+        if let Some(pos) = memchr::memchr(b'\n', available) {
             if line.len().saturating_add(pos) > max_bytes {
                 return Ok(FrameRead::TooLong);
             }
@@ -4057,27 +4073,38 @@ impl SseAccumulator {
 }
 
 fn feed_sse_bytes(acc: &mut SseAccumulator, line: &mut Vec<u8>, bytes: &[u8], expected_id: u64, method: &str) {
-    for &byte in bytes {
-        if byte == b'\n' {
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            let text = String::from_utf8_lossy(line).into_owned();
-            line.clear();
-            acc.on_line(&text, expected_id);
-            if acc.response.is_some() || acc.failure.is_some() {
-                return;
-            }
-        } else {
-            line.push(byte);
-            if line.len() > MAX_FRAME_BYTES {
-                acc.failure = Some(RemoteFailure {
-                    message: format!("MCP SSE frame for {method} exceeded {MAX_FRAME_BYTES} bytes"),
-                    dead: true,
-                });
-                return;
-            }
+    let mut start = 0usize;
+    for pos in memchr::memchr_iter(b'\n', bytes) {
+        let segment = &bytes[start..pos];
+        if line.len().saturating_add(segment.len()) > MAX_FRAME_BYTES {
+            acc.failure = Some(RemoteFailure {
+                message: format!("MCP SSE frame for {method} exceeded {MAX_FRAME_BYTES} bytes"),
+                dead: true,
+            });
+            return;
         }
+        line.extend_from_slice(segment);
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        let text = lossy_string(line);
+        line.clear();
+        acc.on_line(&text, expected_id);
+        if acc.response.is_some() || acc.failure.is_some() {
+            return;
+        }
+        start = pos + 1;
+    }
+    let tail = &bytes[start..];
+    if !tail.is_empty() {
+        if line.len().saturating_add(tail.len()) > MAX_FRAME_BYTES {
+            acc.failure = Some(RemoteFailure {
+                message: format!("MCP SSE frame for {method} exceeded {MAX_FRAME_BYTES} bytes"),
+                dead: true,
+            });
+            return;
+        }
+        line.extend_from_slice(tail);
     }
 }
 
@@ -4086,7 +4113,7 @@ fn finish_sse_parser(acc: &mut SseAccumulator, line: &mut Vec<u8>, expected_id: 
         if line.last() == Some(&b'\r') {
             line.pop();
         }
-        let text = String::from_utf8_lossy(line).into_owned();
+        let text = lossy_string(line);
         line.clear();
         acc.on_line(&text, expected_id);
     }

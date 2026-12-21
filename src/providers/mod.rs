@@ -1115,7 +1115,6 @@ pub(crate) struct ContentMedia {
 }
 
 fn parse_data_url(url: &str) -> Option<(Option<String>, String)> {
-    use base64::Engine as _;
     let rest = url.strip_prefix("data:")?;
     let (meta, payload) = rest.split_once(',')?;
     let parts: Vec<&str> = meta.split(';').collect();
@@ -1130,7 +1129,7 @@ fn parse_data_url(url: &str) -> Option<(Option<String>, String)> {
     // Percent-decoded inline data is rare; encode its bytes so every
     // downstream protocol gets one uniform base64 representation.
     let raw = crate::oauth_flow::percent_decode_pub(payload, false);
-    Some((mime, base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())))
+    Some((mime, crate::simd::base64_encode(raw.as_bytes())))
 }
 
 /// Extract a base64 media payload from either the internal media part
@@ -1211,6 +1210,42 @@ pub(crate) fn media_part_data(part: &Value) -> Option<ContentMedia> {
         });
     }
     None
+}
+
+/// Owned variant of [`media_part_data`]: for the canonical internal media
+/// part it moves the mime/data/name strings out of the JSON value instead of
+/// cloning the base64 payload. Falls back to the borrowed helper for legacy
+/// shapes.
+pub(crate) fn media_part_data_owned(part: Value) -> Option<ContentMedia> {
+    let canonical = part.get("type").and_then(Value::as_str) == Some("media")
+        && part.pointer("/media/type").and_then(Value::as_str) == Some("base64")
+        && part.pointer("/media/mime").and_then(Value::as_str).is_some()
+        && part.pointer("/media/data").and_then(Value::as_str).is_some();
+    if !canonical {
+        return media_part_data(&part);
+    }
+    let Value::Object(mut object) = part else {
+        return None;
+    };
+    let name = object
+        .remove("filename")
+        .or_else(|| object.remove("name"))
+        .and_then(|value| match value {
+            Value::String(name) if !name.is_empty() => Some(name),
+            _ => None,
+        });
+    let Value::Object(mut media) = object.remove("media")? else {
+        return None;
+    };
+    let mime = match media.remove("mime").or_else(|| media.remove("mediaType"))? {
+        Value::String(mime) => mime,
+        _ => return None,
+    };
+    let data = match media.remove("data")? {
+        Value::String(data) => data,
+        _ => return None,
+    };
+    Some(ContentMedia { mime, data, name })
 }
 
 /// Whether `message` carries any media content parts (`media_part_data`).
@@ -1445,6 +1480,227 @@ pub(crate) fn openai_compatible_messages_value(messages: &[ChatMessage], customs
     ))
 }
 
+/// Build one OpenAI-compatible message object moving all owned fields,
+/// normalizing tool-error content and rewriting custom tool calls in place.
+pub(crate) fn openai_compatible_message_from_parts(
+    role: String,
+    content: Option<Value>,
+    mut tool_calls: Option<Value>,
+    tool_call_id: Option<String>,
+    name: Option<String>,
+    customs: &freeform::CustomTools,
+) -> Value {
+    let assistant = role.eq_ignore_ascii_case("assistant");
+    let mut object = Map::new();
+    object.insert("role".to_owned(), Value::String(role));
+    if let Some(content) = content {
+        let content = if content_is_tool_error(Some(&content)) {
+            Value::String(message_content_text(Some(&content)))
+        } else {
+            content
+        };
+        object.insert("content".to_owned(), content);
+    }
+    if let Some(tool_calls) = tool_calls.as_mut() {
+        if !customs.is_empty() && assistant {
+            freeform::rewrite_chat_tool_calls_value(tool_calls, customs);
+        }
+    }
+    if let Some(tool_calls) = tool_calls {
+        object.insert("tool_calls".to_owned(), tool_calls);
+    }
+    if let Some(tool_call_id) = tool_call_id {
+        object.insert("tool_call_id".to_owned(), Value::String(tool_call_id));
+    }
+    if let Some(name) = name {
+        object.insert("name".to_owned(), Value::String(name));
+    }
+    Value::Object(object)
+}
+
+/// Owned-message variant of [`openai_compatible_messages_value`]: moves each
+/// message's content/tool-call values into the wire array instead of cloning
+/// large base64 payloads.
+pub(crate) fn openai_compatible_messages_value_owned(
+    messages: Vec<ChatMessage>,
+    customs: &freeform::CustomTools,
+) -> anyhow::Result<Value> {
+    Ok(Value::Array(
+        messages
+            .into_iter()
+            .map(|message| {
+                openai_compatible_message_from_parts(
+                    message.role,
+                    message.content,
+                    message.tool_calls,
+                    message.tool_call_id,
+                    message.name,
+                    customs,
+                )
+            })
+            .collect(),
+    ))
+}
+
+const JSON_BODY_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Chunked serialized JSON request body. Serializing consumes the owned JSON
+/// value incrementally, freeing each string/tree as soon as its bytes have
+/// been copied into the next chunk. That keeps peak memory near one request
+/// payload instead of holding both the value tree and one contiguous byte
+/// buffer (which would briefly double large base64 media payloads).
+pub(crate) struct JsonBody {
+    chunks: Vec<bytes::Bytes>,
+    len: usize,
+}
+
+impl JsonBody {
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Flatten to contiguous bytes. Only used for paths that must hash/sign a
+    /// contiguous request (e.g. AWS SigV4); normal sends stream the chunks.
+    pub(crate) fn concat(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len);
+        for chunk in &self.chunks {
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    /// Build a fresh retryable reqwest body from the immutable chunks.
+    pub(crate) fn reqwest_body(&self) -> reqwest::Body {
+        let chunks = self.chunks.clone();
+        reqwest::Body::wrap_stream(futures_util::stream::iter(
+            chunks.into_iter().map(Ok::<_, std::io::Error>),
+        ))
+    }
+}
+
+struct JsonChunkWriter {
+    chunks: Vec<bytes::Bytes>,
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl JsonChunkWriter {
+    fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            buf: Vec::with_capacity(JSON_BODY_CHUNK_SIZE),
+            len: 0,
+        }
+    }
+
+    fn take_chunk(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        let next = Vec::with_capacity(JSON_BODY_CHUNK_SIZE);
+        let chunk = std::mem::replace(&mut self.buf, next);
+        self.chunks.push(bytes::Bytes::from(chunk));
+    }
+
+    fn finish(mut self) -> JsonBody {
+        self.take_chunk();
+        JsonBody {
+            chunks: self.chunks,
+            len: self.len,
+        }
+    }
+}
+
+impl std::io::Write for JsonChunkWriter {
+    fn write(&mut self, mut buf: &[u8]) -> std::io::Result<usize> {
+        let total = buf.len();
+        while !buf.is_empty() {
+            if self.buf.len() >= JSON_BODY_CHUNK_SIZE {
+                self.take_chunk();
+            }
+            let room = JSON_BODY_CHUNK_SIZE - self.buf.len();
+            let take = room.min(buf.len());
+            self.buf.extend_from_slice(&buf[..take]);
+            self.len += take;
+            buf = &buf[take..];
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_json_value_owned<W: std::io::Write>(out: &mut W, value: Value) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    match value {
+        Value::Null => out.write_all(b"null")?,
+        Value::Bool(true) => out.write_all(b"true")?,
+        Value::Bool(false) => out.write_all(b"false")?,
+        Value::Number(number) => serde_json::to_writer(&mut *out, &number)?,
+        Value::String(text) => serde_json::to_writer(&mut *out, &text)?,
+        Value::Array(items) => {
+            out.write_all(b"[")?;
+            let mut first = true;
+            for item in items {
+                if !first {
+                    out.write_all(b",")?;
+                }
+                first = false;
+                write_json_value_owned(out, item)?;
+            }
+            out.write_all(b"]")?;
+        }
+        Value::Object(map) => {
+            out.write_all(b"{")?;
+            let mut first = true;
+            for (key, value) in map {
+                if !first {
+                    out.write_all(b",")?;
+                }
+                first = false;
+                serde_json::to_writer(&mut *out, &key)?;
+                out.write_all(b":")?;
+                write_json_value_owned(out, value)?;
+            }
+            out.write_all(b"}")?;
+        }
+    }
+    Ok(())
+}
+
+/// Serialize an owned JSON value into bounded chunks while freeing each
+/// string/subtree as it is written, preserving the exact compact JSON bytes
+/// of `serde_json::to_vec`.
+pub(crate) fn serialize_json_chunks(value: Value) -> anyhow::Result<JsonBody> {
+    let mut writer = JsonChunkWriter::new();
+    write_json_value_owned(&mut writer, value)?;
+    Ok(writer.finish())
+}
+
+/// Append one streaming response chunk, using the SIMD UTF-8 validator for
+/// valid chunks and preserving exact per-chunk lossy fallback semantics.
+pub(crate) fn push_sse_chunk(buf: &mut String, chunk: &[u8]) {
+    let text = crate::simd::lossy_utf8(chunk);
+    buf.push_str(&text);
+}
+
+/// Move all complete newline-terminated lines out of `buf`, leaving only the
+/// partial trailing line. Uses `memrchr` for the final newline and copies only
+/// the small tail when splitting instead of copying the whole complete block.
+pub(crate) fn take_complete_sse_lines(buf: &mut String) -> String {
+    let cut = memchr::memrchr(b'\n', buf.as_bytes()).map_or(0, |index| index + 1);
+    if cut == 0 {
+        return String::new();
+    }
+    if cut == buf.len() {
+        return std::mem::take(buf);
+    }
+    let tail = buf.split_off(cut);
+    std::mem::replace(buf, tail)
+}
+
 /// Stateful OpenAI chat-completions SSE parser. It carries custom
 /// (freeform) tool-call state across chunks: custom calls stream raw text on
 /// the wire and are re-encoded as JSON argument fragments for the tool's
@@ -1606,13 +1862,12 @@ where
                 }
                 match stream.next().await {
                     Some(Ok(chunk)) => {
-                        buf.push_str(&String::from_utf8_lossy(&chunk));
+                        push_sse_chunk(&mut buf, &chunk);
                         // only process complete lines
-                        let cut = buf.rfind('\n').map(|i| i + 1).unwrap_or(0);
-                        if cut == 0 {
+                        let complete = take_complete_sse_lines(&mut buf);
+                        if complete.is_empty() {
                             continue;
                         }
-                        let complete: String = buf.drain(..cut).collect();
                         for ev in parser.push_text(&complete) {
                             pending.push_back(ev);
                         }
@@ -1721,10 +1976,9 @@ impl Registry {
         if wanted.is_empty() {
             return models.clone();
         }
-        let wanted: HashSet<String> = wanted.into_iter().collect();
         models
             .iter()
-            .filter(|model| wanted.contains(&model.model_type.to_ascii_lowercase()))
+            .filter(|model| wanted.iter().any(|kind| model.model_type.eq_ignore_ascii_case(kind)))
             .cloned()
             .collect()
     }
@@ -5411,5 +5665,27 @@ mod retry_tests {
         assert_eq!(RetryPolicy::default().max_retries, DEFAULT_RETRY_MAX);
         assert_eq!(DEFAULT_RETRY_MAX, 2);
         assert_eq!(RETRY_MAX_ENV, "OPENCODE_RUST_RETRY_MAX");
+    }
+}
+
+#[cfg(test)]
+mod json_body_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn serialize_json_chunks_matches_compact_json_and_splits_large_bodies() {
+        let value = json!({
+            "a": "quote\"slash\\newline\n\u{0001}é",
+            "big": "A".repeat(200_000),
+            "arr": [1, true, null, {"x": "y"}],
+        });
+        let expected = serde_json::to_vec(&value).expect("reference json");
+        let body = serialize_json_chunks(value).expect("chunked json");
+        assert_eq!(body.len(), expected.len());
+        assert_eq!(body.concat(), expected);
+        let small = serialize_json_chunks(json!({})).expect("empty object");
+        assert_eq!(small.len(), 2);
+        assert_eq!(small.concat(), b"{}");
     }
 }

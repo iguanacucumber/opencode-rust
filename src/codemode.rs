@@ -3772,7 +3772,7 @@ async fn handle_host_request(
                     })
                     .collect();
                 let bytes = response.bytes().await.unwrap_or_default().to_vec();
-                let body_text = String::from_utf8_lossy(&bytes).into_owned();
+                let body_text = crate::simd::lossy_utf8_owned(&bytes);
                 let body_b64 = crate::pty_ws::base64_encode(&bytes);
                 return json!({
                     "ok": true,
@@ -3851,7 +3851,7 @@ async fn handle_host_request(
                     if kind == "fs_read_b64" {
                         json!({"ok": true, "value": crate::pty_ws::base64_encode(slice)})
                     } else {
-                        json!({"ok": true, "value": String::from_utf8_lossy(slice).into_owned()})
+                        json!({"ok": true, "value": crate::simd::lossy_utf8_owned(slice)})
                     }
                 }
                 Err(error) => {

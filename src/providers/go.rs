@@ -210,7 +210,12 @@ fn push_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
 /// # Errors
 /// Returns an error only if `messages` cannot be serialized, which
 /// cannot happen for the plain [`ChatMessage`] data model.
-pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
+fn chat_body_with_messages(
+    model: &ModelInfo,
+    tools: &[ToolDef],
+    customs: &crate::providers::freeform::CustomTools,
+    messages: Value,
+) -> anyhow::Result<Value> {
     let mut body = Map::new();
     if let Some(settings) = model.settings.as_object() {
         for (key, value) in settings {
@@ -221,12 +226,8 @@ pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]
             }
         }
     }
-    let customs = crate::providers::freeform::custom_tools(model, tools);
     body.insert("model".to_owned(), Value::String(model.model_id.clone()));
-    body.insert(
-        "messages".to_owned(),
-        crate::providers::openai_compatible_messages_value(messages, &customs)?,
-    );
+    body.insert("messages".to_owned(), messages);
     body.insert("stream".to_owned(), Value::Bool(true));
     body.insert("stream_options".to_owned(), json!({ "include_usage": true }));
     if tools.is_empty() {
@@ -239,6 +240,18 @@ pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]
         body.insert("tools".to_owned(), Value::Array(tools));
     }
     Ok(Value::Object(body))
+}
+
+pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
+    let customs = crate::providers::freeform::custom_tools(model, tools);
+    let messages = crate::providers::openai_compatible_messages_value(messages, &customs)?;
+    chat_body_with_messages(model, tools, &customs, messages)
+}
+
+fn build_body_owned(model: &ModelInfo, messages: Vec<ChatMessage>, tools: &[ToolDef]) -> anyhow::Result<Value> {
+    let customs = crate::providers::freeform::custom_tools(model, tools);
+    let messages = crate::providers::openai_compatible_messages_value_owned(messages, &customs)?;
+    chat_body_with_messages(model, tools, &customs, messages)
 }
 
 /// Plain-text rendering of a [`ChatMessage`] `content` value for the
@@ -1275,15 +1288,16 @@ impl Provider for GoProvider {
             // translated chat request unchanged.
             let kind = native_api_for(model);
             let custom_fields = crate::providers::freeform::custom_fields(model, tools);
+            let mut messages = Some(messages);
             let (body, headers, url, label) = match kind {
                 NativeApi::Anthropic => (
-                    build_anthropic_body(model, &messages, tools)?,
+                    build_anthropic_body(model, messages.as_ref().map(Vec::as_slice).unwrap_or(&[]), tools)?,
                     self.build_native_headers(model, session_id, trace_headers),
                     native_url_for(&self.base_url, model),
                     "anthropic",
                 ),
                 NativeApi::Responses => (
-                    build_responses_body(model, &messages, tools)?,
+                    build_responses_body(model, messages.as_ref().map(Vec::as_slice).unwrap_or(&[]), tools)?,
                     self.build_headers(model, session_id, trace_headers),
                     native_url_for(&self.base_url, model),
                     "responses",
@@ -1292,7 +1306,7 @@ impl Provider for GoProvider {
                     let base = self.base_url.trim_end_matches('/');
                     let path = chat_path_for(model);
                     (
-                        build_body(model, &messages, tools)?,
+                        build_body_owned(model, messages.take().unwrap_or_default(), tools)?,
                         self.build_headers(model, session_id, trace_headers),
                         format!("{base}{path}"),
                         "chat",
@@ -1300,9 +1314,10 @@ impl Provider for GoProvider {
                 }
             };
             drop(messages);
-            let body_bytes = serde_json::to_vec(&body).context("serialize opencode-go request body")?;
-            drop(body);
+            let request_body = crate::providers::serialize_json_chunks(body).context("serialize opencode-go request body")?;
             let needs_json_content_type = !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+            let needs_content_length = !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+            let content_length = request_body.len();
             let response = crate::providers::with_retry(&self.retry, || {
                 let request = apply_headers(self.client.post(&url), &headers);
                 let request = if needs_json_content_type {
@@ -1310,7 +1325,12 @@ impl Provider for GoProvider {
                 } else {
                     request
                 };
-                request.body(body_bytes.clone()).send()
+                let request = if needs_content_length {
+                    request.header(reqwest::header::CONTENT_LENGTH, content_length.to_string())
+                } else {
+                    request
+                };
+                request.body(request_body.reqwest_body()).send()
             })
             .await
             .with_context(|| format!("opencode-go {label} request failed"))?;
@@ -2043,12 +2063,11 @@ where
                 }
                 match stream.next().await {
                     Some(Ok(chunk)) => {
-                        buf.push_str(&String::from_utf8_lossy(&chunk));
-                        let cut = buf.rfind('\n').map(|index| index + 1).unwrap_or(0);
-                        if cut == 0 {
+                        crate::providers::push_sse_chunk(&mut buf, &chunk);
+                        let complete = crate::providers::take_complete_sse_lines(&mut buf);
+                        if complete.is_empty() {
                             continue;
                         }
-                        let complete: String = buf.drain(..cut).collect();
                         for event in parser.push_chunk(&complete) {
                             pending.push_back(event);
                         }
@@ -2097,13 +2116,12 @@ where
                 }
                 match stream.next().await {
                     Some(Ok(chunk)) => {
-                        buf.push_str(&String::from_utf8_lossy(&chunk));
+                        crate::providers::push_sse_chunk(&mut buf, &chunk);
                         // only process complete lines
-                        let cut = buf.rfind('\n').map(|i| i + 1).unwrap_or(0);
-                        if cut == 0 {
+                        let complete = crate::providers::take_complete_sse_lines(&mut buf);
+                        if complete.is_empty() {
                             continue;
                         }
-                        let complete: String = buf.drain(..cut).collect();
                         for ev in parser(&complete) {
                             pending.push_back(ev);
                         }

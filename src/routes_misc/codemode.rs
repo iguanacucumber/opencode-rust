@@ -71,7 +71,7 @@ pub(crate) async fn codemode_dispatch_inner(
     };
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap_or_default();
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = crate::simd::lossy_utf8_owned(&bytes);
     let value: Value = serde_json::from_str(&text).unwrap_or(Value::String(text));
     (status, value)
 }
@@ -234,7 +234,7 @@ pub(crate) async fn codemode_host_fetch(
             let value = obj.get("value").and_then(Value::as_str).unwrap_or("");
             let text = if encoding == "base64" {
                 let bytes = crate::session::base64_decode(value).unwrap_or_default();
-                String::from_utf8_lossy(&bytes).into_owned()
+                crate::simd::lossy_utf8_owned(&bytes)
             } else {
                 value.to_string()
             };

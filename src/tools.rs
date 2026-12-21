@@ -566,10 +566,7 @@ fn find_line_occurrences(view: &[char], search: &str) -> Vec<(usize, usize)> {
 
 fn has_bare_lf(text: &str) -> bool {
     let bytes = text.as_bytes();
-    bytes
-        .iter()
-        .enumerate()
-        .any(|(i, b)| *b == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
+    memchr::memchr_iter(b'\n', bytes).any(|i| i == 0 || bytes[i - 1] != b'\r')
 }
 
 /// Dominant line ending in `text`, or `fallback` (upstream
@@ -784,17 +781,14 @@ fn match_view(source: &str, old: &str, new: &str) -> (Vec<(usize, usize)>, Vec<S
 
 /// Non-overlapping exact occurrences of `needle` in `source`, byte ranges.
 fn find_occurrences(source: &str, needle: &str) -> Vec<(usize, usize)> {
-    let mut result = Vec::new();
     if needle.is_empty() {
-        return result;
+        return Vec::new();
     }
-    let mut offset = 0usize;
-    while let Some(rel) = source[offset..].find(needle) {
-        let start = offset + rel;
-        result.push((start, start + needle.len()));
-        offset = start + needle.len();
-    }
-    result
+    let finder = memchr::memmem::Finder::new(needle);
+    finder
+        .find_iter(source.as_bytes())
+        .map(|start| (start, start + needle.len()))
+        .collect()
 }
 
 /// Hint for a missed `oldString` (upstream `missHint`,
@@ -1093,7 +1087,10 @@ fn snapshot(buf: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
 }
 
 fn lossy(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+    match simdutf8::basic::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
 }
 
 /// Combined stdout+stderr: stderr appended after stdout, with a newline
@@ -1378,7 +1375,7 @@ fn grep_fallback(root: &Path, pat: &str, include: Option<&str>, case_sensitive: 
         // `read_to_string` rejects most binary files; the NUL check covers
         // the rest (NUL is valid UTF-8 but marks binary content).
         if let Ok(contents) = std::fs::read_to_string(p) {
-            if !contents.contains('\0') {
+            if memchr::memchr(0, contents.as_bytes()).is_none() {
                 for (i, line) in contents.lines().enumerate() {
                     let haystack = if case_sensitive { line.to_string() } else { line.to_lowercase() };
                     if haystack.contains(&needle) {
@@ -3562,12 +3559,7 @@ fn execute_text(name: &str, args: &Value, cwd: &Path, content: &mut Option<Vec<V
                     }
                     // Byte offset just past each physical line's newline
                     // (the upstream `consumed` watermark for the NUL scan).
-                    let mut line_ends: Vec<usize> = Vec::new();
-                    for (i, b) in bytes.iter().enumerate() {
-                        if *b == b'\n' {
-                            line_ends.push(i + 1);
-                        }
-                    }
+                    let mut line_ends: Vec<usize> = memchr::memchr_iter(b'\n', &bytes).map(|i| i + 1).collect();
                     if !bytes.is_empty() && bytes.last() != Some(&b'\n') {
                         line_ends.push(bytes.len());
                     }
@@ -3575,7 +3567,10 @@ fn execute_text(name: &str, args: &Value, cwd: &Path, content: &mut Option<Vec<V
                     // (`tool-read-filesystem.test.ts`: "hi\uFFFD");
                     // binary is decided by NUL bytes, not UTF-8 validity
                     // or extension.
-                    let decoded = String::from_utf8_lossy(&bytes).into_owned();
+                    let decoded: std::borrow::Cow<'_, str> = match simdutf8::basic::from_utf8(&bytes) {
+                        Ok(s) => std::borrow::Cow::Borrowed(s),
+                        Err(_) => String::from_utf8_lossy(&bytes),
+                    };
                     let text = decoded.strip_prefix('\u{FEFF}').unwrap_or(&decoded);
                     let lines: Vec<&str> = text.lines().collect();
                     let total = lines.len();
@@ -3635,7 +3630,7 @@ fn execute_text(name: &str, args: &Value, cwd: &Path, content: &mut Option<Vec<V
 
                     // NUL within the scanned region rejects the page
                     // (`read-filesystem.ts:345`).
-                    if bytes.iter().position(|b| *b == 0).is_some_and(|p| p < consumed) {
+                    if memchr::memchr(0, &bytes[..consumed.min(bytes.len())]).is_some() {
                         return format!("Cannot read binary file: {resource}");
                     }
 
@@ -3764,7 +3759,7 @@ fn execute_text(name: &str, args: &Value, cwd: &Path, content: &mut Option<Vec<V
                     // lossily mangling every invalid byte
                     // (`file-mutation.ts:56-73`; `tool-edit.test.ts`
                     // "refuses to rewrite a file that is not valid UTF-8").
-                    let source_full = match String::from_utf8(bytes) {
+                    let source_full = match simdutf8::basic::from_utf8(&bytes) {
                         Ok(s) => s,
                         Err(_) => {
                             return format!(
@@ -3778,7 +3773,7 @@ fn execute_text(name: &str, args: &Value, cwd: &Path, content: &mut Option<Vec<V
                     // A leading BOM is carried outside the editable text
                     // and restored on write (`file-mutation.ts:69-72`).
                     let bom = source_full.starts_with('\u{FEFF}');
-                    let source = source_full.strip_prefix('\u{FEFF}').unwrap_or(&source_full);
+                    let source = source_full.strip_prefix('\u{FEFF}').unwrap_or(source_full);
 
                     // Strings differing only in `\r` ask to change line
                     // endings themselves and apply to the exact bytes;
