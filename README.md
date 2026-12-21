@@ -25,15 +25,18 @@ Parity target: OpenCode v2.6.6. 212/212 V2 spec operations registered; behaviora
 <!-- BENCH:START -->
 ### CI release benchmark (auto-updated)
 
-_Auto-updated by CI (`bench` job, `scripts/bench-release.sh`) on 2026-12-21 — commit `5672f22`, binary sha256 `981418a48b27…`, host Linux x86_64 (2 CPUs). CI runners vary; treat as a trend signal, not comparable to the local measurements above._
+_Auto-updated by CI (`bench` job, `scripts/bench-release.sh` + `scripts/bench-workload.py`) on 2026-12-21 — commit `2a5c907`, binary sha256 `981418a48b27…`, host Linux x86_64 (2 CPUs). CI runners vary; treat as a trend signal, not comparable to the local measurements above._
 
 | Metric | CI release bench |
 |---|---:|
-| Cold startup → first `/api/info` (50 ms poll) | 75.5 ms |
-| Idle RSS (ready + 0.2 s, pre-refresh) | 24.5 MiB (25116 KiB) |
-| `/api/model` latency (n=100, sequential curl) | 0.525 ms avg (p95 0.581) |
-| `/api/info` latency (n=100, sequential curl) | 0.235 ms avg (p95 0.273) |
+| Cold startup → first `/api/info` (50 ms poll) | 72.8 ms |
+| Idle RSS (ready + 0.2 s, pre-refresh) | 26.2 MiB (26872 KiB) |
+| `/api/model` latency (n=100, sequential curl) | 0.446 ms avg (p95 0.458) |
+| `/api/info` latency (n=100, sequential curl) | 0.183 ms avg (p95 0.204) |
 | Binary size | 33.6 MiB (35,277,584 B) |
+| Long-context workload (200K ctx, 8 × 256 KiB images, 8 parallel subagents, skill `bench` + plugin `bench-plugin` + MCP `benchmcp`) | 199,972 ctx tokens, 8/8 concurrent subagents, 1363.5 ms wall |
+| Long-context workload RAM | 70.3 MiB peak (VmHWM 71984 KiB), 33.7 MiB final (VmRSS 34552 KiB) |
+| Long-context workload CPU | 970.0 ms (420.0 user + 550.0 sys), 71.1% of wall |
 <!-- BENCH:END -->
 
 <!-- OFFICIAL-TESTS:START -->
