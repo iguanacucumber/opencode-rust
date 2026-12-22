@@ -985,11 +985,9 @@ fn objective_visible(engine: &Engine, session_id: &str, objective: &str) -> bool
 /// context begins at a completed compaction. Returns the reminder text when
 /// one was persisted so the caller can keep it at the shared request prefix.
 pub(crate) fn maybe_step_reminder(engine: &Engine, session_id: &str) -> Option<String> {
-    let _compaction = latest_completed_compaction(engine, session_id)?;
-    let compaction_index = empirical_messages(engine, session_id).iter().rposition(|message| {
-        message.get("type").and_then(Value::as_str) == Some("compaction")
-            && message.get("status").and_then(Value::as_str) == Some("completed")
-    })?;
+    // Most sessions have no active goal; check that cheap KV row first so we
+    // do not scan the durable transcript on every step just to discover there
+    // is no goal reminder to place.
     let goal = {
         let _guard = goal_lock();
         let goal = read_goal(engine, session_id)?;
@@ -998,6 +996,11 @@ pub(crate) fn maybe_step_reminder(engine: &Engine, session_id: &str) -> Option<S
         }
         goal
     };
+    let _compaction = latest_completed_compaction(engine, session_id)?;
+    let compaction_index = empirical_messages(engine, session_id).iter().rposition(|message| {
+        message.get("type").and_then(Value::as_str) == Some("compaction")
+            && message.get("status").and_then(Value::as_str) == Some("completed")
+    })?;
     let goal_id = str_field(&goal, "id").unwrap_or("").to_string();
     if goal_pending(engine, session_id, &goal_id) {
         return None;
@@ -1035,16 +1038,23 @@ pub(crate) fn maybe_step_reminder(engine: &Engine, session_id: &str) -> Option<S
 /// Place a persisted goal reminder directly after the compaction checkpoint
 /// in the model request so every later step shares the same prefix.
 pub(crate) fn place_reminder_in_chat(messages: &mut Vec<crate::types::ChatMessage>, reminder: &str) {
-    let Some(position) = messages.iter().rposition(|message| {
+    let _ = place_reminder_in_chat_indices(messages, reminder);
+}
+
+/// Place the reminder and return `(from, to)` when the message positions
+/// actually changed, so parallel per-message caches can stay aligned.
+pub(crate) fn place_reminder_in_chat_indices(
+    messages: &mut Vec<crate::types::ChatMessage>,
+    reminder: &str,
+) -> Option<(usize, usize)> {
+    let position = messages.iter().rposition(|message| {
         message.role == "user"
             && message
                 .content
                 .as_ref()
                 .and_then(Value::as_str)
                 .is_some_and(|text| text.starts_with("<conversation-checkpoint>"))
-    }) else {
-        return;
-    };
+    })?;
     let reminder_index = messages.iter().position(|message| {
         message.role == "user"
             && message
@@ -1052,16 +1062,45 @@ pub(crate) fn place_reminder_in_chat(messages: &mut Vec<crate::types::ChatMessag
                 .as_ref()
                 .and_then(Value::as_str)
                 .is_some_and(|text| text == reminder)
-    });
-    let Some(reminder_index) = reminder_index else {
-        return;
-    };
+    })?;
     if reminder_index == position + 1 {
-        return;
+        return None;
     }
     let item = messages.remove(reminder_index);
     let insert_at = if reminder_index < position { position } else { position + 1 };
     messages.insert(insert_at, item);
+    Some((reminder_index, insert_at))
+}
+
+/// Shared-message (`Arc<ChatMessage>`) variant used by the cached request
+/// path; returns `(from, to)` when the reminder message moved.
+pub(crate) fn place_reminder_in_chat_shared_indices(
+    messages: &mut Vec<std::sync::Arc<crate::types::ChatMessage>>,
+    reminder: &str,
+) -> Option<(usize, usize)> {
+    let position = messages.iter().rposition(|message| {
+        message.role == "user"
+            && message
+                .content
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.starts_with("<conversation-checkpoint>"))
+    })?;
+    let reminder_index = messages.iter().position(|message| {
+        message.role == "user"
+            && message
+                .content
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|text| text == reminder)
+    })?;
+    if reminder_index == position + 1 {
+        return None;
+    }
+    let item = messages.remove(reminder_index);
+    let insert_at = if reminder_index < position { position } else { position + 1 };
+    messages.insert(insert_at, item);
+    Some((reminder_index, insert_at))
 }
 
 // ---------------------------------------------------------------------------

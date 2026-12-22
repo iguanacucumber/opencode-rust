@@ -470,23 +470,34 @@ const EVENT_ID_ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcde
 /// byte per character, mapped with `byte % 62` (`crypto.getRandomValues`
 /// upstream; `/dev/urandom` here, splitmix64 fallback like [`stream_id`]).
 fn event_id_random_suffix() -> String {
-    let mut bytes = [0u8; 14];
-    let filled = crate::types::read_urandom(&mut bytes);
-    if !filled {
-        let ctr = EVENT_CTR.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
-        let mut state = nanos ^ u64::from(std::process::id()).rotate_left(32) ^ ctr.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        for chunk in bytes.chunks_mut(8) {
-            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^= z >> 31;
-            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STATE: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
+    let state = STATE.get_or_init(|| {
+        let mut bytes = [0u8; 8];
+        let mut seed = if crate::types::read_urandom(&mut bytes) {
+            u64::from_le_bytes(bytes)
+        } else {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0)
+                ^ u64::from(std::process::id()).rotate_left(32)
+        };
+        if seed == 0 {
+            seed = 0x9e37_79b9_7f4a_7c15;
         }
+        AtomicU64::new(seed)
+    });
+    let counter = state.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    let mut value = counter;
+    let mut bytes = [0u8; 14];
+    for chunk in bytes.chunks_mut(8) {
+        value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = value;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
     }
     bytes.iter().map(|b| EVENT_ID_ALPHABET[usize::from(b % 62)] as char).collect()
 }
@@ -805,7 +816,31 @@ impl EventBus {
         // the unchanged global broadcast for non-SSE consumers.
         self.fanout_filtered(&event);
         crate::plugin_rpc::publish_bus_event(&event);
-        let _ = self.tx.send(event);
+        if self.tx.receiver_count() > 0 {
+            let _ = self.tx.send(event);
+        }
+    }
+
+    /// Publish an already-enveloped event without forcing an unconditional
+    /// owned clone when no broadcast receiver (SSE/live subscriber) exists.
+    /// Filtered subscribers and plugin bus subscribers still get the exact
+    /// same event view; raw events lacking a durable block fall back to the
+    /// owned path so sequence allocation semantics stay unchanged.
+    pub fn publish_ref(&self, event: &Value) {
+        if event.get("durable").is_none()
+            && event
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|ty| crate::types::durable_event_version(ty).is_some())
+        {
+            self.publish(event.clone());
+            return;
+        }
+        self.fanout_filtered(event);
+        crate::plugin_rpc::publish_bus_event(event);
+        if self.tx.receiver_count() > 0 {
+            let _ = self.tx.send(event.clone());
+        }
     }
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.tx.subscribe()
@@ -964,6 +999,17 @@ impl EventBus {
             }
         }
         envelope
+    }
+
+    /// Allocate the next durable event sequence for a session-scoped event
+    /// type without building an envelope `Value`. `None` for non-durable
+    /// types. Used by the no-subscriber fast path that persists the event
+    /// data directly from borrowed fields.
+    pub(crate) fn next_durable_session_seq(&self, ty: &str, session_id: &str) -> Option<(String, i64)> {
+        crate::types::durable_event_version(ty)?;
+        let aggregate = crate::types::durable_aggregate_id(ty, Some(session_id), &Value::Null);
+        let seq = self.durable.next_seq(&aggregate);
+        Some((aggregate, seq))
     }
 
     /// Build the initial `server.connected` payload sent as the first

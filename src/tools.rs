@@ -27,6 +27,15 @@ const DEFAULT_READ_LIMIT: usize = 2_000;
 const MAX_WEBFETCH_BYTES: usize = 5 * 1024 * 1024;
 
 pub fn tool_defs() -> Vec<ToolDef> {
+    tool_defs_shared().to_vec()
+}
+
+pub(crate) fn tool_defs_shared() -> &'static [ToolDef] {
+    static CACHED: std::sync::OnceLock<Vec<ToolDef>> = std::sync::OnceLock::new();
+    CACHED.get_or_init(build_tool_defs).as_slice()
+}
+
+fn build_tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "read".into(),
@@ -2536,6 +2545,23 @@ pub fn filter_denied_tool_defs_with<F: Fn(&str, &str) -> Option<String>>(defs: V
 /// configuration documents, via
 /// `crate::routes_misc::policy_match_effect`.
 pub fn visible_tool_defs(directory: &str) -> Vec<ToolDef> {
+    visible_tool_defs_shared(directory).as_ref().clone()
+}
+
+pub(crate) fn visible_tool_defs_shared(directory: &str) -> Arc<Vec<ToolDef>> {
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, (u64, Arc<Vec<ToolDef>>)>>> =
+        std::sync::Mutex::new(None);
+    let signature = crate::config::tools_config_signature(directory);
+    let key = directory.to_string();
+    {
+        let guard = CACHE.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(map) = guard.as_ref()
+            && let Some((cached_sig, defs)) = map.get(&key)
+            && *cached_sig == signature
+        {
+            return Arc::clone(defs);
+        }
+    }
     // Machines gate (upstream plugin early return, `machine.ts:51`):
     // with the flag off the machine tools are not registered at all.
     // (`config::feature_flag_data` exposes only the UI flag keys, so
@@ -2543,14 +2569,17 @@ pub fn visible_tool_defs(directory: &str) -> Vec<ToolDef> {
     // machine routes gate on.) The Rust server always runs the local
     // environment, so upstream's second conjunct
     // (`environment.id === Environment.localID`) always holds here.
+    let flags = crate::config::resolved_feature_flags(directory);
+    let flag = |key: &str| flags.get(key).and_then(Value::as_bool).unwrap_or(false);
     let machines_on = crate::routes_misc::machines_enabled(directory);
     let automations_on = crate::routes_misc::automations_enabled(directory);
-    let todo_on = crate::config::feature_flag_enabled(directory, "todo");
-    let full_codemode = crate::config::feature_flag_enabled(directory, "full_codemode");
-    let codemode_repl = crate::config::feature_flag_enabled(directory, "codemode_repl");
-    let codemode_wait = crate::config::feature_flag_enabled(directory, "codemode_wait");
-    let mut defs: Vec<ToolDef> = tool_defs()
-        .into_iter()
+    let todo_on = flag("todo");
+    let full_codemode = flag("full_codemode");
+    let codemode_repl = flag("codemode_repl");
+    let codemode_wait = flag("codemode_wait");
+    let mut defs: Vec<ToolDef> = tool_defs_shared()
+        .iter()
+        .cloned()
         .filter(|def| machines_on || !is_machine_tool(&def.name))
         .filter(|def| automations_on || !is_automation_tool(&def.name))
         .filter(|def| todo_on || def.name != "todowrite")
@@ -2563,7 +2592,7 @@ pub fn visible_tool_defs(directory: &str) -> Vec<ToolDef> {
             }
         })
         .collect();
-    if wait_offered(directory) {
+    if full_codemode && codemode_wait && !flag("subagent_join") {
         defs.push(ToolDef {
             name: "wait".into(),
             description: "Pause until a background job you started finishes. Call it only when you have no other work. It returns as soon as a job finishes, with that job's result, when a user message or automation arrives, or right away if nothing is running. After about 4.5 minutes it returns with the jobs still running and how long each has run; call it again to keep waiting. A result returned here isn't sent again as a <background-result>.".into(),
@@ -2575,16 +2604,25 @@ pub fn visible_tool_defs(directory: &str) -> Vec<ToolDef> {
             freeform: None,
         });
     }
-    filter_denied_tool_defs_with(defs, |action, resource| {
-        crate::routes_misc::policy_match_effect(directory, action, resource)
-    })
+    let docs = crate::config::policy_documents_shared(directory);
+    let defs = filter_denied_tool_defs_with(defs, |action, resource| {
+        crate::routes_misc::policy_match_effect_in_documents(&docs, action, resource)
+    });
+    let defs = Arc::new(defs);
+    let mut guard = CACHE.lock().unwrap_or_else(|err| err.into_inner());
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    if map.len() >= 32 {
+        map.clear();
+    }
+    map.insert(key, (signature, Arc::clone(&defs)));
+    defs
 }
 
 /// Whether the top-level `wait` tool is offered (upstream `waitOffered`).
 pub(crate) fn wait_offered(directory: &str) -> bool {
-    crate::config::feature_flag_enabled(directory, "full_codemode")
-        && crate::config::feature_flag_enabled(directory, "codemode_wait")
-        && !crate::config::feature_flag_enabled(directory, "subagent_join")
+    let flags = crate::config::resolved_feature_flags(directory);
+    let flag = |key: &str| flags.get(key).and_then(Value::as_bool).unwrap_or(false);
+    flag("full_codemode") && flag("codemode_wait") && !flag("subagent_join")
 }
 
 // --- Machine tools (round46 P3, upstream `tool/plugin/machine.ts`) ---

@@ -675,8 +675,7 @@ pub(crate) fn maybe_emit_repl_empty_notice(engine: &Engine, session_id: &str, se
             "plain"
         }
     );
-    let messages = engine.context_messages(session_id);
-    if !needs_empty_notice(&messages) {
+    if !engine.active_context_with(session_id, needs_empty_notice) {
         return;
     }
     if !repl_is_empty(&engine.db, session_id, &mode_key) {

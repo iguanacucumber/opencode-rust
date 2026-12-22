@@ -205,6 +205,16 @@ struct LocationHandle {
     /// into the JS thread.
     bus_subs: Arc<Mutex<HashMap<u64, Option<HashSet<String>>>>>,
     next_bus_sub: Arc<AtomicU64>,
+    /// Registered hook keys (`domain\0name`) mirrored from the JS host
+    /// registry on every register/dispose/rollback. Lets Rust skip building
+    /// rich hook payloads when the location has plugins but none listens to
+    /// that specific hook (e.g. tool-only plugins and `session.context`).
+    hooks: Arc<Mutex<HashSet<String>>>,
+    /// Cached `host_request("tools")` result. Prompt runs query the plugin
+    /// tool catalog on every wake/step; invalidated whenever any other host
+    /// request executes (and naturally fresh after `reload_location` replaces
+    /// the handle).
+    tools_cache: Arc<Mutex<Option<JsonValue>>>,
 }
 
 fn locations() -> &'static Mutex<HashMap<String, Arc<LocationHandle>>> {
@@ -218,6 +228,22 @@ fn location_key(location: &str) -> String {
     std::fs::canonicalize(location)
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| location.to_string())
+}
+
+/// Look up a loaded location, trying the caller's string verbatim before
+/// canonicalizing the filesystem path. Session hot paths already pass the
+/// canonical directory, so this avoids a `canonicalize` walk on every hook
+/// probe while preserving symlink alias reuse.
+fn find_loaded_location(location: &str) -> Option<Arc<LocationHandle>> {
+    {
+        let map = locations().lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(handle) = map.get(location) {
+            return Some(Arc::clone(handle));
+        }
+    }
+    let key = location_key(location);
+    let map = locations().lock().unwrap_or_else(|err| err.into_inner());
+    map.get(&key).or_else(|| map.get(location)).cloned()
 }
 
 fn plugin_version() -> String {
@@ -238,15 +264,10 @@ fn ensure_loaded(location: &str) -> Arc<LocationHandle> {
 
 
 fn ensure_loaded_with_boot(location: &str, boot: Option<JsonValue>) -> Arc<LocationHandle> {
-    let key = location_key(location);
-    if let Some(handle) = locations()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .get(&key)
-        .cloned()
-    {
+    if let Some(handle) = find_loaded_location(location) {
         return handle;
     }
+    let key = location_key(location);
     let targets = discover(location);
     // Spawn outside the registry lock so a plugin setup that publishes a bus
     // event cannot deadlock against a publisher acquiring the registry.
@@ -263,15 +284,10 @@ fn ensure_loaded_with_boot(location: &str, boot: Option<JsonValue>) -> Arc<Locat
 /// config discovery). Same joining semantics as [`ensure_loaded`] and the
 /// same canonicalised registry key as [`dispatch`].
 fn ensure_loaded_with_targets(location: &str, targets: Vec<PluginTarget>) -> Arc<LocationHandle> {
-    let key = location_key(location);
-    if let Some(handle) = locations()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .get(&key)
-        .cloned()
-    {
+    if let Some(handle) = find_loaded_location(location) {
         return handle;
     }
+    let key = location_key(location);
     let handle = spawn_location(location, targets, None);
     let mut map = locations().lock().unwrap_or_else(|err| err.into_inner());
     if let Some(existing) = map.get(&key) {
@@ -287,11 +303,7 @@ pub(crate) fn loaded_location_has_active_plugins(location: &str) -> Option<bool>
     if location.trim().is_empty() {
         return None;
     }
-    let key = location_key(location);
-    let existing = {
-        let map = locations().lock().unwrap_or_else(|err| err.into_inner());
-        map.get(&key).or_else(|| map.get(location)).cloned()
-    }?;
+    let existing = find_loaded_location(location)?;
     let active = existing.plugins.lock().unwrap_or_else(|err| err.into_inner());
     Some(!active.is_empty())
 }
@@ -307,6 +319,32 @@ pub(crate) fn location_has_active_plugins(location: &str) -> bool {
     let handle = ensure_loaded(location);
     let active = handle.plugins.lock().unwrap_or_else(|err| err.into_inner());
     !active.is_empty()
+}
+
+fn hook_key(domain: &str, name: &str) -> String {
+    format!("{domain}\0{name}")
+}
+
+/// If `location` is already resolved, whether any active plugin registered a
+/// hook for `(domain, name)`. `None` means the location has not been loaded.
+pub(crate) fn loaded_location_has_hook(location: &str, domain: &str, name: &str) -> Option<bool> {
+    if location.trim().is_empty() {
+        return None;
+    }
+    let existing = find_loaded_location(location)?;
+    let hooks = existing.hooks.lock().unwrap_or_else(|err| err.into_inner());
+    Some(hooks.contains(&hook_key(domain, name)))
+}
+
+/// Load `location` once and report whether any active plugin registered a
+/// hook for `(domain, name)`.
+pub(crate) fn location_has_hook(location: &str, domain: &str, name: &str) -> bool {
+    if location.trim().is_empty() {
+        return false;
+    }
+    let handle = ensure_loaded(location);
+    let hooks = handle.hooks.lock().unwrap_or_else(|err| err.into_inner());
+    hooks.contains(&hook_key(domain, name))
 }
 
 /// Send a host operation to the location's JS thread. Public within the
@@ -329,6 +367,14 @@ pub(crate) fn host_request_with_boot(location: &str, boot: Option<JsonValue>, op
 }
 
 fn send_host_request(handle: &Arc<LocationHandle>, op: &str, payload: JsonValue) -> Result<JsonValue, String> {
+    if op == "tools" {
+        let cached = handle.tools_cache.lock().unwrap_or_else(|err| err.into_inner()).clone();
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+    } else {
+        *handle.tools_cache.lock().unwrap_or_else(|err| err.into_inner()) = None;
+    }
     let Some(tx) = &handle.tx else {
         return Err(crate::plugin_host::NO_PLUGIN_HOST.to_string());
     };
@@ -344,10 +390,16 @@ fn send_host_request(handle: &Arc<LocationHandle>, op: &str, payload: JsonValue)
     if sent.is_err() {
         return Err("plugin host thread unavailable".to_string());
     }
-    match reply_rx.recv() {
+    let result = match reply_rx.recv() {
         Ok(result) => result,
         Err(_) => Err("plugin host thread unavailable".to_string()),
+    };
+    if op == "tools"
+        && let Ok(value) = &result
+    {
+        *handle.tools_cache.lock().unwrap_or_else(|err| err.into_inner()) = Some(value.clone());
     }
+    result
 }
 
 fn spawn_location(location: &str, targets: Vec<PluginTarget>, boot: Option<JsonValue>) -> Arc<LocationHandle> {
@@ -357,6 +409,7 @@ fn spawn_location(location: &str, targets: Vec<PluginTarget>, boot: Option<JsonV
     let failures = Arc::new(Mutex::new(Vec::new()));
     let bus_subs = Arc::new(Mutex::new(HashMap::new()));
     let next_bus_sub = Arc::new(AtomicU64::new(1));
+    let hooks = Arc::new(Mutex::new(HashSet::new()));
     let key = location_key(location);
     if targets.is_empty() {
         return Arc::new(LocationHandle {
@@ -368,6 +421,8 @@ fn spawn_location(location: &str, targets: Vec<PluginTarget>, boot: Option<JsonV
             failures,
             bus_subs,
             next_bus_sub,
+            hooks,
+            tools_cache: Arc::new(Mutex::new(None)),
         });
     }
     let (tx, rx) = mpsc::channel::<Request>();
@@ -378,6 +433,7 @@ fn spawn_location(location: &str, targets: Vec<PluginTarget>, boot: Option<JsonV
     let thread_failures = Arc::clone(&failures);
     let thread_bus_subs = Arc::clone(&bus_subs);
     let thread_next_sub = Arc::clone(&next_bus_sub);
+    let thread_hooks = Arc::clone(&hooks);
     let thread_location = location.to_string();
     let thread_boot = boot;
     let spawned = std::thread::Builder::new().name("plugin-rpc".to_string()).spawn(move || {
@@ -390,6 +446,7 @@ fn spawn_location(location: &str, targets: Vec<PluginTarget>, boot: Option<JsonV
             thread_failures,
             thread_bus_subs,
             thread_next_sub,
+            thread_hooks,
             thread_location,
             thread_boot,
             ready_tx,
@@ -408,6 +465,8 @@ fn spawn_location(location: &str, targets: Vec<PluginTarget>, boot: Option<JsonV
                 failures,
                 bus_subs,
                 next_bus_sub,
+                hooks,
+                tools_cache: Arc::new(Mutex::new(None)),
             })
         }
         Err(error) => {
@@ -421,6 +480,8 @@ fn spawn_location(location: &str, targets: Vec<PluginTarget>, boot: Option<JsonV
                 failures,
                 bus_subs,
                 next_bus_sub,
+                hooks,
+                tools_cache: Arc::new(Mutex::new(None)),
             })
         }
     }
@@ -434,16 +495,19 @@ fn spawn_location(location: &str, targets: Vec<PluginTarget>, boot: Option<JsonV
 /// publish onto the host bus (`PluginEvent::event_type` is
 /// `rpc.{id}.{name}`); there is no poll thread.
 pub(crate) fn drain_events(location: &str) -> Vec<PluginEvent> {
-    let handle = {
-        let map = locations().lock().unwrap_or_else(|err| err.into_inner());
-        let key = location_key(location);
-        map.get(&key).or_else(|| map.get(location)).cloned()
-    };
-    let Some(handle) = handle else {
+    let Some(handle) = find_loaded_location(location) else {
         return Vec::new();
     };
     let mut queued = handle.events.lock().unwrap_or_else(|err| err.into_inner());
     std::mem::take(&mut *queued).into_iter().collect()
+}
+
+static BUS_SUBSCRIBERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Fast no-subscriber check: lets the event hot path skip plugin bus fanout
+/// (locations lock + handle scan) when no plugin has registered a subscription.
+pub(crate) fn has_bus_subscribers() -> bool {
+    BUS_SUBSCRIBERS.load(std::sync::atomic::Ordering::Relaxed) > 0
 }
 
 /// Forward one published host bus event to loaded plugin locations whose
@@ -457,27 +521,27 @@ pub(crate) fn publish_bus_event(event: &JsonValue) {
     if event_type == "server.connected" || event_type.starts_with("experimental.space.") {
         return;
     }
+    if !has_bus_subscribers() {
+        return;
+    }
     let event_location = event
         .pointer("/location/directory")
         .and_then(JsonValue::as_str)
         .map(location_key);
-    let event_json = match serde_json::to_string(event) {
-        Ok(text) => text,
-        Err(_) => return,
-    };
     let handles: Vec<Arc<LocationHandle>> = locations()
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .values()
         .cloned()
         .collect();
-    for handle in handles {
-        if let Some(scope) = &event_location
-            && &handle.location_key != scope
-        {
-            continue;
-        }
-        let interested = {
+    let interested_handles: Vec<Arc<LocationHandle>> = handles
+        .into_iter()
+        .filter(|handle| {
+            if let Some(scope) = &event_location
+                && &handle.location_key != scope
+            {
+                return false;
+            }
             let subs = handle.bus_subs.lock().unwrap_or_else(|err| err.into_inner());
             subs.values().any(|types| match types {
                 None => true,
@@ -488,10 +552,16 @@ pub(crate) fn publish_bus_event(event: &JsonValue) {
                             .is_some_and(|prefix| event_type.starts_with(prefix))
                 }),
             })
-        };
-        if !interested {
-            continue;
-        }
+        })
+        .collect();
+    if interested_handles.is_empty() {
+        return;
+    }
+    let event_json = match serde_json::to_string(event) {
+        Ok(text) => text,
+        Err(_) => return,
+    };
+    for handle in interested_handles {
         let Some(tx) = &handle.tx else {
             continue;
         };
@@ -677,12 +747,7 @@ pub(crate) fn reload_location(location: &str) -> bool {
 }
 
 pub(crate) fn failed_plugins(location: &str) -> Vec<FailedPlugin> {
-    let handle = {
-        let map = locations().lock().unwrap_or_else(|err| err.into_inner());
-        let key = location_key(location);
-        map.get(&key).or_else(|| map.get(location)).cloned()
-    };
-    let Some(handle) = handle else {
+    let Some(handle) = find_loaded_location(location) else {
         return Vec::new();
     };
     let mut failures = handle.failures.lock().unwrap_or_else(|err| err.into_inner()).clone();
@@ -694,12 +759,7 @@ pub(crate) fn failed_plugins(location: &str) -> Vec<FailedPlugin> {
 }
 
 pub(crate) fn loaded_plugins(location: &str) -> Vec<LoadedPlugin> {
-    let handle = {
-        let map = locations().lock().unwrap_or_else(|err| err.into_inner());
-        let key = location_key(location);
-        map.get(&key).or_else(|| map.get(location)).cloned()
-    };
-    let Some(handle) = handle else {
+    let Some(handle) = find_loaded_location(location) else {
         return Vec::new();
     };
     let mut plugins = handle.plugins.lock().unwrap_or_else(|err| err.into_inner()).clone();
@@ -1019,6 +1079,7 @@ fn thread_main(
     failures: Arc<Mutex<Vec<FailedPlugin>>>,
     bus_subs: Arc<Mutex<HashMap<u64, Option<HashSet<String>>>>>,
     next_bus_sub: Arc<AtomicU64>,
+    hooks: Arc<Mutex<HashSet<String>>>,
     location: String,
     boot: Option<JsonValue>,
     ready: mpsc::Sender<()>,
@@ -1042,7 +1103,7 @@ fn thread_main(
         }
     };
     context.with(|ctx| {
-        install_host_fns(&ctx, &meta, &events, &bus_subs, &next_bus_sub, &location);
+        install_host_fns(&ctx, &meta, &events, &bus_subs, &next_bus_sub, &hooks, &location);
         if let Some(boot) = boot.as_ref() {
             match serde_json::to_string(boot) {
                 Ok(text) => {
@@ -1131,8 +1192,18 @@ fn install_host_fns(
     events: &Arc<Mutex<VecDeque<PluginEvent>>>,
     bus_subs: &Arc<Mutex<HashMap<u64, Option<HashSet<String>>>>>,
     next_bus_sub: &Arc<AtomicU64>,
+    hooks: &Arc<Mutex<HashSet<String>>>,
     location: &str,
 ) {
+    let hooks_for_cb = Arc::clone(hooks);
+    let sync_hooks_fn = Function::new(ctx.clone(), move |keys: Vec<String>| {
+        let mut guard = hooks_for_cb.lock().unwrap_or_else(|err| err.into_inner());
+        guard.clear();
+        guard.extend(keys);
+    });
+    if let Ok(func) = sync_hooks_fn {
+        let _ = ctx.globals().set("__opencode_sync_hooks", func);
+    }
     if let Ok(log_fn) = Function::new(ctx.clone(), rpc_host_log) {
         let _ = ctx.globals().set("__opencode_log", log_fn);
     }
@@ -1229,14 +1300,24 @@ fn install_host_fns(
                 .ok()
                 .map(|types| types.into_iter().collect())
         };
-        subs_for_register.lock().unwrap_or_else(|err| err.into_inner()).insert(id, parsed);
+        let previous = subs_for_register.lock().unwrap_or_else(|err| err.into_inner()).insert(id, parsed);
+        if previous.is_none() {
+            BUS_SUBSCRIBERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         id
     }) {
         let _ = ctx.globals().set("__opencode_event_register", func);
     }
     let subs_for_unregister = Arc::clone(bus_subs);
     if let Ok(func) = Function::new(ctx.clone(), move |id: u64| {
-        subs_for_unregister.lock().unwrap_or_else(|err| err.into_inner()).remove(&id);
+        if subs_for_unregister
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&id)
+            .is_some()
+        {
+            BUS_SUBSCRIBERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }) {
         let _ = ctx.globals().set("__opencode_event_unregister", func);
     }

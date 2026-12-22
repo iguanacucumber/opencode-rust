@@ -1,9 +1,9 @@
 use serde::ser::{SerializeMap, Serializer};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone)]
@@ -169,9 +169,186 @@ pub(crate) fn parse_config_text(text: &str, config_dir: &Path) -> Value {
     serde_json::from_str::<Value>(&strip_jsonc(&substituted)).unwrap_or_else(|_| json!({}))
 }
 
+fn hash_u64_update(hash: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *hash ^= u64::from(*byte);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+fn hash_str(hash: &mut u64, text: &str) {
+    hash_u64_update(hash, text.as_bytes());
+    hash_u64_update(hash, &[0]);
+}
+
+fn hash_file_meta(hash: &mut u64, path: &Path) {
+    hash_str(hash, &path.to_string_lossy());
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            hash_u64_update(hash, &[1]);
+            hash_u64_update(hash, &meta.len().to_le_bytes());
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map_or(0, |duration| duration.as_nanos() as u64);
+            hash_u64_update(hash, &modified.to_le_bytes());
+            hash_u64_update(hash, &[u8::from(meta.is_dir())]);
+        }
+        Err(_) => hash_u64_update(hash, &[0]),
+    }
+}
+
+fn env_signature() -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for (key, value) in std::env::vars_os() {
+        hash_str(&mut hash, &key.to_string_lossy());
+        hash_str(&mut hash, &value.to_string_lossy());
+    }
+    hash
+}
+
+fn chain_files_signature(chain: &[PathBuf], include_env: bool) -> u64 {
+    let mut hash = if include_env { env_signature() } else { 0xcbf2_9ce4_8422_2325u64 };
+    for dir in chain {
+        for name in ["opencode.jsonc", "opencode.json"] {
+            hash_file_meta(&mut hash, &dir.join(name));
+        }
+    }
+    for dir in chain {
+        let project_dir = dir.join(".opencode");
+        hash_file_meta(&mut hash, &project_dir);
+        for name in ["opencode.jsonc", "opencode.json"] {
+            hash_file_meta(&mut hash, &project_dir.join(name));
+        }
+    }
+    hash
+}
+
+fn config_files_signature(directory: &str, global_dir: &Path) -> u64 {
+    let mut hash = env_signature();
+    hash_str(&mut hash, directory);
+    if let Some(system) = system_config_dir() {
+        hash_str(&mut hash, &system.to_string_lossy());
+        hash_file_meta(&mut hash, &system);
+        for name in ["opencode.jsonc", "opencode.json"] {
+            hash_file_meta(&mut hash, &system.join(name));
+        }
+    } else {
+        hash_u64_update(&mut hash, &[0]);
+    }
+    hash_str(&mut hash, &global_dir.to_string_lossy());
+    hash_file_meta(&mut hash, global_dir);
+    for name in ["opencode.jsonc", "opencode.json"] {
+        hash_file_meta(&mut hash, &global_dir.join(name));
+    }
+    let start = absolutize_path(Path::new(directory));
+    let chain = ancestor_chain(&start.display().to_string());
+    for dir in &chain {
+        for name in ["opencode.jsonc", "opencode.json"] {
+            hash_file_meta(&mut hash, &dir.join(name));
+        }
+        hash_file_meta(&mut hash, &dir.join(".opencode"));
+        for name in ["opencode.jsonc", "opencode.json"] {
+            hash_file_meta(&mut hash, &dir.join(".opencode").join(name));
+        }
+    }
+    hash
+}
+
+/// Signature for tool visibility: full config-document inputs plus the
+/// legacy global config path files checked by machines/automations gates.
+pub(crate) fn tools_config_signature(directory: &str) -> u64 {
+    let global_dir = resolved_global_config_dir();
+    let mut hash = config_files_signature(directory, &global_dir);
+    let legacy_global = config_home().join("opencode");
+    for name in ["opencode.jsonc", "opencode.json"] {
+        hash_file_meta(&mut hash, &legacy_global.join(name));
+    }
+    hash
+}
+
+struct CachedConfigValue {
+    signature: u64,
+    value: Arc<Value>,
+}
+
+struct CachedConfigVec {
+    signature: u64,
+    value: Arc<Vec<Value>>,
+}
+
+static BASE_CONFIG_CACHE: Mutex<Option<HashMap<String, CachedConfigValue>>> = Mutex::new(None);
+static LOAD_CONFIG_CACHE: Mutex<Option<HashMap<String, (u64, Arc<Value>, Option<String>)>>> = Mutex::new(None);
+static POLICY_DOC_CACHE: Mutex<Option<HashMap<String, CachedConfigVec>>> = Mutex::new(None);
+static CONFIG_DOC_CACHE: Mutex<Option<HashMap<String, CachedConfigVec>>> = Mutex::new(None);
+static FLAG_MAP_CACHE: Mutex<Option<HashMap<String, (u64, Arc<JsonMap>)>>> = Mutex::new(None);
+static AGENTS_CACHE: Mutex<Option<HashMap<String, CachedConfigVec>>> = Mutex::new(None);
+
+fn cache_lookup_value(
+    cache: &Mutex<Option<HashMap<String, CachedConfigValue>>>,
+    key: &str,
+    signature: u64,
+) -> Option<Arc<Value>> {
+    let guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+    let map = guard.as_ref()?;
+    let entry = map.get(key)?;
+    (entry.signature == signature).then(|| Arc::clone(&entry.value))
+}
+
+fn cache_store_value(
+    cache: &Mutex<Option<HashMap<String, CachedConfigValue>>>,
+    key: String,
+    signature: u64,
+    value: Arc<Value>,
+) {
+    let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= 32 {
+        map.clear();
+    }
+    map.insert(key, CachedConfigValue { signature, value });
+}
+
+fn cache_lookup_vec(
+    cache: &Mutex<Option<HashMap<String, CachedConfigVec>>>,
+    key: &str,
+    signature: u64,
+) -> Option<Arc<Vec<Value>>> {
+    let guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+    let map = guard.as_ref()?;
+    let entry = map.get(key)?;
+    (entry.signature == signature).then(|| Arc::clone(&entry.value))
+}
+
+fn cache_store_vec(
+    cache: &Mutex<Option<HashMap<String, CachedConfigVec>>>,
+    key: String,
+    signature: u64,
+    value: Arc<Vec<Value>>,
+) {
+    let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= 32 {
+        map.clear();
+    }
+    map.insert(key, CachedConfigVec { signature, value });
+}
+
 pub fn load(directory: &str) -> LoadedConfig {
-    let mut merged = serde_json::json!({});
-    // root -> cwd: direct files first, then .opencode files (they override)
+    let (raw, model, _signature) = load_shared_with_sig(directory);
+    LoadedConfig {
+        directory: directory.into(),
+        raw: (*raw).clone(),
+        model,
+    }
+}
+
+/// Cached merged config without cloning the raw JSON tree. The returned
+/// signature covers all config file metadata and the process environment so
+/// callers with additional invalidators (e.g. markdown agents) can share the
+/// same validation without recomputing it.
+pub(crate) fn load_shared_with_sig(directory: &str) -> (Arc<Value>, Option<String>, u64) {
     let mut chain: Vec<PathBuf> = Vec::new();
     let mut cur = PathBuf::from(directory);
     loop {
@@ -181,6 +358,18 @@ pub fn load(directory: &str) -> LoadedConfig {
         }
     }
     chain.reverse();
+    let signature = chain_files_signature(&chain, true);
+    let key = directory.to_string();
+    {
+        let guard = LOAD_CONFIG_CACHE.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(map) = guard.as_ref()
+            && let Some((cached_sig, raw, model)) = map.get(&key)
+            && *cached_sig == signature
+        {
+            return (Arc::clone(raw), model.clone(), signature);
+        }
+    }
+    let mut merged = serde_json::json!({});
     let mut files: Vec<PathBuf> = Vec::new();
     for d in &chain {
         files.push(d.join("opencode.jsonc"));
@@ -198,14 +387,22 @@ pub fn load(directory: &str) -> LoadedConfig {
             }
         }
     }
-    // global config lowest precedence already handled? Global merges under project:
-    // (prepended by re-merging if present and env OPENCODE_CONFIG_DIR set — kept simple)
     let model = merged.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
-    LoadedConfig {
-        directory: directory.into(),
-        raw: merged,
-        model,
+    let raw = Arc::new(merged);
+    {
+        let mut guard = LOAD_CONFIG_CACHE.lock().unwrap_or_else(|err| err.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() >= 32 {
+            map.clear();
+        }
+        map.insert(key, (signature, Arc::clone(&raw), model.clone()));
     }
+    (raw, model, signature)
+}
+
+pub(crate) fn load_shared(directory: &str) -> (Arc<Value>, Option<String>) {
+    let (raw, model, _) = load_shared_with_sig(directory);
+    (raw, model)
 }
 
 fn merge(dst: &mut Value, src: Value) {
@@ -603,12 +800,22 @@ fn push_raw_config_directory(out: &mut Vec<Value>, seen: &mut HashSet<PathBuf>, 
 /// entries. Used by [`crate::routes_misc::policy_match_effect`], whose
 /// earliest-loaded matching document wins (upstream `ManagedPolicy`).
 pub fn policy_documents(directory: &str) -> Vec<Value> {
+    policy_documents_shared(directory).as_ref().clone()
+}
+
+pub(crate) fn policy_documents_shared(directory: &str) -> Arc<Vec<Value>> {
+    let global_dir = resolved_global_config_dir();
+    let signature = config_files_signature(directory, &global_dir);
+    let key = format!("{directory}\0{}", global_dir.display());
+    if let Some(cached) = cache_lookup_vec(&POLICY_DOC_CACHE, &key, signature) {
+        return cached;
+    }
     let mut out: Vec<Value> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     if let Some(system) = system_config_dir().filter(|dir| dir.is_dir()) {
         push_raw_config_directory(&mut out, &mut seen, &system);
     }
-    push_raw_config_directory(&mut out, &mut seen, &resolved_global_config_dir());
+    push_raw_config_directory(&mut out, &mut seen, &global_dir);
     let start = absolutize_path(Path::new(directory));
     let chain = ancestor_chain(&start.display().to_string());
     for dir in &chain {
@@ -622,10 +829,30 @@ pub fn policy_documents(directory: &str) -> Vec<Value> {
             push_raw_config_directory(&mut out, &mut seen, &project_dir);
         }
     }
-    out
+    let value = Arc::new(out);
+    cache_store_vec(&POLICY_DOC_CACHE, key, signature, Arc::clone(&value));
+    value
 }
 
 fn config_documents_in(directory: &str, global_dir: &Path) -> Vec<Value> {
+    config_documents_in_shared(directory, global_dir).as_ref().clone()
+}
+
+fn config_documents_in_shared(directory: &str, global_dir: &Path) -> Arc<Vec<Value>> {
+    let signature = config_files_signature(directory, global_dir);
+    let key = format!("{directory}\0{}", global_dir.display());
+    config_documents_in_shared_with_sig(directory, global_dir, signature, key)
+}
+
+fn config_documents_in_shared_with_sig(
+    directory: &str,
+    global_dir: &Path,
+    signature: u64,
+    key: String,
+) -> Arc<Vec<Value>> {
+    if let Some(cached) = cache_lookup_vec(&CONFIG_DOC_CACHE, &key, signature) {
+        return cached;
+    }
     let mut out: Vec<Value> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     // Lowest precedence: the platform system directory, then the global
@@ -651,7 +878,9 @@ fn config_documents_in(directory: &str, global_dir: &Path) -> Vec<Value> {
             push_config_directory(&mut out, &mut seen, &project_dir, true);
         }
     }
-    out
+    let value = Arc::new(out);
+    cache_store_vec(&CONFIG_DOC_CACHE, key, signature, Arc::clone(&value));
+    value
 }
 
 /// Build the upstream `GET /api/config` entry array for `directory`:
@@ -669,6 +898,10 @@ fn config_documents_in(directory: &str, global_dir: &Path) -> Vec<Value> {
 /// `theme`, `logLevel`).
 pub fn config_documents(directory: &str) -> Vec<Value> {
     config_documents_in(directory, &resolved_global_config_dir())
+}
+
+pub(crate) fn config_documents_shared(directory: &str) -> Arc<Vec<Value>> {
+    config_documents_in_shared(directory, &resolved_global_config_dir())
 }
 
 // --- feature flags (upstream schema/config/flag.ts + core/flag/resolve.ts) ---
@@ -900,9 +1133,51 @@ pub struct FeatureFlagsResponse {
     pub data: FeatureFlagData,
 }
 
+fn resolved_feature_flags_cached(
+    directory: &str,
+    global_dir: &Path,
+    channel: &str,
+    overrides: Option<&str>,
+) -> Arc<JsonMap> {
+    let signature = config_files_signature(directory, global_dir);
+    let key = format!(
+        "{directory}\0{}\0{channel}\0{}",
+        global_dir.display(),
+        overrides.unwrap_or("")
+    );
+    {
+        let guard = FLAG_MAP_CACHE.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(map) = guard.as_ref()
+            && let Some((cached_sig, resolved)) = map.get(&key)
+            && *cached_sig == signature
+        {
+            return Arc::clone(resolved);
+        }
+    }
+    let docs_key = format!("{directory}\0{}", global_dir.display());
+    let entries = config_documents_in_shared_with_sig(directory, global_dir, signature, docs_key);
+    let resolved = Arc::new(resolve_feature_flags(&entries, channel, overrides));
+    let mut guard = FLAG_MAP_CACHE.lock().unwrap_or_else(|err| err.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= 32 {
+        map.clear();
+    }
+    map.insert(key, (signature, Arc::clone(&resolved)));
+    resolved
+}
+
+pub(crate) fn resolved_feature_flags(directory: &str) -> Arc<JsonMap> {
+    let overrides = std::env::var("OPENCODE_FLAGS").ok();
+    resolved_feature_flags_cached(
+        directory,
+        &resolved_global_config_dir(),
+        &flag_channel(),
+        overrides.as_deref(),
+    )
+}
+
 fn feature_flag_data_in(directory: &str, global_dir: &Path, channel: &str, overrides: Option<&str>) -> FeatureFlagData {
-    let entries = config_documents_in(directory, global_dir);
-    let resolved = resolve_feature_flags(&entries, channel, overrides);
+    let resolved = resolved_feature_flags_cached(directory, global_dir, channel, overrides);
     let flag = |key: &str| resolved.get(key).and_then(Value::as_bool).unwrap_or(false);
     FeatureFlagData {
         full_codemode: flag("full_codemode"),
@@ -956,10 +1231,10 @@ pub fn feature_flag_enabled(directory: &str, key: &str) -> bool {
     if !FLAG_REGISTRY_KEYS.contains(&key) {
         return false;
     }
-    let entries = config_documents_in(directory, &resolved_global_config_dir());
-    let overrides = std::env::var("OPENCODE_FLAGS").ok();
-    let resolved = resolve_feature_flags(&entries, &flag_channel(), overrides.as_deref());
-    resolved.get(key).and_then(Value::as_bool).unwrap_or(false)
+    resolved_feature_flags(directory)
+        .get(key)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Resolved flags for `directory` as the ordered [`FeatureFlagData`] wire
@@ -3164,15 +3439,60 @@ fn upsert_agent(agents: &mut Vec<Value>, agent: Value) {
 /// then markdown agents from `$XDG_CONFIG_HOME/opencode/agents/*.md` and
 /// `<directory>/.opencode/agents/*.md` (same-id entries replace earlier ones).
 pub fn discover_agents(directory: &str) -> Vec<Value> {
+    discover_agents_shared(directory).as_ref().clone()
+}
+
+fn hash_agent_dir(hash: &mut u64, dir: &Path) {
+    hash_file_meta(hash, dir);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        })
+        .collect();
+    files.sort();
+    for file in files {
+        hash_file_meta(hash, &file);
+    }
+}
+
+/// Shared cached agent discovery used by prompt hot paths. Invalidated by
+/// config/env metadata and markdown agent directory/file metadata.
+pub(crate) fn discover_agents_shared(directory: &str) -> Arc<Vec<Value>> {
+    let (cfg_raw, _model, config_sig) = load_shared_with_sig(directory);
+    discover_agents_shared_with_sig(directory, cfg_raw, config_sig)
+}
+
+/// Variant sharing an already-computed config signature from
+/// [`load_shared_with_sig`].
+pub(crate) fn discover_agents_shared_with_sig(
+    directory: &str,
+    cfg_raw: Arc<Value>,
+    config_sig: u64,
+) -> Arc<Vec<Value>> {
+    let config_home = config_home();
+    let mut signature = config_sig;
+    hash_agent_dir(&mut signature, &config_home.join("opencode").join("agents"));
+    hash_agent_dir(&mut signature, &Path::new(directory).join(".opencode").join("agents"));
+    let cache_key = directory.to_string();
+    if let Some(cached) = cache_lookup_vec(&AGENTS_CACHE, &cache_key, signature) {
+        return cached;
+    }
     let mut agents = builtin_agents();
     // Config-defined agents (`agents` map) and config `permissions` rules
     // overlay. Upstream `ConfigAgentPlugin` appends config-level rules to
     // existing agents before per-agent rules; new agents start from
     // `Agent.Info.default` so a custom agent without explicit rules allows
     // tools (apart from `.env` reads).
-    let cfg = load(directory);
+    let cfg_raw = &*cfg_raw;
     let home = home_dir().map(|path| path.to_string_lossy().into_owned());
-    let cfg_rules = configured_agent_permissions(&cfg.raw, home.as_deref());
+    let cfg_rules = configured_agent_permissions(cfg_raw, home.as_deref());
     if !cfg_rules.is_empty() {
         for agent in agents.iter_mut() {
             if let Some(perms) = agent.get_mut("permissions").and_then(Value::as_array_mut) {
@@ -3180,7 +3500,7 @@ pub fn discover_agents(directory: &str) -> Vec<Value> {
             }
         }
     }
-    let cfg_agents = cfg.raw.get("agents").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    let cfg_agents = cfg_raw.get("agents").and_then(|v| v.as_object()).cloned().unwrap_or_default();
     for (id, def) in &cfg_agents {
         let own_rules = def
             .get("permissions")
@@ -3236,7 +3556,7 @@ pub fn discover_agents(directory: &str) -> Vec<Value> {
     }
     let mut markdown_permissions = default_agent_permissions();
     markdown_permissions.extend(cfg_rules);
-    for agent in scan_agent_files(&config_home().join("opencode").join("agents"), &markdown_permissions) {
+    for agent in scan_agent_files(&config_home.join("opencode").join("agents"), &markdown_permissions) {
         upsert_agent(&mut agents, agent);
     }
     for agent in scan_agent_files(&Path::new(directory).join(".opencode").join("agents"), &markdown_permissions) {
@@ -3255,6 +3575,8 @@ pub fn discover_agents(directory: &str) -> Vec<Value> {
             }
         }
     }
+    let agents = Arc::new(agents);
+    cache_store_vec(&AGENTS_CACHE, cache_key, signature, Arc::clone(&agents));
     agents
 }
 
@@ -5640,7 +5962,19 @@ fn merged_raw_for_chain(chain: &[PathBuf]) -> Value {
 /// Pass the *base* (server) directory explicitly — never a request
 /// location — for generate-style default resolution.
 pub fn base_config_for(directory: &str) -> Value {
-    merged_raw_for_chain(&anchored_ancestor_chain(directory))
+    base_config_for_shared(directory).as_ref().clone()
+}
+
+pub(crate) fn base_config_for_shared(directory: &str) -> Arc<Value> {
+    let chain = anchored_ancestor_chain(directory);
+    let signature = chain_files_signature(&chain, false);
+    let key = directory.to_string();
+    if let Some(cached) = cache_lookup_value(&BASE_CONFIG_CACHE, &key, signature) {
+        return cached;
+    }
+    let value = Arc::new(merged_raw_for_chain(&chain));
+    cache_store_value(&BASE_CONFIG_CACHE, key, signature, Arc::clone(&value));
+    value
 }
 
 /// The raw `experimental.media_blob` value of one config `info` value, when
@@ -5744,11 +6078,11 @@ fn experimental_media_blob_in(directory: &str, global_dir: &Path, channel: &str,
     if let Some(value) = media_blob_env_leg(channel, flags_env) {
         return value;
     }
-    let project = base_config_for(directory);
+    let project = base_config_for_shared(directory);
     if let Some(v) = media_blob_value(&project) {
         return v;
     }
-    let global = base_config_for(&global_dir.display().to_string());
+    let global = base_config_for_shared(&global_dir.display().to_string());
     if let Some(v) = media_blob_value(&global) {
         return v;
     }

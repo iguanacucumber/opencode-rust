@@ -2315,8 +2315,26 @@ pub(crate) async fn has_active_plugins_async(location: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether `location` has any active plugin registered for `(domain, name)`.
+pub(crate) fn has_active_hook(location: &str, domain: &str, name: &str) -> bool {
+    crate::plugin_rpc::loaded_location_has_hook(location, domain, name).unwrap_or(false)
+}
+
+/// Async variant: loads the location once on the blocking pool when needed.
+pub(crate) async fn has_active_hook_async(location: &str, domain: &str, name: &str) -> bool {
+    if let Some(active) = crate::plugin_rpc::loaded_location_has_hook(location, domain, name) {
+        return active;
+    }
+    let location = location.to_string();
+    let domain = domain.to_string();
+    let name = name.to_string();
+    tokio::task::spawn_blocking(move || crate::plugin_rpc::location_has_hook(&location, &domain, &name))
+        .await
+        .unwrap_or(false)
+}
+
 pub(crate) async fn trigger_hook_async(location: &str, domain: &str, name: &str, event: &JsonValue) -> Result<JsonValue, String> {
-    if !has_active_plugins_async(location).await {
+    if !has_active_hook_async(location, domain, name).await {
         return Ok(event.clone());
     }
     let location = location.to_string();

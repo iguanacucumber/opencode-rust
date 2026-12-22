@@ -548,7 +548,7 @@ pub(crate) fn machines_enabled(directory: &str) -> bool {
             return true;
         }
     }
-    let raw = dir_config_raw(directory);
+    let raw = dir_config_shared(directory);
     if let Some(v) = raw.pointer("/experimental/machines").and_then(|v| v.as_bool()) {
         return v;
     }

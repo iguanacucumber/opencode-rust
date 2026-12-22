@@ -214,7 +214,7 @@ async fn apply_compaction_hook(
     messages: &mut Vec<ChatMessage>,
     options: &mut Value,
 ) -> Result<HookOutcome, String> {
-    if !crate::plugin_host::has_active_plugins_async(directory).await {
+    if !crate::plugin_host::has_active_hook_async(directory, "session", "compaction").await {
         return Ok(HookOutcome { result: None });
     }
     let event = json!({
@@ -793,12 +793,12 @@ impl Engine {
             None => return false,
         };
         let directory = session_location_directory(&info).unwrap_or_else(|| self.directory.clone());
-        let cfg = crate::config::load(&directory);
-        let auto = cfg.raw.pointer("/compaction/auto").and_then(Value::as_bool).unwrap_or(true);
+        let (raw, _model) = crate::config::load_shared(&directory);
+        let auto = raw.pointer("/compaction/auto").and_then(Value::as_bool).unwrap_or(true);
         if !auto {
             return false;
         }
-        let buffer = cfg.raw.pointer("/compaction/buffer").and_then(|value| {
+        let buffer = raw.pointer("/compaction/buffer").and_then(|value| {
             if let Some(number) = value.as_f64().filter(|n| *n >= 0.0) {
                 return Some(number);
             }

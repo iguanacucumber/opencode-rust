@@ -30,6 +30,11 @@ pub(crate) fn base64url_encode(bytes: &[u8]) -> String {
 /// buffer instead of materializing a `Vec<u32>` of all sextets first, so a
 /// large attachment does not transiently use 4x its input size.
 pub(crate) fn base64_decode_lenient(input: &str) -> Option<Vec<u8>> {
+    // Fast path for the overwhelmingly common canonical standard/alphabet
+    // payload (padded `data:` URIs): AVX2/NEON decode inside base64.
+    if let Ok(decoded) = STANDARD_BASE64.decode(input) {
+        return Some(decoded);
+    }
     let bytes = input.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len() / 4 * 3);
     let mut acc: u32 = 0;
