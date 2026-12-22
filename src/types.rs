@@ -132,6 +132,25 @@ pub trait Provider: Send + Sync {
         Box::pin(async move { self.stream_chat(model, &messages, tools, session_id, trace_headers).await })
     }
 
+    /// Owned-message variant carrying stable per-message cache keys and the
+    /// session cache epoch. Providers may reuse previously lowered/serialized
+    /// wire fragments for unchanged message prefixes; the default ignores the
+    /// hints and forwards to [`Provider::stream_chat_owned`].
+    fn stream_chat_cached<'a>(
+        &'a self,
+        model: &'a ModelInfo,
+        messages: Vec<Arc<ChatMessage>>,
+        message_keys: &'a [u64],
+        cache_epoch: u64,
+        tools: &'a [ToolDef],
+        session_id: &'a str,
+        trace_headers: &'a [(String, String)],
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
+        let owned = messages.into_iter().map(|message| (*message).clone()).collect();
+        let _ = (message_keys, cache_epoch);
+        self.stream_chat_owned(model, owned, tools, session_id, trace_headers)
+    }
+
     /// Transcribe audio with a transcription model. Providers that do not
     /// implement the media API fail with a provider error.
     fn transcribe<'a>(
@@ -256,13 +275,30 @@ pub(crate) fn read_urandom(buf: &mut [u8]) -> bool {
 /// Upstream-style id: `<prefix>_<22 chars base-ish>` e.g. ses_xxx, msg_xxx, cred_xxx
 pub fn gen_id(prefix: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
-    static CTR: AtomicU64 = AtomicU64::new(0);
-    let c = CTR.fetch_add(1, Ordering::Relaxed);
-    let mut buf = [0u8; 16];
-    let _ = read_urandom(&mut buf);
-    let mix = buf.iter().fold(now_ms() as u64 ^ (c.wrapping_mul(0x9e3779b97f4a7c15)), |a, b| {
-        a.wrapping_mul(1099511628211) ^ (*b as u64)
+    static STATE: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
+    let state = STATE.get_or_init(|| {
+        let mut buf = [0u8; 8];
+        let mut seed = if read_urandom(&mut buf) {
+            u64::from_le_bytes(buf)
+        } else {
+            (now_ms() as u64) ^ ((std::process::id() as u64) << 32)
+        };
+        if seed == 0 {
+            seed = 0x243f_6a88_85a3_08d3;
+        }
+        AtomicU64::new(seed)
     });
+    let mut value = state.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    let mut buf = [0u8; 16];
+    for chunk in buf.chunks_mut(8) {
+        value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = value;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes());
+    }
+    let mix = buf.iter().fold(now_ms() as u64, |a, b| a.wrapping_mul(1099511628211) ^ (*b as u64));
     const CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let mut s: Vec<u8> = (0..22)
         .map(|i| CHARS[((mix >> ((i % 8) * 8)) ^ (buf[i % 16] as u64)).wrapping_mul(2654435761) as usize % 62])

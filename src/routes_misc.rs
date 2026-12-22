@@ -1454,7 +1454,8 @@ fn provider_use_denied(directory: &str, resource: &str) -> bool {
 /// project allow cannot erase a system/global/managed deny by replacing the
 /// `policies` array. `None` when no rule matches (defaults to allow).
 pub(crate) fn policy_match_effect(directory: &str, action: &str, resource: &str) -> Option<String> {
-    policy_match_effect_in_documents(&crate::config::policy_documents(directory), action, resource)
+    let docs = crate::config::policy_documents_shared(directory);
+    policy_match_effect_in_documents(&docs, action, resource)
 }
 
 /// [`policy_match_effect`] against already-loaded raw policy documents, for
@@ -1499,8 +1500,13 @@ pub(crate) fn policy_match_effect_in_documents(docs: &[Value], action: &str, res
 /// rule (`*` / `shell:*` allow, or `*` / any `shell:`-prefixed rule) ends on
 /// a deny for `action`.
 pub(crate) fn opaque_shell_denied(directory: &str, action: &str) -> bool {
-    let docs = crate::config::policy_documents(directory);
-    for doc in docs {
+    let docs = crate::config::policy_documents_shared(directory);
+    opaque_shell_denied_in_documents(&docs, action)
+}
+
+/// [`opaque_shell_denied`] against already-loaded raw policy documents.
+pub(crate) fn opaque_shell_denied_in_documents(docs: &[Value], action: &str) -> bool {
+    for doc in docs.iter() {
         let mut matched: Option<String> = None;
         for section in [doc.pointer("/experimental/policies"), doc.get("policies")] {
             let Some(rules) = section.and_then(|v| v.as_array()) else {

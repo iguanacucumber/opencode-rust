@@ -828,11 +828,12 @@ fn sanitize_export(data: &mut Value) {
 }
 
 fn session_upsert_on(conn: &Connection, s: &Value) -> rusqlite::Result<usize> {
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO sessions(id,project_id,directory,agent,model_json,title,cost,tokens_json,time_created,time_updated,parent_id,location_json,metadata_json,permissions_json,time_archived,revert_json,workspace_id,idle_outcome,time_busy,time_idle,time_viewed,fork_session_id,fork_boundary,path,time_compacting,time_suspended,resume_attempts,slug,version,share_url,summary_additions,summary_deletions,summary_files,summary_diffs)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)
          ON CONFLICT(id) DO UPDATE SET directory=COALESCE(excluded.directory, sessions.directory), agent=excluded.agent, model_json=excluded.model_json, title=excluded.title, cost=excluded.cost, tokens_json=excluded.tokens_json, time_updated=excluded.time_updated, parent_id=excluded.parent_id, location_json=excluded.location_json, metadata_json=excluded.metadata_json, permissions_json=excluded.permissions_json, time_archived=excluded.time_archived, revert_json=COALESCE(excluded.revert_json, sessions.revert_json), workspace_id=excluded.workspace_id, idle_outcome=excluded.idle_outcome, time_busy=excluded.time_busy, time_idle=excluded.time_idle, time_viewed=excluded.time_viewed, fork_session_id=excluded.fork_session_id, fork_boundary=excluded.fork_boundary, path=excluded.path, time_compacting=excluded.time_compacting, time_suspended=CASE WHEN excluded.time_suspended IS NOT NULL THEN excluded.time_suspended ELSE sessions.time_suspended END, resume_attempts=COALESCE(excluded.resume_attempts, sessions.resume_attempts), slug=excluded.slug, version=excluded.version, share_url=excluded.share_url, summary_additions=excluded.summary_additions, summary_deletions=excluded.summary_deletions, summary_files=excluded.summary_files, summary_diffs=excluded.summary_diffs",
-        rusqlite::params![
+    )?;
+    stmt.execute(rusqlite::params![
             s.get("id").and_then(|v| v.as_str()),
             s.get("projectID").and_then(|v| v.as_str()),
             s.get("directory").and_then(|v| v.as_str()).or_else(|| s.pointer("/location/directory").and_then(|v| v.as_str())),
@@ -888,18 +889,19 @@ fn message_insert_on(conn: &Connection, session_id: &str, msg: &Value) -> rusqli
     // `time_created` when the JSON carries no `time.updated`.
     let seq = msg.get("seq").and_then(|v| v.as_i64());
     let updated = msg.pointer("/time/updated").and_then(|v| v.as_i64()).unwrap_or(created);
-    conn.execute(
+    let data_json = msg.to_string();
+    let mut stmt = conn.prepare_cached(
         "INSERT OR REPLACE INTO messages(id,session_id,data_json,time_created,seq,time_updated) \
          VALUES(?1,?2,?3,?4,COALESCE(?5,(SELECT COALESCE(MAX(COALESCE(seq,rowid)),0)+1 FROM messages WHERE session_id=?2)),?6)",
-        rusqlite::params![
-            msg.get("id").and_then(|v| v.as_str()),
-            session_id,
-            msg.to_string(),
-            created,
-            seq,
-            updated
-        ],
-    )
+    )?;
+    stmt.execute(rusqlite::params![
+        msg.get("id").and_then(|v| v.as_str()),
+        session_id,
+        data_json,
+        created,
+        seq,
+        updated
+    ])
 }
 
 const BLOB_CATALOG_COLUMNS: &str = "id, hash, mime, size, created, metadata_json";
@@ -1892,9 +1894,35 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
 }
 
 /// Own SQLite DB (not upstream's). Sessions/messages/events persistence.
+struct PendingEventRow {
+    seq: i64,
+    session_id: Option<String>,
+    ty: String,
+    data_json: String,
+    created: i64,
+    aggregate_id: Option<String>,
+    aggregate_seq: Option<i64>,
+}
+
+#[derive(Default)]
+struct EventBuffer {
+    rows: Vec<PendingEventRow>,
+    next_seq: Option<i64>,
+}
+
 pub struct Db {
     pub conn: DbConn,
     path: Option<PathBuf>,
+    /// In-memory high-water durable event sequence per aggregate. The
+    /// persisted `event_sequences` row is updated with every durable event
+    /// insert, so steady-state allocation avoids a read/update transaction
+    /// per emitted event.
+    durable_seq_cache: std::sync::Mutex<std::collections::HashMap<String, i64>>,
+    /// Coalesced event-log writes. Events are an auxiliary durable projection;
+    /// batching them avoids one SQLite transaction per emitted delta while
+    /// preserving exact explicit sequence numbers and ordering. Reads flush
+    /// first so `/log` and test queries observe every queued event.
+    event_buffer: std::sync::Mutex<EventBuffer>,
 }
 
 /// Result of [`Db::delete_catalog_if_unreferenced`].
@@ -2089,6 +2117,12 @@ pub struct JobRow {
     pub time_updated: i64,
 }
 
+impl Drop for Db {
+    fn drop(&mut self) {
+        let _ = self.flush_events();
+    }
+}
+
 impl Db {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
@@ -2103,6 +2137,8 @@ impl Db {
         Ok(Self {
             conn: DbConn::Plain(Mutex::new(conn)),
             path: Some(path.to_path_buf()),
+            durable_seq_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            event_buffer: std::sync::Mutex::new(EventBuffer::default()),
         })
     }
 
@@ -2113,6 +2149,8 @@ impl Db {
         Ok(Self {
             conn: DbConn::Plain(Mutex::new(conn)),
             path: None,
+            durable_seq_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            event_buffer: std::sync::Mutex::new(EventBuffer::default()),
         })
     }
 
@@ -2129,6 +2167,8 @@ impl Db {
         Ok(Self {
             conn: DbConn::Workerd(sql),
             path: None,
+            durable_seq_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            event_buffer: std::sync::Mutex::new(EventBuffer::default()),
         })
     }
 
@@ -2365,10 +2405,8 @@ impl Db {
     /// `time_updated` pinned so claiming is not user activity.
     pub fn claim_session_execution(&self, session_id: &str, at: i64) -> anyhow::Result<()> {
         let c = self.conn.lock().unwrap();
-        c.execute(
-            "UPDATE sessions SET time_suspended = ?1 WHERE id = ?2 AND time_suspended IS NULL",
-            rusqlite::params![at, session_id],
-        )?;
+        c.prepare_cached("UPDATE sessions SET time_suspended = ?1 WHERE id = ?2 AND time_suspended IS NULL")?
+            .execute(rusqlite::params![at, session_id])?;
         Ok(())
     }
 
@@ -2376,10 +2414,8 @@ impl Db {
     /// `SessionStore.release`); the doorbell is left alone.
     pub fn release_session_execution(&self, session_id: &str) -> anyhow::Result<()> {
         let c = self.conn.lock().unwrap();
-        c.execute(
-            "UPDATE sessions SET time_suspended = NULL, resume_attempts = 0 WHERE id = ?1",
-            [session_id],
-        )?;
+        c.prepare_cached("UPDATE sessions SET time_suspended = NULL, resume_attempts = 0 WHERE id = ?1")?
+            .execute([session_id])?;
         Ok(())
     }
 
@@ -2414,10 +2450,8 @@ impl Db {
     /// shared-schema readers observe the same column state.
     pub fn set_doorbell(&self, session_id: &str, ringing: bool) -> anyhow::Result<()> {
         let c = self.conn.lock().unwrap();
-        c.execute(
-            "UPDATE sessions SET doorbell = ?1 WHERE id = ?2",
-            rusqlite::params![i64::from(ringing), session_id],
-        )?;
+        c.prepare_cached("UPDATE sessions SET doorbell = ?1 WHERE id = ?2")?
+            .execute(rusqlite::params![i64::from(ringing), session_id])?;
         Ok(())
     }
 
@@ -2666,6 +2700,7 @@ impl Db {
     /// listed by id (`server/handlers/blob.ts:30`); `delete_catalog` /
     /// the blob DELETE endpoint owns catalog-row removal.
     pub fn delete_session(&self, id: &str) -> anyhow::Result<()> {
+        self.flush_events()?;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         // Hashes kept alive only by this session's refs, resolved before
@@ -2772,6 +2807,59 @@ impl Db {
     /// (`rowid` itself is not indexable). Residual NULL-`seq` rows
     /// (migration backfill blocked by a unique collision, or direct-table
     /// writes) sort last, by `rowid` among themselves.
+    /// Whether the session has any stored user message. One SQLite
+    /// `EXISTS` probe (no transcript parse) for the auto-title gate.
+    pub fn session_has_user_message(&self, session_id: &str) -> bool {
+        let Ok(c) = self.conn.lock() else {
+            return false;
+        };
+        let found: rusqlite::Result<i64> = c.query_row(
+            "SELECT 1 FROM messages WHERE session_id = ?1 AND json_extract(data_json, '$.type') = 'user' LIMIT 1",
+            [session_id],
+            |row| row.get(0),
+        );
+        found.is_ok()
+    }
+
+    /// Latest durable message of one JSON `type` for a session, parsed
+    /// directly from one SQL-filtered row. Avoids loading/parsing the whole
+    /// transcript just to find the newest idle/compaction/status message.
+    pub fn latest_message_of_type(&self, session_id: &str, message_type: &str) -> Option<Value> {
+        let c = self.conn.lock().ok()?;
+        // Non-NULL seq rows are ordered by `idx_messages_session_seq`
+        // backwards so the first matching row is found without scanning or
+        // JSON-decoding older (potentially huge) messages. Legacy NULL-seq
+        // rows sort last in the original ordering, so only query them when no
+        // sequenced row matched.
+        let mut stmt = c
+            .prepare_cached(
+                "SELECT data_json FROM messages WHERE session_id = ?1 AND seq IS NOT NULL \
+                 AND json_extract(data_json, '$.type') = ?2 \
+                 ORDER BY seq DESC, rowid DESC LIMIT 1",
+            )
+            .ok()?;
+        let text: Option<String> = stmt
+            .query_row(rusqlite::params![session_id, message_type], |row| row.get(0))
+            .optional()
+            .ok()?;
+        let text = match text {
+            Some(text) => Some(text),
+            None => {
+                let mut legacy = c
+                    .prepare_cached(
+                        "SELECT data_json FROM messages WHERE session_id = ?1 AND seq IS NULL \
+                         AND json_extract(data_json, '$.type') = ?2 ORDER BY rowid DESC LIMIT 1",
+                    )
+                    .ok()?;
+                legacy
+                    .query_row(rusqlite::params![session_id, message_type], |row| row.get(0))
+                    .optional()
+                    .ok()?
+            }
+        };
+        text.and_then(|text| serde_json::from_str(&text).ok())
+    }
+
     pub fn list_messages_durable(&self, session_id: &str) -> anyhow::Result<Vec<Value>> {
         let c = self.conn.lock().unwrap();
         let mut stmt = c.prepare("SELECT data_json FROM messages WHERE session_id=?1 ORDER BY seq NULLS LAST, rowid")?;
@@ -3110,6 +3198,16 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Ordered message ids in durable insertion (`rowid`) order without
+    /// decoding payloads. Used to prove the loaded RAM transcript matches the
+    /// durable sequence before reusing it for read-only projections.
+    pub fn message_ids_rowid(&self, session_id: &str) -> anyhow::Result<Vec<String>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare_cached("SELECT id FROM messages WHERE session_id = ?1 ORDER BY rowid ASC")?;
+        let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Whether any stored row still has a residual NULL `seq` (direct-table
     /// writers). Durable pagination orders by `seq` only when every row has
     /// one; otherwise callers fall back to the rowid-based full path so
@@ -3203,46 +3301,141 @@ impl Db {
         Ok(out)
     }
 
+    fn allocate_event_seq(&self, buffer: &mut EventBuffer) -> anyhow::Result<i64> {
+        if let Some(next) = buffer.next_seq {
+            buffer.next_seq = Some(next + 1);
+            return Ok(next);
+        }
+        let max_seq: i64 = {
+            let c = self.conn.lock().unwrap();
+            c.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |row| row.get(0))?
+        };
+        let next = max_seq + 1;
+        buffer.next_seq = Some(next + 1);
+        Ok(next)
+    }
+
+    /// Flush queued event rows to SQLite in one transaction. Called on reads
+    /// and when the in-memory batch fills up.
+    pub fn flush_events(&self) -> anyhow::Result<()> {
+        let rows = {
+            let mut buffer = self.event_buffer.lock().unwrap_or_else(|err| err.into_inner());
+            if buffer.rows.is_empty() {
+                return Ok(());
+            }
+            std::mem::take(&mut buffer.rows)
+        };
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut seq_stmt = tx.prepare_cached(
+                "INSERT INTO event_sequences(aggregate_id, seq) VALUES(?1, ?2) \
+                 ON CONFLICT(aggregate_id) DO UPDATE SET seq = MAX(event_sequences.seq, excluded.seq)",
+            )?;
+            let mut event_stmt = tx.prepare_cached(
+                "INSERT INTO events(seq, session_id, type, data_json, time_created, aggregate_id, aggregate_seq) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for row in &rows {
+                if let (Some(aggregate_id), Some(aggregate_seq)) = (&row.aggregate_id, row.aggregate_seq) {
+                    seq_stmt.execute(rusqlite::params![aggregate_id, aggregate_seq])?;
+                }
+                event_stmt.execute(rusqlite::params![
+                    row.seq,
+                    row.session_id,
+                    row.ty,
+                    row.data_json,
+                    row.created,
+                    row.aggregate_id,
+                    row.aggregate_seq
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn insert_event(&self, session_id: Option<&str>, ty: &str, data: &Value) -> anyhow::Result<i64> {
         let created = data
             .pointer("/time/created")
             .and_then(|v| v.as_i64())
             .or_else(|| data.get("time_created").and_then(|v| v.as_i64()))
             .unwrap_or_else(now_ms);
-        let durable = crate::types::durable_event_version(ty);
-        let mut c = self.conn.lock().unwrap();
-        if durable.is_some() {
+        let durable = crate::types::durable_event_version(ty).is_some();
+        let (aggregate_id, aggregate_seq) = if durable {
             let aggregate = crate::types::durable_aggregate_id(ty, session_id, data);
-            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let aggregate_seq = allocate_durable_seq_on(&tx, &aggregate)?;
-            tx.execute(
-                "INSERT INTO events(session_id, type, data_json, time_created, aggregate_id, aggregate_seq) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                rusqlite::params![session_id, ty, data.to_string(), created, aggregate, aggregate_seq],
-            )?;
-            let seq = tx.last_insert_rowid();
-            tx.commit()?;
-            return Ok(seq);
+            let aggregate_seq = self.next_durable_seq(&aggregate)?;
+            (Some(aggregate), Some(aggregate_seq))
+        } else {
+            (None, None)
+        };
+        let (seq, should_flush) = {
+            let mut buffer = self.event_buffer.lock().unwrap_or_else(|err| err.into_inner());
+            let seq = self.allocate_event_seq(&mut buffer)?;
+            buffer.rows.push(PendingEventRow {
+                seq,
+                session_id: session_id.map(str::to_owned),
+                ty: ty.to_owned(),
+                data_json: data.to_string(),
+                created,
+                aggregate_id,
+                aggregate_seq,
+            });
+            (seq, buffer.rows.len() >= 64)
+        };
+        if should_flush {
+            self.flush_events()?;
         }
-        c.execute(
-            "INSERT INTO events(session_id, type, data_json, time_created) VALUES(?1, ?2, ?3, ?4)",
-            rusqlite::params![session_id, ty, data.to_string(), created],
-        )?;
-        Ok(c.last_insert_rowid())
+        Ok(seq)
     }
 
     /// Next per-aggregate durable event sequence (persisted in
     /// `event_sequences`; upstream bus.ts event sequence allocation).
     pub fn next_durable_seq(&self, aggregate_id: &str) -> anyhow::Result<i64> {
-        let mut c = self.conn.lock().unwrap();
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let seq = allocate_durable_seq_on(&tx, aggregate_id)?;
-        tx.commit()?;
-        Ok(seq)
+        let mut cache = self.durable_seq_cache.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(seq) = cache.get_mut(aggregate_id) {
+            *seq = seq.checked_add(1).context("durable event sequence overflow")?;
+            return Ok(*seq);
+        }
+        let mut base: i64 = {
+            let c = self.conn.lock().unwrap();
+            let stored: i64 = c
+                .query_row(
+                    "SELECT COALESCE(MAX(seq), 0) FROM event_sequences WHERE aggregate_id = ?1",
+                    [aggregate_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let emitted: i64 = c
+                .query_row(
+                    "SELECT COALESCE(MAX(aggregate_seq), 0) FROM events WHERE aggregate_id = ?1",
+                    [aggregate_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            stored.max(emitted)
+        };
+        // Any queued event rows for this aggregate may carry a higher seq that
+        // has not reached `events`/`event_sequences` yet.
+        let buffer = self.event_buffer.lock().unwrap_or_else(|err| err.into_inner());
+        for row in &buffer.rows {
+            if row.aggregate_id.as_deref() == Some(aggregate_id)
+                && let Some(seq) = row.aggregate_seq
+            {
+                base = base.max(seq);
+            }
+        }
+        let next = base.checked_add(1).context("durable event sequence overflow")?;
+        cache.insert(aggregate_id.to_string(), next);
+        Ok(next)
     }
 
     /// Persist an event row with a preallocated durable aggregate sequence
     /// (the live `EventBus` envelope already carries it, so the log and SSE
-    /// frames share one sequence). Keeps `event_sequences` at least `seq`.
+    /// frames share one sequence). Keeps `event_sequences` at least `seq` at
+    /// flush time.
     pub fn insert_event_with_durable_seq(
         &self,
         session_id: Option<&str>,
@@ -3256,19 +3449,47 @@ impl Db {
             .and_then(|v| v.as_i64())
             .or_else(|| data.get("time_created").and_then(|v| v.as_i64()))
             .unwrap_or_else(now_ms);
-        let mut c = self.conn.lock().unwrap();
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO event_sequences(aggregate_id, seq) VALUES(?1, ?2) \
-             ON CONFLICT(aggregate_id) DO UPDATE SET seq = MAX(event_sequences.seq, excluded.seq)",
-            rusqlite::params![aggregate_id, aggregate_seq],
-        )?;
-        tx.execute(
-            "INSERT INTO events(session_id, type, data_json, time_created, aggregate_id, aggregate_seq) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![session_id, ty, data.to_string(), created, aggregate_id, aggregate_seq],
-        )?;
-        let seq = tx.last_insert_rowid();
-        tx.commit()?;
+        let data_json = data.to_string();
+        self.insert_event_json_with_durable_seq(session_id, ty, data_json, created, aggregate_id, aggregate_seq)
+    }
+
+    /// Persist an already-serialized event data object with a preallocated
+    /// durable aggregate sequence. Lets borrowed-field event serializers write
+    /// the buffered log row without materializing a throwaway Value tree.
+    pub fn insert_event_json_with_durable_seq(
+        &self,
+        session_id: Option<&str>,
+        ty: &str,
+        data_json: String,
+        created: i64,
+        aggregate_id: &str,
+        aggregate_seq: i64,
+    ) -> anyhow::Result<i64> {
+        {
+            let mut cache = self.durable_seq_cache.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(slot) = cache.get_mut(aggregate_id) {
+                *slot = (*slot).max(aggregate_seq);
+            } else {
+                cache.insert(aggregate_id.to_owned(), aggregate_seq);
+            }
+        }
+        let (seq, should_flush) = {
+            let mut buffer = self.event_buffer.lock().unwrap_or_else(|err| err.into_inner());
+            let seq = self.allocate_event_seq(&mut buffer)?;
+            buffer.rows.push(PendingEventRow {
+                seq,
+                session_id: session_id.map(str::to_owned),
+                ty: ty.to_owned(),
+                data_json,
+                created,
+                aggregate_id: Some(aggregate_id.to_owned()),
+                aggregate_seq: Some(aggregate_seq),
+            });
+            (seq, buffer.rows.len() >= 64)
+        };
+        if should_flush {
+            self.flush_events()?;
+        }
         Ok(seq)
     }
 
@@ -3276,6 +3497,7 @@ impl Db {
     /// [`Db::list_events`] plus `logSeq`, the event's durable aggregate seq
     /// when present (fallback: global seq for legacy/non-durable rows).
     pub fn list_events_log(&self, since_seq: i64, limit: usize) -> anyhow::Result<Vec<Value>> {
+        self.flush_events()?;
         let c = self.conn.lock().unwrap();
         let mut stmt = c.prepare(
             "SELECT seq, session_id, type, data_json, time_created, aggregate_seq FROM events \
@@ -3304,6 +3526,7 @@ impl Db {
     /// Events with `seq > since_seq`, ASC by `seq`, at most `limit` of them.
     /// Shape: `{"seq", "sessionID", "type", "data", "time": {"created"}}`.
     pub fn list_events(&self, since_seq: i64, limit: usize) -> anyhow::Result<Vec<Value>> {
+        self.flush_events()?;
         let c = self.conn.lock().unwrap();
         let mut stmt = c.prepare(
             "SELECT seq, session_id, type, data_json, time_created FROM events \
@@ -3332,6 +3555,7 @@ impl Db {
     /// [`Db::list_events`]; `limit = 0` or an unknown session yields an
     /// empty vec.
     pub fn list_events_for_session(&self, session_id: &str, limit: usize) -> anyhow::Result<Vec<Value>> {
+        self.flush_events()?;
         let c = self.conn.lock().unwrap();
         let mut stmt = c.prepare(
             "SELECT seq, session_id, type, data_json, time_created FROM events \
@@ -3436,10 +3660,38 @@ impl Db {
     /// replacing any existing row with the same hash.
     pub fn put_blob(&self, hash: &str, data: &[u8], mime: &str) -> anyhow::Result<()> {
         let c = self.conn.lock().unwrap();
-        c.execute(
-            "INSERT OR REPLACE INTO blobs(hash, mime, data, created) VALUES(?1, ?2, ?3, ?4)",
-            rusqlite::params![hash, mime, data, now_ms()],
-        )?;
+        c.prepare_cached("INSERT OR REPLACE INTO blobs(hash, mime, data, created) VALUES(?1, ?2, ?3, ?4)")?
+            .execute(rusqlite::params![hash, mime, data, now_ms()])?;
+        Ok(())
+    }
+
+    /// Insert content-addressed blobs (keeping any existing row untouched) and
+    /// their `(session, message)` refs in one transaction. Used when
+    /// externalizing a message's inline tool media: avoids one WAL commit per
+    /// image while preserving INSERT OR IGNORE semantics vs. the old
+    /// get_blob/put_blob/add_ref sequence.
+    pub fn put_blobs_and_refs(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        entries: &[(&str, &[u8], &str)],
+    ) -> anyhow::Result<()> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut blob_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO blobs(hash, mime, data, created) VALUES(?1, ?2, ?3, ?4)",
+            )?;
+            let mut ref_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO blob_refs(blob_id, session_id, message_id) VALUES(?1, ?2, ?3)",
+            )?;
+            let created = now_ms();
+            for (hash, bytes, mime) in entries {
+                blob_stmt.execute(rusqlite::params![*hash, *mime, *bytes, created])?;
+                ref_stmt.execute(rusqlite::params![*hash, session_id, message_id])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -3919,10 +4171,8 @@ impl Db {
     /// `blob_id` (a catalog `blob_…` id). Idempotent on the PK triple.
     pub fn add_ref(&self, blob_id: &str, session_id: &str, message_id: &str) -> anyhow::Result<()> {
         let c = self.conn.lock().unwrap();
-        c.execute(
-            "INSERT OR IGNORE INTO blob_refs(blob_id, session_id, message_id) VALUES(?1, ?2, ?3)",
-            rusqlite::params![blob_id, session_id, message_id],
-        )?;
+        c.prepare_cached("INSERT OR IGNORE INTO blob_refs(blob_id, session_id, message_id) VALUES(?1, ?2, ?3)")?
+            .execute(rusqlite::params![blob_id, session_id, message_id])?;
         Ok(())
     }
 
@@ -4159,7 +4409,8 @@ impl Db {
     pub fn get_kv(&self, key: &str) -> anyhow::Result<Option<Value>> {
         let conn = self.conn.lock().unwrap();
         let text: Option<String> = conn
-            .query_row("SELECT value FROM kv WHERE key = ?1", [key], |row| row.get(0))
+            .prepare_cached("SELECT value FROM kv WHERE key = ?1")?
+            .query_row([key], |row| row.get(0))
             .optional()?;
         match text {
             Some(text) => Ok(serde_json::from_str::<Value>(&text).ok()),

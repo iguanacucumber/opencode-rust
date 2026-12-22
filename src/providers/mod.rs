@@ -1334,6 +1334,42 @@ fn unsupported_media_replacement(media: &ContentMedia, model: &ModelInfo) -> Opt
 /// Replace media parts a model cannot consume with the upstream
 /// `unsupportedParts` error text (`model-request.ts` v2.6.6), leaving
 /// supported media in place for protocol lowering.
+fn media_part_needs_filter(part: &Value, model: &ModelInfo) -> bool {
+    let Some((mime, name)) = media_part_meta(part) else {
+        return false;
+    };
+    // The replacement decision only needs mime/name; avoid cloning the
+    // base64 payload just to test support.
+    let meta = ContentMedia {
+        mime,
+        data: String::new(),
+        name,
+    };
+    unsupported_media_replacement(&meta, model).is_some()
+        || (!is_canonical_internal_media_part(part) && media_part_data(part).is_some())
+}
+
+fn filter_media_part_in_place(part: &mut Value, model: &ModelInfo) {
+    let Some((mime, name)) = media_part_meta(part) else {
+        return;
+    };
+    let meta = ContentMedia {
+        mime,
+        data: String::new(),
+        name,
+    };
+    if let Some(error) = unsupported_media_replacement(&meta, model) {
+        *part = serde_json::json!({"type": "text", "text": error});
+    } else if !is_canonical_internal_media_part(part)
+        && let Some(media) = media_part_data(part)
+    {
+        // Normalize any already-lowered media part back to the canonical
+        // internal shape so every adapter shares one lowering path.
+        let ContentMedia { mime, data, name } = media;
+        *part = internal_media_part_owned(mime, data, name.as_deref());
+    }
+}
+
 pub(crate) fn filter_unsupported_media(messages: &mut [ChatMessage], model: &ModelInfo) {
     for message in messages.iter_mut() {
         if !matches!(message.role.as_str(), "user" | "tool") {
@@ -1343,26 +1379,30 @@ pub(crate) fn filter_unsupported_media(messages: &mut [ChatMessage], model: &Mod
             continue;
         };
         for part in parts.iter_mut() {
-            let Some((mime, name)) = media_part_meta(part) else {
-                continue;
-            };
-            // The replacement decision only needs mime/name; avoid cloning the
-            // base64 payload just to test support.
-            let meta = ContentMedia {
-                mime,
-                data: String::new(),
-                name,
-            };
-            if let Some(error) = unsupported_media_replacement(&meta, model) {
-                *part = serde_json::json!({"type": "text", "text": error});
-            } else if !is_canonical_internal_media_part(part)
-                && let Some(media) = media_part_data(part)
-            {
-                // Normalize any already-lowered media part back to the
-                // canonical internal shape so every adapter shares one
-                // lowering path.
-                let ContentMedia { mime, data, name } = media;
-                *part = internal_media_part_owned(mime, data, name.as_deref());
+            filter_media_part_in_place(part, model);
+        }
+    }
+}
+
+/// Shared-message variant: copies a message out of its `Arc` only when a
+/// media part actually needs replacement or normalization.
+pub(crate) fn filter_unsupported_media_shared(messages: &mut [Arc<ChatMessage>], model: &ModelInfo) {
+    for message in messages.iter_mut() {
+        if !matches!(message.role.as_str(), "user" | "tool") {
+            continue;
+        }
+        let needs_change = message
+            .content
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|parts| parts.iter().any(|part| media_part_needs_filter(part, model)));
+        if !needs_change {
+            continue;
+        }
+        let message = Arc::make_mut(message);
+        if let Some(parts) = message.content.as_mut().and_then(Value::as_array_mut) {
+            for part in parts.iter_mut() {
+                filter_media_part_in_place(part, model);
             }
         }
     }
@@ -1557,6 +1597,15 @@ pub(crate) struct JsonBody {
 impl JsonBody {
     pub(crate) const fn len(&self) -> usize {
         self.len
+    }
+
+    pub(crate) fn from_chunks(chunks: Vec<bytes::Bytes>) -> Self {
+        let len = chunks.iter().map(bytes::Bytes::len).sum();
+        Self { chunks, len }
+    }
+
+    pub(crate) fn into_chunks(self) -> Vec<bytes::Bytes> {
+        self.chunks
     }
 
     /// Flatten to contiguous bytes. Only used for paths that must hash/sign a

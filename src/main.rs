@@ -95,7 +95,6 @@ pub struct AppState {
     pub bound_port: Arc<std::sync::OnceLock<u16>>,
     pub pairing: Arc<pairing::PairingStore>,
     pub service_status: service_status::SharedServiceStatus,
-    /// Present only when `OPENCODE_RUST_PROFILE=workerd`.
     pub workerd: Option<Arc<workerd::WorkerdProfile>>,
     pub jobs: Arc<job::JobStore>,
     /// Unified machine store singleton shared with link handling,
@@ -1467,6 +1466,7 @@ async fn session_prompt(
     // V2 semantics: enqueue inbox item first (its id becomes the stored
     // user message id), return it immediately; execution async.
     let delivery = body.get("delivery").and_then(|v| v.as_str()).unwrap_or("steer");
+    let resume = body.get("resume").and_then(|v| v.as_bool()).unwrap_or(true);
     let item_id = body
         .get("id")
         .and_then(|v| v.as_str())
@@ -1478,21 +1478,24 @@ async fn session_prompt(
         .get(&id)
         .and_then(|st| st.info.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
         .unwrap_or_else(|| s.directory.clone());
-    let prompt_event = json!({
-        "sessionID": id.clone(),
-        "messageID": item_id.clone(),
-        "prompt": {"text": text.clone()},
-        "delivery": delivery,
-    });
-    match crate::plugin_host::trigger_hook_async(&prompt_dir, "session", "prompt", &prompt_event).await {
-        Ok(updated) => {
-            if let Some(rewritten) = updated.pointer("/prompt/text").and_then(|v| v.as_str()) {
-                text = rewritten.to_string();
+    if crate::plugin_host::has_active_hook_async(&prompt_dir, "session", "prompt").await {
+        let prompt_event = json!({
+            "sessionID": id.clone(),
+            "messageID": item_id.clone(),
+            "prompt": {"text": text},
+            "delivery": delivery,
+        });
+        match crate::plugin_host::trigger_hook_async(&prompt_dir, "session", "prompt", &prompt_event).await {
+            Ok(updated) => {
+                if let Some(rewritten) = updated.pointer("/prompt/text").and_then(|v| v.as_str()) {
+                    text = rewritten.to_string();
+                }
             }
+            Err(error) => tracing::warn!(target: "plugin_host", error = %error, "session.prompt plugin hook failed"),
         }
-        Err(error) => tracing::warn!(target: "plugin_host", error = %error, "session.prompt plugin hook failed"),
     }
-    let mut payload = json!({"text": text.clone()});
+    let run_text = resume.then(|| text.clone());
+    let mut payload = json!({"text": text});
     if let Some(metadata) = body.get("metadata").filter(|value| value.is_object()) {
         payload["metadata"] = metadata.clone();
     }
@@ -1633,12 +1636,11 @@ async fn session_prompt(
     let wire = item.to_wire();
     // resume:false enqueues pending input without waking execution
     // (upstream SessionExecution.wake gate; media inbox cases rely on it).
-    let resume = body.get("resume").and_then(|v| v.as_bool()).unwrap_or(true);
     if resume {
         let engine = s.engine.clone();
         let jobs = s.jobs.clone();
         let sid = id.clone();
-        let run_text = text.clone();
+        let run_text = run_text.unwrap_or_default();
         let trace = crate::providers::traceparent_headers(&headers);
         tokio::spawn(async move {
             // Supervised (r43): a panic in the detached prompt loop is
@@ -1935,6 +1937,8 @@ async fn session_import(State(s): State<AppState>, headers: axum::http::HeaderMa
                     info: info.clone(),
                     messages: Vec::new(),
                     messages_loaded: false,
+                    cache_epoch: 0,
+                    chat_cache: std::collections::HashMap::new(),
                 },
             );
             Json(json!({"data": info})).into_response()
@@ -3624,7 +3628,16 @@ fn main() -> anyhow::Result<()> {
     // Must run before the tokio runtime spawns worker threads so glibc uses
     // one arena and returns freed media/request buffers promptly.
     allocator_trim::configure();
+    // One runtime worker keeps async I/O concurrency (subagents, provider
+    // streams, blocking-pool work) while avoiding multi-worker wake/steal
+    // overhead on short request chains. Override for throughput-heavy hosts.
+    let workers = std::env::var("OPENCODE_RUST_WORKERS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(1);
     tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
         .enable_all()
         .build()?
         .block_on(server_main())

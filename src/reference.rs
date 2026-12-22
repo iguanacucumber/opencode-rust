@@ -170,13 +170,13 @@ fn guidance_from(references: &[ResolvedReference]) -> Option<String> {
 }
 
 fn resolve_for_directory(directory: &str) -> Vec<ResolvedReference> {
-    let entries = crate::config::config_documents(directory);
+    let entries = crate::config::config_documents_shared(directory);
     let home = reference_home();
     let repos = repos_root();
     let github_base = std::env::var("OPENCODE_REPO_CLONE_GITHUB_BASE_URL")
         .ok()
         .filter(|base| !base.is_empty());
-    resolve_references_in(&entries, directory, &home, &repos, github_base.as_deref())
+    resolve_references_in(entries.as_slice(), directory, &home, &repos, github_base.as_deref())
 }
 
 fn resolve_references_in(

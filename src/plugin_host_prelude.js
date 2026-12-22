@@ -2151,6 +2151,14 @@ function __registerTransform(kind, plugin, callback) {
   };
 }
 
+function __syncHostHooks() {
+  if (typeof globalThis.__opencode_sync_hooks === "function") {
+    const keys = [];
+    for (const entry of __host.hooks) keys.push(entry.domain + "\u0000" + entry.name);
+    globalThis.__opencode_sync_hooks(keys);
+  }
+}
+
 function __registerHook(domain, plugin, name, callback, options) {
   if (typeof callback !== "function") throw new Error(domain + ".hook expects a callback function");
   const entry = {
@@ -2162,9 +2170,11 @@ function __registerHook(domain, plugin, name, callback, options) {
     options: options && typeof options === "object" ? Object.assign({}, options) : undefined,
   };
   __host.hooks.push(entry);
+  __syncHostHooks();
   return {
     dispose: async () => {
       __host.hooks = __host.hooks.filter((item) => item !== entry);
+      __syncHostHooks();
     },
   };
 }
@@ -2919,6 +2929,7 @@ globalThis.__opencode_rollback_plugin = (index) => {
   __host.toolTransforms = __host.toolTransforms.filter((entry) => entry.plugin !== wanted);
   __host.commandTransforms = __host.commandTransforms.filter((entry) => entry.plugin !== wanted);
   __host.hooks = __host.hooks.filter((entry) => entry.plugin !== wanted);
+  __syncHostHooks();
   __host.artifactTransforms = __host.artifactTransforms.filter((entry) => entry.plugin !== wanted);
   __host.worktreeTransforms = __host.worktreeTransforms.filter((entry) => entry.plugin !== wanted);
   for (const entry of Array.from(__host.busStreams)) {

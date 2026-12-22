@@ -202,8 +202,21 @@ fn apply_permission_rules(effect: &mut Option<String>, rules: Option<&Value>, ac
 /// Permission effect for `action` on `resource`, layering directory config,
 /// managed policies, and the creating session's own permission rules.
 pub(crate) fn permission_effect_for_session(info: Option<&Value>, dir: &str, action: &str, resource: &str) -> Option<String> {
+    let raw = dir_config_shared(dir);
+    let docs = crate::config::policy_documents_shared(dir);
+    permission_effect_for_session_in_docs(info, &raw, &docs, action, resource)
+}
+
+/// Variant of [`permission_effect_for_session`] with preloaded config raw
+/// value and policy documents, avoiding per-candidate config/file scans.
+pub(crate) fn permission_effect_for_session_in_docs(
+    info: Option<&Value>,
+    raw: &Value,
+    docs: &[Value],
+    action: &str,
+    resource: &str,
+) -> Option<String> {
     let mut effect: Option<String> = None;
-    let raw = dir_config_raw(dir);
     if let Some(value) = raw.get("permission").and_then(|value| value.get(action)) {
         match value {
             Value::String(value) if matches!(value.as_str(), "allow" | "ask" | "deny") => {
@@ -222,7 +235,7 @@ pub(crate) fn permission_effect_for_session(info: Option<&Value>, dir: &str, act
     }
     // Managed-policy deny is strongest; a policy ask/allow only fills an
     // unset decision so explicit session rules can still allow/deny.
-    if let Some(policy) = crate::routes_misc::policy_match_effect(dir, action, resource) {
+    if let Some(policy) = crate::routes_misc::policy_match_effect_in_documents(docs, action, resource) {
         if policy == "deny" {
             effect = Some("deny".to_owned());
         } else if effect.is_none() {
@@ -368,8 +381,12 @@ pub(crate) fn dir_config_raw(dir: &str) -> Value {
     crate::config::load(dir).raw
 }
 
+pub(crate) fn dir_config_shared(dir: &str) -> std::sync::Arc<Value> {
+    crate::config::load_shared(dir).0
+}
+
 pub(crate) fn automations_enabled(dir: &str) -> bool {
-    let raw = dir_config_raw(dir);
+    let raw = dir_config_shared(dir);
     if let Some(v) = raw.get("automations").and_then(|v| v.as_bool()) {
         return v;
     }

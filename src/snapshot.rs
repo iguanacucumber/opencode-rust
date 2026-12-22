@@ -119,9 +119,37 @@ fn git_store(
     run_command(command, stdin)
 }
 
+fn has_git_ancestor(root: &Path) -> bool {
+    if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some() {
+        return true;
+    }
+    let start = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(root),
+            Err(_) => return true,
+        }
+    };
+    let mut current = Some(start.as_path());
+    while let Some(dir) = current {
+        if dir.join(".git").exists() {
+            return true;
+        }
+        current = dir.parent();
+    }
+    false
+}
+
 fn worktree_for(directory: &str) -> Option<PathBuf> {
     let root = Path::new(directory);
     if !root.is_dir() {
+        return None;
+    }
+    // Fast negative path: most temp/project directories are not inside a git
+    // worktree. Avoid spawning `git rev-parse` on every step snapshot when no
+    // ancestor has a `.git` entry (GIT_DIR/GIT_WORK_TREE still use git).
+    if !has_git_ancestor(root) {
         return None;
     }
     let (code, out, _) = git_in(root, &["rev-parse", "--show-toplevel"]).ok()?;

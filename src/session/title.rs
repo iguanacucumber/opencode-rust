@@ -402,7 +402,7 @@ async fn apply_title_hook(
     system: &mut String,
     messages: &mut Vec<ChatMessage>,
 ) -> Result<(Option<String>, Value), String> {
-    if !crate::plugin_host::has_active_plugins_async(directory).await {
+    if !crate::plugin_host::has_active_hook_async(directory, "session", "title").await {
         return Ok((None, Value::Null));
     }
     // Upstream `SessionModelRequest.title` draft shape: AI messages carry

@@ -521,7 +521,7 @@ async fn apply_generate_hook(
     messages: &mut Vec<ChatMessage>,
     tools: &mut Vec<ToolDef>,
 ) -> Result<Value, String> {
-    if !crate::plugin_host::has_active_plugins_async(directory).await {
+    if !crate::plugin_host::has_active_hook_async(directory, "session", "generate").await {
         return Ok(Value::Null);
     }
     let system_parts: Vec<Value> = if system.is_empty() {

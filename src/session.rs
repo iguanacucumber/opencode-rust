@@ -13,7 +13,7 @@ pub use crate::types::{error_ref, message_decode_error_body};
 use anyhow::Context;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,6 +26,17 @@ pub struct SessionState {
     /// first transcript/fork access; avoids retaining whole transcripts for
     /// sessions only touched by metadata/config endpoints).
     pub messages_loaded: bool,
+    /// Monotonic epoch bumped when stored message content can be replaced or
+    /// truncated (not on ordinary append), used to invalidate provider wire
+    /// prefix caches without discarding cached prefixes of earlier messages.
+    pub cache_epoch: u64,
+    /// Per-message converted chat cache (`stored message key -> produced
+    /// ChatMessages`). Rebuilding ChatMessage values from stored JSON would
+    /// deep-clone the large text and hydrated base64 media on every provider
+    /// request; Arc reuse keeps step/wake requests allocation-free while the
+    /// stored transcript stays owner of the canonical JSON. Cleared whenever
+    /// stored messages can be replaced/truncated.
+    pub chat_cache: HashMap<u64, Vec<Arc<ChatMessage>>>,
 }
 
 /// One pending (not yet delivered) inbox item for a session, in the
@@ -513,6 +524,13 @@ pub struct Engine {
     pub db: Arc<Db>,
     pub directory: String,
     pub sessions: Mutex<HashMap<String, SessionState>>,
+    /// Bounded cache of hydrated base64 media parts keyed by blob hash +
+    /// metadata. Repeated model steps/wakes reuse the encoded payload instead
+    /// of reading the blob and base64-encoding it again.
+    pub media_cache: Mutex<MediaCache>,
+    /// Latest scheduled idle-transcript-release generation per session; a
+    /// newer prompt/wake invalidates older delayed release timers.
+    release_generation: Mutex<HashMap<String, u64>>,
     pub cancelled: Mutex<HashSet<String>>,
     /// Sessions with a `run_prompt` call currently in flight in this
     /// process (see [`Engine::is_running`]). In-memory only.
@@ -873,11 +891,48 @@ pub(crate) fn project_id_for_directory(directory: &str, server_directory: &str) 
     format!("proj_{}", &digest[..16])
 }
 
+const MEDIA_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+struct CachedMedia {
+    value: Value,
+    weight: usize,
+}
+
+#[derive(Default)]
+pub struct MediaCache {
+    entries: HashMap<String, CachedMedia>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+impl MediaCache {
+    fn get(&self, key: &str) -> Option<Value> {
+        self.entries.get(key).map(|entry| entry.value.clone())
+    }
+
+    fn insert(&mut self, key: String, value: Value, weight: usize) {
+        if weight > MEDIA_CACHE_MAX_BYTES || self.entries.contains_key(&key) {
+            return;
+        }
+        while self.bytes.saturating_add(weight) > MEDIA_CACHE_MAX_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(entry.weight);
+            }
+        }
+        self.bytes = self.bytes.saturating_add(weight);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, CachedMedia { value, weight });
+    }
+}
+
 /// Convert a stored message content part carrying file/media data
 /// (`read` tool `{type:"file", uri:"data:..."}`, user media ref
 /// `{uri:"media:<hash>"}` or inline `{data,mime}`) into the canonical
 /// internal base64 media part consumed by provider adapters.
-fn stored_media_part(db: &Db, part: &Value) -> Option<Value> {
+fn stored_media_part(db: &Db, cache: &Mutex<MediaCache>, part: &Value) -> Option<Value> {
     if let Some(media) = crate::providers::media_part_data(part) {
         let crate::providers::ContentMedia { mime, data, name } = media;
         return Some(crate::providers::internal_media_part_owned(mime, data, name.as_deref()));
@@ -909,13 +964,8 @@ fn stored_media_part(db: &Db, part: &Value) -> Option<Value> {
             return Some(crate::providers::internal_media_part_owned(mime, data, name.as_deref()));
         }
         if let Some(hash) = uri.strip_prefix("media:") {
-            if let Ok(Some((bytes, stored_mime))) = db.get_blob(hash) {
-                let mime = mime
-                    .filter(|mime| !mime.is_empty())
-                    .or_else(|| (!stored_mime.is_empty()).then_some(stored_mime))
-                    .unwrap_or_else(|| "application/octet-stream".to_string());
-                let data = crate::simd::base64_encode(&bytes);
-                return Some(crate::providers::internal_media_part_owned(mime, data, name.as_deref()));
+            if let Some(part) = cached_blob_media(db, cache, hash, mime.as_deref(), name.as_deref()) {
+                return Some(part);
             }
         }
     }
@@ -924,13 +974,8 @@ fn stored_media_part(db: &Db, part: &Value) -> Option<Value> {
         .and_then(Value::as_str)
         .map(|value| value.strip_prefix("media:").unwrap_or(value))
     {
-        if let Ok(Some((bytes, stored_mime))) = db.get_blob(hash) {
-            let mime = mime
-                .filter(|mime| !mime.is_empty())
-                .or_else(|| (!stored_mime.is_empty()).then_some(stored_mime))
-                .unwrap_or_else(|| "application/octet-stream".to_string());
-            let data = crate::simd::base64_encode(&bytes);
-            return Some(crate::providers::internal_media_part_owned(mime, data, name.as_deref()));
+        if let Some(part) = cached_blob_media(db, cache, hash, mime.as_deref(), name.as_deref()) {
+            return Some(part);
         }
     }
     if let Some(data) = part.get("data").and_then(Value::as_str) {
@@ -938,6 +983,38 @@ fn stored_media_part(db: &Db, part: &Value) -> Option<Value> {
         return Some(crate::providers::internal_media_part_owned(mime, data.to_string(), name.as_deref()));
     }
     None
+}
+
+fn cached_blob_media(
+    db: &Db,
+    cache: &Mutex<MediaCache>,
+    hash: &str,
+    mime: Option<&str>,
+    name: Option<&str>,
+) -> Option<Value> {
+    let key = format!("{hash}\0{}\0{}", mime.unwrap_or(""), name.unwrap_or(""));
+    {
+        let guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(cached) = guard.get(&key) {
+            return Some(cached);
+        }
+    }
+    let Ok(Some((bytes, stored_mime))) = db.get_blob(hash) else {
+        return None;
+    };
+    let mime = mime
+        .filter(|mime| !mime.is_empty())
+        .map(str::to_owned)
+        .or_else(|| (!stored_mime.is_empty()).then_some(stored_mime))
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let data = crate::simd::base64_encode(&bytes);
+    let weight = data.len() + mime.len() + name.map_or(0, str::len) + 64;
+    let value = crate::providers::internal_media_part_owned(mime, data, name);
+    {
+        let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+        guard.insert(key, value.clone(), weight);
+    }
+    Some(value)
 }
 
 /// Fast check for an inline `data:...;base64,...` tool-result file item.
@@ -972,13 +1049,13 @@ fn message_has_tool_file_data_uri(msg: &Value) -> bool {
     })
 }
 
-fn tool_result_text_and_media(db: &Db, items: &[Value]) -> (String, Vec<Value>) {
+fn tool_result_text_and_media(db: &Db, cache: &Mutex<MediaCache>, items: &[Value]) -> (String, Vec<Value>) {
     let mut texts: Vec<String> = Vec::new();
     let mut media: Vec<Value> = Vec::new();
     for item in items {
         let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
         if matches!(kind, "file" | "media" | "image") || (kind.is_empty() && item.get("mime").is_some() && item.get("uri").is_some()) {
-            if let Some(part) = stored_media_part(db, item) {
+            if let Some(part) = stored_media_part(db, cache, item) {
                 media.push(part);
                 continue;
             }
@@ -1011,6 +1088,8 @@ impl Engine {
             db,
             directory,
             sessions: Mutex::new(HashMap::new()),
+            media_cache: Mutex::new(MediaCache::default()),
+            release_generation: Mutex::new(HashMap::new()),
             cancelled: Mutex::new(HashSet::new()),
             running: Mutex::new(HashSet::new()),
             inbox: Mutex::new(HashMap::new()),
@@ -1036,7 +1115,7 @@ impl Engine {
     }
 
     pub fn default_model(&self) -> (String, String) {
-        if let Some(m) = crate::config::load(&self.directory).model {
+        if let Some(m) = crate::config::load_shared(&self.directory).1 {
             if let Some((p, id)) = m.split_once('/') {
                 return (p.into(), id.into());
             }
@@ -1148,6 +1227,8 @@ impl Engine {
                 info: info.clone(),
                 messages: Vec::new(),
                 messages_loaded: true,
+                cache_epoch: 0,
+                chat_cache: HashMap::new(),
             },
         );
         self.emit_session_event(&id, "session.created", info.clone());
@@ -1198,6 +1279,8 @@ impl Engine {
             info: info.clone(),
             messages: Vec::new(),
             messages_loaded: false,
+            cache_epoch: 0,
+            chat_cache: HashMap::new(),
         });
     }
 
@@ -1215,8 +1298,48 @@ impl Engine {
             info: info.clone(),
             messages,
             messages_loaded: true,
+            cache_epoch: 0,
+            chat_cache: HashMap::new(),
         });
         self.ensure_inbox_loaded(id);
+    }
+
+    /// Delay eviction briefly so chained prompts/wakes (subagent completion
+    /// bursts, tool loops) reuse the loaded transcript instead of re-reading
+    /// and re-parsing it from SQLite after every run. A new prompt/wake
+    /// supersedes the pending timer; idle memory is still released shortly
+    /// after activity stops.
+    fn schedule_transcript_release(&self, id: &str) {
+        let Some(engine) = self.self_arc() else {
+            self.release_loaded_transcript(id);
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.release_loaded_transcript(id);
+            return;
+        };
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
+            self.release_loaded_transcript(id);
+            return;
+        }
+        let generation = {
+            let mut map = lock_unpoisoned(&self.release_generation);
+            let next = map.get(id).copied().unwrap_or(0).wrapping_add(1);
+            map.insert(id.to_string(), next);
+            next
+        };
+        let session_id = id.to_string();
+        handle.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let Some(engine) = engine.self_arc() else {
+                return;
+            };
+            let current = lock_unpoisoned(&engine.release_generation).get(&session_id).copied();
+            if current != Some(generation) || lock_unpoisoned(&engine.running).contains(&session_id) {
+                return;
+            }
+            engine.release_loaded_transcript(&session_id);
+        });
     }
 
     /// Drop a session's cached transcript once every RAM message is already
@@ -1263,7 +1386,10 @@ impl Engine {
         {
             state.messages.clear();
             state.messages.shrink_to_fit();
+            state.chat_cache.clear();
             state.messages_loaded = false;
+            state.cache_epoch = state.cache_epoch.wrapping_add(1);
+            crate::providers::config_provider::clear_session_wire_cache(id);
             cleared = true;
         }
         drop(sessions);
@@ -1676,6 +1802,7 @@ impl Engine {
         let messages = self.db.list_messages(id).unwrap_or_default();
         if let Some(s) = lock_unpoisoned(&self.sessions).get_mut(id) {
             s.messages = messages;
+            s.chat_cache.clear();
             s.messages_loaded = true;
         }
     }
@@ -1695,6 +1822,7 @@ impl Engine {
             let messages = self.db.list_messages(id).unwrap_or_default();
             if let Some(s) = lock_unpoisoned(&self.sessions).get_mut(id) {
                 s.messages = messages.clone();
+                s.chat_cache.clear();
                 s.messages_loaded = true;
             }
             self.ensure_inbox_loaded(id);
@@ -1709,6 +1837,8 @@ impl Engine {
                 info: info.clone(),
                 messages: messages.clone(),
                 messages_loaded: true,
+                cache_epoch: 0,
+                chat_cache: HashMap::new(),
             },
         );
         self.ensure_inbox_loaded(id);
@@ -1872,6 +2002,8 @@ impl Engine {
                 info: info.clone(),
                 messages: Vec::new(),
                 messages_loaded: false,
+                cache_epoch: 0,
+                chat_cache: HashMap::new(),
             },
         );
         let _ = copied;
@@ -1943,8 +2075,28 @@ impl Engine {
     /// never invented). An unknown session yields the same shape with
     /// zeroed message-derived fields — callers that must 404 check
     /// [`Engine::exists`] first.
+    fn loaded_durable_messages(&self, id: &str) -> Option<Vec<Value>> {
+        let ids = self.db.message_ids_rowid(id).ok()?;
+        let sessions = lock_unpoisoned(&self.sessions);
+        let state = sessions.get(id).filter(|state| state.messages_loaded)?;
+        if state.messages.len() != ids.len() {
+            return None;
+        }
+        if !state
+            .messages
+            .iter()
+            .zip(ids.iter())
+            .all(|(m, id)| m.get("id").and_then(Value::as_str) == Some(id.as_str()))
+        {
+            return None;
+        }
+        Some(state.messages.clone())
+    }
+
     pub fn context_usage(&self, id: &str) -> Value {
-        let all = self.durable_messages(id);
+        let all = self
+            .loaded_durable_messages(id)
+            .unwrap_or_else(|| self.durable_messages(id));
         let through_seq = all.len() as u64;
         let compaction_count = all.iter().filter(|m| is_completed_compaction(m)).count() as u64;
         let epoch_start = all.iter().rposition(is_completed_compaction).unwrap_or(0);
@@ -2125,6 +2277,21 @@ impl Engine {
             Some(start) => all[start..].to_vec(),
             None => all,
         }
+    }
+
+    /// Run a read-only projection over the active-epoch context without
+    /// cloning or querying the transcript when the RAM cache is loaded.
+    pub(crate) fn active_context_with<R>(&self, id: &str, f: impl FnOnce(&[Value]) -> R) -> R {
+        {
+            let sessions = lock_unpoisoned(&self.sessions);
+            if let Some(state) = sessions.get(id).filter(|state| state.messages_loaded) {
+                let start = state.messages.iter().rposition(is_completed_compaction).unwrap_or(0);
+                return f(&state.messages[start..]);
+            }
+        }
+        let all = self.durable_messages(id);
+        let start = all.iter().rposition(is_completed_compaction).unwrap_or(0);
+        f(&all[start..])
     }
 
     /// Shared core of `diff_turns`, `diff_for_turn` and
@@ -2619,6 +2786,8 @@ impl Engine {
                             info: info.clone(),
                             messages: Vec::new(),
                             messages_loaded: false,
+                            cache_epoch: 0,
+                            chat_cache: HashMap::new(),
                         },
                     );
                 }
@@ -3399,9 +3568,10 @@ impl Engine {
             time_created: now_ms(),
             enqueued_seq: self.db.next_message_seq(id).unwrap_or(0),
         };
+        let item_wire = item.to_wire();
         if checked {
             // Persist first so a permanent-failure abort leaves no RAM item.
-            if let Err(e) = self.db.insert_inbox_with_seq(&item.to_wire(), item.enqueued_seq) {
+            if let Err(e) = self.db.insert_inbox_with_seq(&item_wire, item.enqueued_seq) {
                 tracing::error!("failed to persist inbox item {} for session {id}: {e}", item.id);
                 if let Some(storage_err) = storage_permanent_error(&e) {
                     return Err(storage_err);
@@ -3410,7 +3580,7 @@ impl Engine {
             lock_unpoisoned(&self.inbox).entry(id.to_string()).or_default().push(item.clone());
         } else {
             lock_unpoisoned(&self.inbox).entry(id.to_string()).or_default().push(item.clone());
-            if let Err(e) = self.db.insert_inbox_with_seq(&item.to_wire(), item.enqueued_seq) {
+            if let Err(e) = self.db.insert_inbox_with_seq(&item_wire, item.enqueued_seq) {
                 tracing::error!("failed to persist inbox item {} for session {id}: {e}", item.id);
             }
         }
@@ -3419,8 +3589,8 @@ impl Engine {
                 tracing::error!("failed to ring doorbell for session {id}: {e}");
             }
         }
-        let data = serde_json::json!({"inboxID": item.id, "item": item.to_wire()});
-        self.emit_session_event(id, "session.inbox.enqueued", data.clone());
+        let data = serde_json::json!({"inboxID": item.id, "item": item_wire});
+        self.emit_session_event(id, "session.inbox.enqueued", data);
         Ok(item)
     }
 
@@ -3662,7 +3832,9 @@ impl Engine {
             self.next_user_message_with_skills_and_source(session_id, text);
         // Direct `run_prompt` calls did not pass through the HTTP prompt
         // admission path, so run the `session.prompt` plugin hook here.
-        if !from_inbox {
+        if !from_inbox
+            && crate::plugin_host::has_active_hook_async(sess_dir, "session", "prompt").await
+        {
             let prompt_event = serde_json::json!({
                 "sessionID": session_id,
                 "messageID": user_id,
@@ -4103,6 +4275,94 @@ impl Engine {
     /// the live durable envelope (upstream bus.ts allocates + publishes +
     /// persists in one step). Transport/storage failures are logged only,
     /// matching [`Engine::record_event`].
+    /// Persist/emit `session.tool.success` without deep-cloning the tool
+    /// content array (which can carry a full base64 image) when no live bus or
+    /// plugin subscriber needs an owned envelope. Subscribers take the normal
+    /// envelope path; the no-subscriber path serializes borrowed fields straight
+    /// into the buffered event log row.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_tool_success_event(
+        &self,
+        session_id: &str,
+        assistant_message_id: &str,
+        call_id: &str,
+        content: Option<&Vec<Value>>,
+        metadata: Option<&Value>,
+    ) {
+        #[derive(serde::Serialize)]
+        struct ToolSuccessData<'a> {
+            #[serde(rename = "assistantMessageID")]
+            assistant_message_id: &'a str,
+            content: &'a [Value],
+            executed: bool,
+            id: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            metadata: Option<&'a Value>,
+            #[serde(rename = "sessionID")]
+            session_id: &'a str,
+        }
+        let metadata = metadata.filter(|value| !value.is_null());
+        let fallback = [serde_json::json!({"type": "text", "text": ""})];
+        let content_slice = content
+            .filter(|items| !items.is_empty())
+            .map_or(fallback.as_slice(), Vec::as_slice);
+        if self.bus.has_subscribers() || crate::plugin_rpc::has_bus_subscribers() {
+            let mut data = serde_json::json!({
+                "sessionID": session_id,
+                "assistantMessageID": assistant_message_id,
+                "id": call_id,
+                "content": content_slice,
+                "executed": false,
+            });
+            if let Some(metadata) = metadata {
+                data["metadata"] = metadata.clone();
+            }
+            self.emit_session_event(session_id, "session.tool.success", data);
+            return;
+        }
+        let Some((aggregate, aggregate_seq)) = self
+            .bus
+            .next_durable_session_seq("session.tool.success", session_id)
+        else {
+            let mut data = serde_json::json!({
+                "sessionID": session_id,
+                "assistantMessageID": assistant_message_id,
+                "id": call_id,
+                "content": content_slice,
+                "executed": false,
+            });
+            if let Some(metadata) = metadata {
+                data["metadata"] = metadata.clone();
+            }
+            self.emit_session_event(session_id, "session.tool.success", data);
+            return;
+        };
+        let payload = ToolSuccessData {
+            assistant_message_id,
+            content: content_slice,
+            executed: false,
+            id: call_id,
+            metadata,
+            session_id,
+        };
+        let Ok(data_json) = serde_json::to_string(&payload) else {
+            return;
+        };
+        let created = now_ms();
+        if let Err(error) = self.db.insert_event_json_with_durable_seq(
+            Some(session_id),
+            "session.tool.success",
+            data_json,
+            created,
+            &aggregate,
+            aggregate_seq,
+        ) {
+            let code = crate::storage::primary_storage_code(&error);
+            tracing::error!("{}", format_record_event_failure("session.tool.success", session_id, code));
+        }
+        crate::session_asset::reconcile_followed_session_assets(self, session_id);
+    }
+
     pub(crate) fn emit_session_event(&self, session_id: &str, ty: &str, data: Value) -> Value {
         let envelope = self.bus.envelope(ty, Some(session_id), data);
         self.publish_session_envelope(session_id, ty, &envelope);
@@ -4121,13 +4381,17 @@ impl Engine {
             .and_then(Value::as_str)
             .unwrap_or(session_id)
             .to_string();
-        let data = envelope.get("data").cloned().unwrap_or(Value::Null);
-        self.bus.publish(envelope.clone());
-        let result = match durable_seq {
-            Some(seq) => self
-                .db
-                .insert_event_with_durable_seq(Some(session_id), ty, &data, &durable_agg, seq),
-            None => self.db.insert_event(Some(session_id), ty, &data),
+        let data = envelope.get("data").unwrap_or(&Value::Null);
+        {
+            self.bus.publish_ref(envelope);
+        }
+        let result = {
+            match durable_seq {
+                Some(seq) => self
+                    .db
+                    .insert_event_with_durable_seq(Some(session_id), ty, data, &durable_agg, seq),
+                None => self.db.insert_event(Some(session_id), ty, data),
+            }
         };
         if let Err(e) = result {
             let code = crate::storage::primary_storage_code(&e);
@@ -4248,15 +4512,12 @@ impl Engine {
         }
         self.push_message(id, idle);
         let latest = self
-            .durable_messages(id)
-            .into_iter()
-            .rev()
-            .find(|message| message_role(message) == "idle")
-            .map(|message| {
-                (
-                    message.get("outcome").and_then(Value::as_str).unwrap_or(outcome).to_string(),
-                    message.pointer("/time/created").and_then(Value::as_i64).unwrap_or(created),
-                )
+            .db
+            .latest_message_of_type(id, "idle")
+            .and_then(|message| {
+                let latest_outcome = message.get("outcome").and_then(Value::as_str).map(str::to_owned);
+                let latest_created = message.pointer("/time/created").and_then(Value::as_i64);
+                latest_outcome.map(|latest_outcome| (latest_outcome, latest_created.unwrap_or(created)))
             })
             .unwrap_or_else(|| (outcome.to_string(), created));
         self.apply_terminal_summary(id, Some(latest), true);
@@ -4293,71 +4554,160 @@ impl Engine {
         if message_id.is_empty() || !crate::config::experimental_media_blob(directory) {
             return false;
         }
-        let mut changed = false;
-        let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) else {
-            return false;
-        };
-        for part in parts.iter_mut() {
-            if part.get("type").and_then(Value::as_str) != Some("tool") {
-                continue;
-            }
-            let status = part.pointer("/state/status").and_then(Value::as_str).unwrap_or("");
-            if !matches!(status, "completed" | "error") {
-                continue;
-            }
-            let Some(items) = part.pointer_mut("/state/content").and_then(Value::as_array_mut) else {
-                continue;
+        struct PendingMedia {
+            part_idx: usize,
+            item_idx: usize,
+            hash: String,
+            bytes: Vec<u8>,
+            mime: String,
+            cache_key: String,
+            media_value: Value,
+            weight: usize,
+        }
+        let mut pending: Vec<PendingMedia> = Vec::new();
+        {
+            let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+                return false;
             };
-            for item in items.iter_mut() {
-                if item.get("type").and_then(Value::as_str) != Some("file") {
+            for (part_idx, part) in parts.iter_mut().enumerate() {
+                if part.get("type").and_then(Value::as_str) != Some("tool") {
                     continue;
                 }
-                let Some(bytes) = ({
-                    let Some(uri) = item.get("uri").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let Some(payload) = uri
-                        .strip_prefix("data:")
-                        .and_then(|rest| rest.split_once(','))
-                        .filter(|(meta, _)| meta.split(';').any(|piece| piece.eq_ignore_ascii_case("base64")))
-                        .map(|(_, payload)| payload)
-                    else {
-                        continue;
-                    };
-                    base64_decode(payload)
-                }) else {
+                let status = part.pointer("/state/status").and_then(Value::as_str).unwrap_or("");
+                if !matches!(status, "completed" | "error") {
+                    continue;
+                }
+                let Some(items) = part.pointer_mut("/state/content").and_then(Value::as_array_mut) else {
                     continue;
                 };
-                let hash = crate::storage::sha256_hex(&bytes);
-                let mime = item
-                    .get("mime")
-                    .and_then(Value::as_str)
-                    .unwrap_or("application/octet-stream")
-                    .to_string();
-                let already_stored = matches!(self.db.get_blob(&hash), Ok(Some(_)));
+                for (item_idx, item) in items.iter_mut().enumerate() {
+                    if item.get("type").and_then(Value::as_str) != Some("file") {
+                        continue;
+                    }
+                    let Some(bytes) = ({
+                        let Some(uri) = item.get("uri").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let Some(payload) = uri
+                            .strip_prefix("data:")
+                            .and_then(|rest| rest.split_once(','))
+                            .filter(|(meta, _)| meta.split(';').any(|piece| piece.eq_ignore_ascii_case("base64")))
+                            .map(|(_, payload)| payload)
+                        else {
+                            continue;
+                        };
+                        base64_decode(payload)
+                    }) else {
+                        continue;
+                    };
+                    let hash = crate::storage::sha256_hex(&bytes);
+                    let item_mime = item.get("mime").and_then(Value::as_str).map(str::to_owned);
+                    let item_name = item
+                        .get("name")
+                        .or_else(|| item.get("filename"))
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned);
+                    let mime = item_mime
+                        .clone()
+                        .unwrap_or_else(|| "application/octet-stream".to_string());
+                    let encoded = item
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .and_then(|uri| uri.strip_prefix("data:"))
+                        .and_then(|rest| rest.split_once(','))
+                        .map(|(_, payload)| payload.to_string())
+                        .unwrap_or_default();
+                    let cache_key = format!(
+                        "{hash}\0{}\0{}",
+                        item_mime.as_deref().unwrap_or(""),
+                        item_name.as_deref().unwrap_or("")
+                    );
+                    let weight = encoded.len() + mime.len() + item_name.as_deref().map_or(0, str::len) + 64;
+                    let media_value =
+                        crate::providers::internal_media_part_owned(mime.clone(), encoded, item_name.as_deref());
+                    pending.push(PendingMedia {
+                        part_idx,
+                        item_idx,
+                        hash,
+                        bytes,
+                        mime,
+                        cache_key,
+                        media_value,
+                        weight,
+                    });
+                }
+            }
+        }
+        if pending.is_empty() {
+            return false;
+        }
+        let entries: Vec<(&str, &[u8], &str)> = pending
+            .iter()
+            .map(|item| (item.hash.as_str(), item.bytes.as_slice(), item.mime.as_str()))
+            .collect();
+        let mut ok_flags = vec![true; pending.len()];
+        if self.db.put_blobs_and_refs(session_id, &message_id, &entries).is_err() {
+            // Preserve the historical per-item error handling/partial-success
+            // behavior when a batch write fails.
+            for (index, item) in pending.iter().enumerate() {
+                ok_flags[index] = false;
+                let already_stored = matches!(self.db.get_blob(&item.hash), Ok(Some(_)));
                 if !already_stored
-                    && let Err(error) = self.db.put_blob(&hash, &bytes, &mime)
+                    && let Err(error) = self.db.put_blob(&item.hash, &item.bytes, &item.mime)
                 {
                     tracing::error!(
-                        "failed to store blob {hash} (mime {mime}) for session {session_id} message {message_id}: {error}"
+                        "failed to store blob {} (mime {}) for session {session_id} message {message_id}: {error}",
+                        item.hash,
+                        item.mime
                     );
                     continue;
                 }
-                if let Err(error) = self.db.add_ref(&hash, session_id, &message_id) {
+                if let Err(error) = self.db.add_ref(&item.hash, session_id, &message_id) {
                     tracing::error!(
-                        "failed to record blob {hash} reference for session {session_id} message {message_id}: {error}"
+                        "failed to record blob {} reference for session {session_id} message {message_id}: {error}",
+                        item.hash
                     );
-                    if !already_stored && !self.blob_is_catalogued(&hash) && !self.db.blob_referenced(&hash) {
-                        if let Err(error) = self.db.delete_blob(&hash) {
+                    if !already_stored && !self.blob_is_catalogued(&item.hash) && !self.db.blob_referenced(&item.hash) {
+                        if let Err(error) = self.db.delete_blob(&item.hash) {
                             tracing::error!(
-                                "failed to remove unreferenced blob {hash} for session {session_id} message {message_id}: {error}"
+                                "failed to remove unreferenced blob {} for session {session_id} message {message_id}: {error}",
+                                item.hash
                             );
                         }
                     }
                     continue;
                 }
-                item["uri"] = Value::String(format!("media:{hash}"));
-                changed = true;
+                ok_flags[index] = true;
+            }
+        }
+        {
+            let mut cache = self.media_cache.lock().unwrap_or_else(|err| err.into_inner());
+            for (item, ok) in pending.iter_mut().zip(ok_flags.iter()) {
+                if *ok && !cache.entries.contains_key(&item.cache_key) {
+                    cache.insert(
+                        item.cache_key.clone(),
+                        std::mem::take(&mut item.media_value),
+                        item.weight,
+                    );
+                }
+            }
+        }
+        let mut changed = false;
+        if let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) {
+            for (item, ok) in pending.iter().zip(ok_flags.iter()) {
+                if !*ok {
+                    continue;
+                }
+                if let Some(items) = parts
+                    .get_mut(item.part_idx)
+                    .and_then(|part| part.pointer_mut("/state/content"))
+                    .and_then(Value::as_array_mut)
+                    && let Some(entry) = items.get_mut(item.item_idx)
+                {
+                    entry["uri"] = Value::String(format!("media:{}", item.hash));
+                    changed = true;
+                }
             }
         }
         changed
@@ -4517,37 +4867,43 @@ impl Engine {
     }
 
     fn to_chat(&self, session_id: &str) -> Vec<ChatMessage> {
-        // Fast path: when the RAM transcript already covers every persisted
-        // id, convert borrowed values under the lock instead of deep-cloning
-        // the whole transcript (and reloading/parsing it from SQLite) on every
-        // tool-loop step.
-        let db_ids = self.db.message_ids(session_id).ok();
+        self.to_chat_with_keys(session_id).0
+    }
+
+    fn to_chat_with_keys(&self, session_id: &str) -> (Vec<ChatMessage>, Vec<u64>, u64) {
         {
             let sessions = lock_unpoisoned(&self.sessions);
             if let Some(state) = sessions.get(session_id)
                 && state.messages_loaded
-                && !state.messages.is_empty()
             {
-                let covers = db_ids.as_ref().is_some_and(|ids| {
-                    let known: HashSet<&str> = state.messages.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).collect();
-                    ids.iter().all(|id| known.contains(id.as_str()))
-                });
-                if covers {
-                    return self.to_chat_values(Some(session_id), state.messages.iter());
+                if state.messages.is_empty() {
+                    return (Vec::new(), Vec::new(), state.cache_epoch);
                 }
+                let (messages, keys) = self.to_chat_values_keyed(Some(session_id), state.messages.iter());
+                return (messages, keys, state.cache_epoch);
             }
         }
+        let epoch = lock_unpoisoned(&self.sessions)
+            .get(session_id)
+            .map_or(0, |state| state.cache_epoch);
         let messages = self.messages(session_id);
-        self.to_chat_values(Some(session_id), messages.iter())
+        let (messages, keys) = self.to_chat_values_keyed(Some(session_id), messages.iter());
+        (messages, keys, epoch)
     }
 
     fn to_chat_values<'a>(&self, session_id: Option<&str>, messages: impl IntoIterator<Item = &'a Value>) -> Vec<ChatMessage> {
-        let items: Vec<&Value> = messages.into_iter().collect();
-        let start = items.iter().rposition(|message| is_completed_compaction(message)).unwrap_or(0);
-        let items = &items[start..];
-        let mut out = Vec::new();
-        for (index, m) in items.iter().enumerate() {
-            let m = *m;
+        self.to_chat_values_keyed(session_id, messages).0
+    }
+
+    /// Convert one stored message JSON into the 0..N chat messages sent to
+    /// providers. Shared by the legacy value path and the cached Arc path.
+    fn convert_stored_message(
+        &self,
+        session_id: Option<&str>,
+        index: usize,
+        m: &Value,
+    ) -> Vec<ChatMessage> {
+        let mut out: Vec<ChatMessage> = Vec::new();
             // Internal messages carry `role`; V2-shaped ones may only carry `type`.
             let role = m
                 .get("role")
@@ -4573,7 +4929,7 @@ impl Engine {
                             }
                             let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
                             if matches!(kind, "file" | "media" | "image") {
-                                if let Some(media) = stored_media_part(&self.db, part) {
+                                if let Some(media) = stored_media_part(&self.db, &self.media_cache, part) {
                                     media_parts.push(media);
                                 }
                                 continue;
@@ -4586,7 +4942,7 @@ impl Engine {
                     if media_parts.is_empty() {
                         if let Some(files) = m.get("files").and_then(Value::as_array) {
                             for file in files {
-                                if let Some(media) = stored_media_part(&self.db, file) {
+                                if let Some(media) = stored_media_part(&self.db, &self.media_cache, file) {
                                     media_parts.push(media);
                                 }
                             }
@@ -4666,7 +5022,7 @@ impl Engine {
                                                 .and_then(|v| v.as_array())
                                                 .map(Vec::as_slice)
                                                 .unwrap_or(&[]);
-                                            let (content, media) = tool_result_text_and_media(&self.db, items);
+                                            let (content, media) = tool_result_text_and_media(&self.db, &self.media_cache, items);
                                             Some((content, media, false))
                                         }
                                         "error" | "failed" | "errored" => Some((
@@ -4727,7 +5083,7 @@ impl Engine {
                             .and_then(Value::as_str)
                             .is_some_and(|status| matches!(status, "error" | "failed" | "errored"));
                     let (text, media) = if let Some(items) = m.get("content").and_then(Value::as_array) {
-                        tool_result_text_and_media(&self.db, items)
+                        tool_result_text_and_media(&self.db, &self.media_cache, items)
                     } else {
                         (content_text(&m), Vec::new())
                     };
@@ -4768,7 +5124,7 @@ impl Engine {
                 }
                 "compaction" => {
                     if m.get("status").and_then(Value::as_str) != Some("completed") {
-                        continue;
+                        return Vec::new();
                     }
                     let summary = m.get("summary").and_then(Value::as_str).unwrap_or("");
                     let mut recent = m
@@ -4816,8 +5172,129 @@ impl Engine {
                 }
                 _ => {}
             }
-        }
         out
+    }
+
+    fn to_chat_values_keyed<'a>(
+        &self,
+        session_id: Option<&str>,
+        messages: impl IntoIterator<Item = &'a Value>,
+    ) -> (Vec<ChatMessage>, Vec<u64>) {
+        let items: Vec<&Value> = messages.into_iter().collect();
+        let start = items.iter().rposition(|message| is_completed_compaction(message)).unwrap_or(0);
+        let items = &items[start..];
+        let mut out: Vec<ChatMessage> = Vec::new();
+        let mut keys: Vec<u64> = Vec::with_capacity(items.len());
+        for (index, m) in items.iter().enumerate() {
+            let converted = self.convert_stored_message(session_id, index, m);
+            let produced = converted.len();
+            out.extend(converted);
+            if produced > 0 {
+                let base = stored_message_cache_key(m, index);
+                for sub in 0..produced {
+                    keys.push(base.wrapping_add((sub as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+                }
+            }
+        }
+        (out, keys)
+    }
+
+    /// Cached shared variant used by the prompt loop. Unchanged stored
+    /// messages reuse their `Arc<ChatMessage>` conversions instead of deep
+    /// cloning large strings/media each provider request.
+    fn to_chat_shared_with_keys(&self, session_id: &str) -> (Vec<Arc<ChatMessage>>, Vec<u64>, u64) {
+        enum Slot {
+            Cached(u64, Vec<Arc<ChatMessage>>),
+            Missing(u64, usize, Value),
+        }
+        let plan: Option<(u64, Vec<Slot>)> = {
+            let sessions = lock_unpoisoned(&self.sessions);
+            if let Some(state) = sessions.get(session_id).filter(|state| state.messages_loaded) {
+                let start = state
+                    .messages
+                    .iter()
+                    .rposition(is_completed_compaction)
+                    .unwrap_or(0);
+                let items = &state.messages[start..];
+                let mut plan = Vec::with_capacity(items.len());
+                for (index, m) in items.iter().enumerate() {
+                    let key = stored_message_cache_key(m, index);
+                    if let Some(cached) = state.chat_cache.get(&key) {
+                        plan.push(Slot::Cached(key, cached.clone()));
+                    } else {
+                        plan.push(Slot::Missing(key, index, m.clone()));
+                    }
+                }
+                Some((state.cache_epoch, plan))
+            } else {
+                None
+            }
+        };
+        if let Some((epoch, plan)) = plan {
+            let mut out: Vec<Arc<ChatMessage>> = Vec::new();
+            let mut keys: Vec<u64> = Vec::new();
+            let mut missing_converted: Vec<(u64, Vec<Arc<ChatMessage>>)> = Vec::new();
+            for slot in plan {
+                match slot {
+                    Slot::Cached(key, cached) => {
+                        let produced = cached.len();
+                        for sub in 0..produced {
+                            keys.push(key.wrapping_add((sub as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+                        }
+                        out.extend(cached);
+                    }
+                    Slot::Missing(key, index, value) => {
+                        let converted: Vec<Arc<ChatMessage>> = self
+                            .convert_stored_message(Some(session_id), index, &value)
+                            .into_iter()
+                            .map(Arc::new)
+                            .collect();
+                        let produced = converted.len();
+                        for sub in 0..produced {
+                            keys.push(key.wrapping_add((sub as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+                        }
+                        out.extend(converted.iter().cloned());
+                        missing_converted.push((key, converted));
+                    }
+                }
+            }
+            if !missing_converted.is_empty() {
+                let mut sessions = lock_unpoisoned(&self.sessions);
+                if let Some(state) = sessions.get_mut(session_id)
+                    && state.cache_epoch == epoch
+                {
+                    for (key, converted) in missing_converted {
+                        state.chat_cache.entry(key).or_insert(converted);
+                    }
+                }
+            }
+            return (out, keys, epoch);
+        }
+        let epoch = lock_unpoisoned(&self.sessions)
+            .get(session_id)
+            .map_or(0, |state| state.cache_epoch);
+        let messages = self.messages(session_id);
+        let items: Vec<&Value> = messages.iter().collect();
+        let start = items.iter().rposition(|message| is_completed_compaction(message)).unwrap_or(0);
+        let items = &items[start..];
+        let mut out: Vec<Arc<ChatMessage>> = Vec::new();
+        let mut keys: Vec<u64> = Vec::new();
+        for (index, m) in items.iter().enumerate() {
+            let converted: Vec<Arc<ChatMessage>> = self
+                .convert_stored_message(Some(session_id), index, m)
+                .into_iter()
+                .map(Arc::new)
+                .collect();
+            let produced = converted.len();
+            if produced > 0 {
+                let key = stored_message_cache_key(m, index);
+                for sub in 0..produced {
+                    keys.push(key.wrapping_add((sub as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+                }
+            }
+            out.extend(converted);
+        }
+        (out, keys, epoch)
     }
 
     /// Run prompt: executes tool loop server-side until model stops calling tools.
@@ -4851,7 +5328,7 @@ impl Engine {
         lock_unpoisoned(&self.running).insert(session_id.to_string());
         let result = self.run_prompt_inner_mode(session_id, text, files, &trace_headers, false).await;
         lock_unpoisoned(&self.running).remove(session_id);
-        self.release_loaded_transcript(session_id);
+        self.schedule_transcript_release(session_id);
         result
     }
 
@@ -4908,7 +5385,7 @@ impl Engine {
                 Err(anyhow::anyhow!("run_prompt panicked for session {session_id}"))
             }
         };
-        self.release_loaded_transcript(session_id);
+        self.schedule_transcript_release(session_id);
         outcome
     }
 
@@ -4999,12 +5476,16 @@ impl Engine {
         }
         if let Some(state) = lock_unpoisoned(&self.sessions).get_mut(session_id)
             && state.messages_loaded
-            && let Some(slot) = state
+        {
+            state.cache_epoch = state.cache_epoch.wrapping_add(1);
+            state.chat_cache.clear();
+            if let Some(slot) = state
                 .messages
                 .iter_mut()
                 .find(|stored| stored.get("id").and_then(Value::as_str) == Some(id.as_str()))
-        {
-            *slot = message;
+            {
+                *slot = message;
+            }
         }
         true
     }
@@ -5724,10 +6205,18 @@ impl Engine {
         if !title::is_untitled(title) {
             return;
         }
-        let has_user = self
-            .durable_messages(session_id)
-            .iter()
-            .any(|message| message_role(message) == "user");
+        let has_user = {
+            let in_ram = lock_unpoisoned(&self.sessions)
+                .get(session_id)
+                .filter(|state| state.messages_loaded)
+                .is_some_and(|state| {
+                    state
+                        .messages
+                        .iter()
+                        .any(|message| message_role(message) == "user")
+                });
+            in_ram || self.db.session_has_user_message(session_id)
+        };
         if !has_user {
             return;
         }
@@ -5860,7 +6349,7 @@ impl Engine {
         // running every step. Plugin tools are resolved once per prompt run
         // and participate in the same base list/policy filtering.
         let plugin_tool_infos = crate::plugin_host::plugin_tools_async(&sess_dir).await;
-        let mut base_tool_defs = tools::visible_tool_defs(&self.directory);
+        let mut base_tool_defs = tools::visible_tool_defs_shared(&self.directory).as_ref().clone();
         if let Some(current_info) = self.find_info(session_id)
             && let Some(marker) = current_info.pointer("/metadata/codemodeAgent")
             && marker.get("structured").and_then(Value::as_bool) == Some(true)
@@ -5878,6 +6367,7 @@ impl Engine {
                 });
             }
         }
+        let plugin_policy_docs = crate::config::policy_documents_shared(&self.directory);
         for info in &plugin_tool_infos {
             let probe = tools::ToolPermissionRequest {
                 metadata: serde_json::json!({}),
@@ -5886,7 +6376,9 @@ impl Engine {
                 save: Vec::new(),
             };
             if matches!(
-                tools::decide_tool_policy(&self.directory, &probe),
+                tools::decide_tool_policy_with(&probe, |action, resource| {
+                    crate::routes_misc::policy_match_effect_in_documents(&plugin_policy_docs, action, resource)
+                }),
                 tools::ToolPolicyDecision::Deny { .. }
             ) {
                 continue;
@@ -5901,7 +6393,9 @@ impl Engine {
             base_tool_defs.push(def);
         }
         let max_steps = max_steps_from_env();
-        let system = system_prompt(&self.directory);
+        let system = {
+            system_prompt(&self.directory)
+        };
         let mut last_assistant = Value::Null;
         let mut length_streak: usize = 0;
         let mut agent_permission_rules: Option<Vec<crate::permission_policy::Rule>> = None;
@@ -5915,29 +6409,40 @@ impl Engine {
             crate::codemode::maybe_emit_repl_empty_notice(self, session_id, &sess_dir);
             // `experimental.step` hooks may inject context messages directly
             // into history before the model call.
-            let step_event = serde_json::json!({
-                "sessionID": session_id,
-                "first": step == 0,
-                "messages": [],
-            });
-            if let Ok(updated) = crate::plugin_host::trigger_hook_async(&sess_dir, "session", "experimental.step", &step_event).await
-                && let Some(messages) = updated.get("messages").and_then(Value::as_array)
-            {
-                for item in messages {
-                    let Some(text) = item.get("text").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let description = item.get("description").and_then(Value::as_str);
-                    let metadata = item.get("metadata").cloned();
-                    if let Err(error) = self.add_synthetic_full(None, session_id, text.to_string(), description, metadata) {
-                        tracing::warn!(target: "goal", %error, session = session_id, "step hook message failed");
+            if crate::plugin_host::has_active_hook_async(&sess_dir, "session", "experimental.step").await {
+                let step_event = serde_json::json!({
+                    "sessionID": session_id,
+                    "first": step == 0,
+                    "messages": [],
+                });
+                if let Ok(updated) =
+                    crate::plugin_host::trigger_hook_async(&sess_dir, "session", "experimental.step", &step_event).await
+                    && let Some(messages) = updated.get("messages").and_then(Value::as_array)
+                {
+                    for item in messages {
+                        let Some(text) = item.get("text").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let description = item.get("description").and_then(Value::as_str);
+                        let metadata = item.get("metadata").cloned();
+                        if let Err(error) = self.add_synthetic_full(None, session_id, text.to_string(), description, metadata) {
+                            tracing::warn!(target: "goal", %error, session = session_id, "step hook message failed");
+                        }
                     }
                 }
             }
             let goal_reminder = crate::goal::maybe_step_reminder(self, session_id);
-            let mut msgs = self.to_chat(session_id);
+            let (mut msgs, mut msg_keys, mut msg_cache_epoch) = self.to_chat_shared_with_keys(session_id);
             if let Some(reminder) = goal_reminder.as_deref() {
-                crate::goal::place_reminder_in_chat(&mut msgs, reminder);
+                let moved = crate::goal::place_reminder_in_chat_shared_indices(&mut msgs, reminder);
+                if let Some((from, to)) = moved {
+                    if msg_keys.len() == msgs.len() && from < msg_keys.len() && to < msg_keys.len() {
+                        let key = msg_keys.remove(from);
+                        msg_keys.insert(to, key);
+                    } else {
+                        msg_keys.clear();
+                    }
+                }
             }
             let mut system_text = system.clone();
             // Local configured + attached client-MCP tools for this step:
@@ -5948,9 +6453,14 @@ impl Engine {
             // drives permission assertions and execution dispatch below.
             let (mcp_tools, mcp_content_tools) = {
                 let directory = self.directory.clone();
+                // The pre-loop preparation already ensured/awaited startup;
+                // step 0 still snapshots the refreshed catalog below.
+                let refresh = step > 0;
                 match tokio::task::spawn_blocking(move || {
-                    crate::mcp_runtime::ensure_mcp_for_location(&directory);
-                    crate::mcp_runtime::await_local_mcp_startup(&directory, crate::mcp_runtime::DEFAULT_STARTUP_GRACE);
+                    if refresh {
+                        crate::mcp_runtime::ensure_mcp_for_location(&directory);
+                        crate::mcp_runtime::await_local_mcp_startup(&directory, crate::mcp_runtime::DEFAULT_STARTUP_GRACE);
+                    }
                     (mcp_tool_routes_for_step(&directory), mcp_content_tool_defs(&directory))
                 })
                 .await
@@ -5971,7 +6481,7 @@ impl Engine {
             if let Some(session_info) = self.find_info(session_id) {
                 append_available_subagents(&self.directory, Some(&session_info), &agent, &mut tool_defs);
             }
-            if let Err(error) = apply_session_context_hook(
+            match apply_session_context_hook(
                 &sess_dir,
                 session_id,
                 &agent,
@@ -5983,7 +6493,18 @@ impl Engine {
             )
             .await
             {
-                tracing::warn!(target: "plugin_host", error = %error, "session.context plugin hook failed");
+                Ok(true) => {
+                    // The plugin rewrote the request transcript; bypass the
+                    // prefix cache for this request so no stale fragment is
+                    // reused for a changed message.
+                    msg_keys.clear();
+                    msg_cache_epoch = msg_cache_epoch.wrapping_add(1);
+                    crate::providers::config_provider::clear_session_wire_cache(session_id);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(target: "plugin_host", error = %error, "session.context plugin hook failed");
+                }
             }
             if codemode_catalog_enabled(&self.directory)
                 && let Some(catalog) = crate::codemode::catalog_instructions(
@@ -6000,9 +6521,23 @@ impl Engine {
                 }
             }
             if !system_text.is_empty() {
-                msgs.insert(0, ChatMessage::text("system", system_text));
+                let system_key = fnv1a_u64(format!("system:{session_id}").as_bytes());
+                let system_key = system_key ^ fnv1a_u64(system_text.as_bytes());
+                msgs.insert(0, Arc::new(ChatMessage::text("system", system_text)));
+                // The system prompt is prepended after transcript conversion;
+                // shift keys in lockstep; key on its content because the
+                // prompt can change between steps without replacing messages.
+                msg_keys.insert(0, system_key);
             }
-            crate::providers::filter_unsupported_media(&mut msgs, &model);
+            let before_filter = msgs.len();
+            crate::providers::filter_unsupported_media_shared(&mut msgs, &model);
+            if msgs.len() != before_filter {
+                // Defensive: keys must stay aligned with messages.
+                msg_keys.truncate(msgs.len());
+                while msg_keys.len() < msgs.len() {
+                    msg_keys.push(fnv1a_u64(format!("extra:{}", msg_keys.len()).as_bytes()));
+                }
+            }
             let started = now_ms();
             let assistant_id = gen_id("msg");
             let start_snapshot = crate::snapshot::capture(&sess_dir);
@@ -6024,7 +6559,10 @@ impl Engine {
             let mut reasoning_started = false;
             let mut started_tool_inputs: HashSet<usize> = HashSet::new();
             let mut first_token_at: Option<i64> = None;
-            let mut stream = match provider.stream_chat_owned(&model, msgs, &tool_defs, session_id, trace_headers).await {
+            let __provider_result = provider
+                .stream_chat_cached(&model, msgs, &msg_keys, msg_cache_epoch, &tool_defs, session_id, trace_headers)
+                .await;
+            let mut stream = match __provider_result {
                 Ok(s) => s,
                 Err(e) => {
                     let e = e.context(format!("provider stream failed at step {} for session {session_id}", step + 1));
@@ -6506,6 +7044,24 @@ impl Engine {
             let mut successful_calls: Vec<(String, String, Value, String)> = Vec::new();
             let mut failed_calls: Vec<(String, String, Value, Value)> = Vec::new();
             let mut cancelled_during_tools = false;
+            let permission_setup = if call_list.is_empty() {
+                None
+            } else {
+                let permission_session_info = self.find_info(session_id).unwrap_or_else(|| info.clone());
+                let permission_agent_rules = {
+                    let rules = agent_permission_rules
+                        .get_or_insert_with(|| prompt_agent_permission_rules(&self.directory, &agent))
+                        .clone();
+                    rules
+                };
+                let mut permission_base_rules = permission_agent_rules;
+                permission_base_rules.extend(crate::permission_policy::parse_ruleset(
+                    permission_session_info.get("permissions"),
+                ));
+                let permission_base_policy = crate::permission_policy::from_rules(permission_base_rules);
+                let permission_policy_docs = crate::config::policy_documents_shared(&self.directory);
+                Some((permission_session_info, permission_base_policy, permission_policy_docs))
+            };
             for call in &call_list {
                 let input = if call.input.is_object() {
                     call.input.clone()
@@ -6563,13 +7119,10 @@ impl Engine {
                     // Rust shape to upstream's per-assert `Permission.assert`
                     // calls (see the mapping table in tools.rs).
                     let plugin_permission_tool = plugin_tool_infos.iter().find(|tool| tool.id == call.name);
-                    let session_info = self.find_info(session_id).unwrap_or_else(|| info.clone());
-                    let agent_rules = agent_permission_rules
-                        .get_or_insert_with(|| prompt_agent_permission_rules(&self.directory, &agent))
-                        .clone();
-                    let mut base_rules = agent_rules;
-                    base_rules.extend(crate::permission_policy::parse_ruleset(session_info.get("permissions")));
-                    let base_policy = crate::permission_policy::from_rules(base_rules);
+                    let (permission_session_info, permission_base_policy, permission_policy_docs) =
+                        permission_setup.as_ref().expect("non-empty call list has permission setup");
+                    let session_info = permission_session_info;
+                    let base_policy = permission_base_policy;
                     let mut request_error: Option<String> = None;
                     let requests: Vec<tools::ToolPermissionRequest> =
                         if let Some((route, _)) = mcp_tools.iter().find(|(route, _)| route.mapped_name == call.name) {
@@ -6604,7 +7157,22 @@ impl Engine {
                         if permission_block.is_some() || lock_unpoisoned(&self.cancelled).contains(session_id) {
                             break;
                         }
-                        let decision = tools::decide_tool_policy(&self.directory, request);
+                                                let mut decision = tools::decide_tool_policy_with(request, |action, resource| {
+                            crate::routes_misc::policy_match_effect_in_documents(&permission_policy_docs, action, resource)
+                        });
+                        if matches!(decision, tools::ToolPolicyDecision::Allow { .. })
+                            && request.action == "shell"
+                            && request.metadata.get("reason").is_some_and(Value::is_string)
+                            && (crate::routes_misc::opaque_shell_denied_in_documents(&permission_policy_docs, "tool.use")
+                                || crate::routes_misc::opaque_shell_denied_in_documents(
+                                    &permission_policy_docs,
+                                    "experimental.tool.auto",
+                                ))
+                        {
+                            decision = tools::ToolPolicyDecision::Ask {
+                                save_denied: decision.save_denied(),
+                            };
+                        }
                         if let tools::ToolPolicyDecision::Deny { message, .. } = &decision {
                             permission_block = Some(("permission.rejected".to_string(), message.clone()));
                             break;
@@ -6623,28 +7191,30 @@ impl Engine {
                         };
                         let initial_effect = crate::permission_policy::evaluate_all(&effective_policy, &request.action, &request.resources);
                         let policy_ask = matches!(&decision, tools::ToolPolicyDecision::Ask { .. });
-                        let hook_event = serde_json::json!({
-                            "sessionID": session_id,
-                            "agent": agent,
-                            "action": request.action,
-                            "resources": request.resources,
-                            "metadata": request.metadata,
-                            "source": {"type": "tool", "messageID": assistant_id, "id": call.id},
-                            "effect": initial_effect.clone(),
-                        });
                         let mut effective_effect = initial_effect.clone();
                         let mut hook_message: Option<String> = None;
-                        match crate::plugin_host::trigger_hook_async(&sess_dir, "permission", "evaluate", &hook_event).await {
-                            Ok(updated) => {
-                                if let Some(effect) = updated.get("effect").and_then(Value::as_str) {
-                                    if matches!(effect, "allow" | "ask" | "deny") {
-                                        effective_effect = effect.to_string();
+                        if crate::plugin_host::has_active_hook_async(&sess_dir, "permission", "evaluate").await {
+                            let hook_event = serde_json::json!({
+                                "sessionID": session_id,
+                                "agent": agent,
+                                "action": request.action,
+                                "resources": request.resources,
+                                "metadata": request.metadata,
+                                "source": {"type": "tool", "messageID": assistant_id, "id": call.id},
+                                "effect": initial_effect.clone(),
+                            });
+                            match crate::plugin_host::trigger_hook_async(&sess_dir, "permission", "evaluate", &hook_event).await {
+                                Ok(updated) => {
+                                    if let Some(effect) = updated.get("effect").and_then(Value::as_str) {
+                                        if matches!(effect, "allow" | "ask" | "deny") {
+                                            effective_effect = effect.to_string();
+                                        }
                                     }
+                                    hook_message = updated.get("message").and_then(Value::as_str).map(str::to_string);
                                 }
-                                hook_message = updated.get("message").and_then(Value::as_str).map(str::to_string);
-                            }
-                            Err(error) => {
-                                tracing::warn!(target: "plugin_host", error = %error, "permission.evaluate plugin hook failed");
+                                Err(error) => {
+                                    tracing::warn!(target: "plugin_host", error = %error, "permission.evaluate plugin hook failed");
+                                }
                             }
                         }
                         // Upstream `evaluateInput` + `Unattended` (absent in
@@ -7314,22 +7884,9 @@ impl Engine {
                     failed_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), error));
                     self.emit_session_event(session_id, "session.tool.failed", data);
                 } else {
-                    let content = part["state"]["content"]
-                        .as_array()
-                        .cloned()
-                        .filter(|items| !items.is_empty())
-                        .unwrap_or_else(|| vec![serde_json::json!({"type": "text", "text": ""})]);
-                    let mut data = serde_json::json!({
-                        "sessionID": session_id,
-                        "assistantMessageID": assistant_id,
-                        "id": call.id,
-                        "content": content,
-                        "executed": false,
-                    });
-                    if let Some(metadata) = part["state"].get("metadata").filter(|value| !value.is_null()) {
-                        data["metadata"] = metadata.clone();
-                    }
-                    self.emit_session_event(session_id, "session.tool.success", data);
+                    let content = part["state"].get("content").and_then(Value::as_array);
+                    let metadata = part["state"].get("metadata").filter(|value| !value.is_null());
+                    self.emit_tool_success_event(session_id, &assistant_id, &call.id, content, metadata);
                 }
                 tool_parts.push(part);
             }
@@ -7477,13 +8034,17 @@ impl Engine {
             if call_list.is_empty() {
                 // `experimental.idle` plugin hooks run when the session would
                 // go idle with no pending input (upstream stop-hook style).
-                let background = self.idle_background_work(session_id);
-                let idle_event = serde_json::json!({
-                    "sessionID": session_id,
-                    "background": background,
-                });
-                if let Err(error) = crate::plugin_host::trigger_hook_async(&sess_dir, "session", "experimental.idle", &idle_event).await {
-                    tracing::warn!(target: "plugin_host", error = %error, "session.experimental.idle plugin hook failed");
+                if crate::plugin_host::has_active_hook_async(&sess_dir, "session", "experimental.idle").await {
+                    let background = self.idle_background_work(session_id);
+                    let idle_event = serde_json::json!({
+                        "sessionID": session_id,
+                        "background": background,
+                    });
+                    if let Err(error) =
+                        crate::plugin_host::trigger_hook_async(&sess_dir, "session", "experimental.idle", &idle_event).await
+                    {
+                        tracing::warn!(target: "plugin_host", error = %error, "session.experimental.idle plugin hook failed");
+                    }
                 }
                 if let Some(engine) = self.self_arc()
                     && crate::goal::on_idle(&engine, session_id).await
@@ -7557,13 +8118,13 @@ async fn apply_session_context_hook(
     pid: &str,
     mid: &str,
     system: &mut String,
-    messages: &mut Vec<ChatMessage>,
+    messages: &mut Vec<Arc<ChatMessage>>,
     tools: &mut Vec<ToolDef>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     // No plugin can observe or rewrite the context: skip serializing the full
     // transcript (including image payloads) into a throwaway JSON value.
-    if !crate::plugin_host::has_active_plugins_async(directory).await {
-        return Ok(());
+    if !crate::plugin_host::has_active_hook_async(directory, "session", "context").await {
+        return Ok(false);
     }
     let mut tools_map = serde_json::Map::new();
     for def in tools.iter() {
@@ -7605,6 +8166,7 @@ async fn apply_session_context_hook(
         }
         *system = joined.join("\n");
     }
+    let mut messages_changed = false;
     if let Some(updated_messages) = updated.get("messages").and_then(Value::as_array) {
         let mut parsed = Vec::with_capacity(updated_messages.len());
         let mut valid = true;
@@ -7618,7 +8180,8 @@ async fn apply_session_context_hook(
             }
         }
         if valid {
-            *messages = parsed;
+            *messages = parsed.into_iter().map(Arc::new).collect();
+            messages_changed = true;
         }
     }
     if let Some(updated_tools) = updated.get("tools").and_then(Value::as_object) {
@@ -7640,7 +8203,7 @@ async fn apply_session_context_hook(
         }
         *tools = next;
     }
-    Ok(())
+    Ok(messages_changed)
 }
 
 /// Candidate attached-server names for `directory`: registered
@@ -9009,6 +9572,25 @@ pub(crate) fn recent_text_for_message(message: &Value) -> String {
 /// Whether a message is a completed compaction marker (an upstream
 /// `running` compaction would have been dropped by import, and a
 /// `failed` one summarizes nothing, so neither starts an epoch).
+fn stored_message_cache_key(m: &Value, index: usize) -> u64 {
+    match m.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+        Some(id) => fnv1a_u64(id.as_bytes()),
+        None => {
+            let encoded = serde_json::to_vec(m).unwrap_or_default();
+            fnv1a_u64(format!("index:{index}:").as_bytes()) ^ fnv1a_u64(&encoded)
+        }
+    }
+}
+
+fn fnv1a_u64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 fn message_role(m: &Value) -> String {
     m.get("role")
         .and_then(|v| v.as_str())
@@ -9419,8 +10001,8 @@ fn codemode_provider_call_error(error: &anyhow::Error) -> crate::codemode_agents
 }
 
 fn configured_subagent_depth(directory: &str) -> i64 {
-    crate::config::load(directory)
-        .raw
+    crate::config::load_shared(directory)
+        .0
         .pointer("/experimental/subagent_depth")
         .and_then(Value::as_i64)
         .filter(|depth| *depth >= 0)
@@ -9615,7 +10197,7 @@ fn execute_subagent_tool(engine: &Engine, session_id: &str, input: &Value) -> Re
             "Subagent depth limit reached ({limit}). Increase \"experimental.subagent_depth\" to allow nested subagents."
         ));
     }
-    let agents = crate::config::discover_agents(&engine.directory);
+    let agents = crate::config::discover_agents_shared(&engine.directory);
     let agent = agents
         .iter()
         .find(|agent| agent.get("id").and_then(Value::as_str) == Some(parsed.agent.as_str()))
@@ -9756,13 +10338,15 @@ fn append_available_subagents(directory: &str, session: Option<&Value>, selected
     let Some(subagent_def) = tools.iter_mut().find(|def| def.name == "subagent") else {
         return;
     };
-    let agents = crate::config::discover_agents(directory);
+    let (raw, _model, config_sig) = crate::config::load_shared_with_sig(directory);
+    let agents = crate::config::discover_agents_shared_with_sig(directory, Arc::clone(&raw), config_sig);
     let Some(selected) = agents
         .iter()
         .find(|agent| agent.get("id").and_then(Value::as_str) == Some(selected_agent))
     else {
         return;
     };
+    let docs = crate::config::policy_documents_shared(directory);
     let mut available: Vec<(String, String)> = agents
         .iter()
         .filter_map(|agent| {
@@ -9772,7 +10356,7 @@ fn append_available_subagents(directory: &str, session: Option<&Value>, selected
             }
             if matches!(agent_permission_effect(selected, "subagent", id).as_deref(), Some("deny"))
                 || matches!(
-                    crate::routes_misc::permission_effect_for_session(session, directory, "subagent", id).as_deref(),
+                    crate::routes_misc::permission_effect_for_session_in_docs(session, &raw, &docs, "subagent", id).as_deref(),
                     Some("deny")
                 )
             {
@@ -9921,7 +10505,7 @@ async fn wait_permission_reply(
 /// `Permission.configured` (`agents.resolve(agentID ?? session.agent)`):
 /// a missing agent resolves to the blanket-deny ruleset.
 fn prompt_agent_permission_rules(directory: &str, agent: &str) -> Vec<crate::permission_policy::Rule> {
-    let agents = crate::config::discover_agents(directory);
+    let agents = crate::config::discover_agents_shared(directory);
     agents
         .iter()
         .find(|info| info.get("id").and_then(Value::as_str) == Some(agent))
@@ -10131,7 +10715,10 @@ impl Engine {
         }
         if let Some(state) = lock_unpoisoned(&self.sessions).get_mut(id) {
             state.messages = durable[..boundary].to_vec();
+            state.chat_cache.clear();
             state.messages_loaded = true;
+            state.cache_epoch = state.cache_epoch.wrapping_add(1);
+            crate::providers::config_provider::clear_session_wire_cache(id);
         }
         let committed = self.set_revert_state(id, None)?;
         // Upstream revert-commit projector clear: the pending drain marker is
