@@ -1821,7 +1821,7 @@ fn top_level_timeouts(cfg: &Value, mcp: &serde_json::Map<String, Value>) -> McpT
 }
 
 fn base_timeouts_for_dir(dir: &str) -> McpTimeouts {
-    let cfg = crate::config::base_config_for(dir);
+    let cfg = crate::config::base_config_for_shared(dir);
     let mcp = cfg.get("mcp").and_then(Value::as_object);
     mcp.map_or_else(McpTimeouts::default, |m| top_level_timeouts(&cfg, m))
 }
@@ -1982,7 +1982,7 @@ fn parse_configured_servers(cfg: &Value) -> Vec<ParsedServer> {
 }
 
 fn effective_configured_servers(dir: &str) -> Vec<ParsedServer> {
-    let cfg = crate::config::base_config_for(dir);
+    let cfg = crate::config::base_config_for_shared(dir);
     let mcp = cfg.get("mcp").and_then(Value::as_object);
     let base_timeouts = mcp.map_or_else(McpTimeouts::default, |m| top_level_timeouts(&cfg, m));
     let mut servers: BTreeMap<String, ParsedServer> = parse_configured_servers(&cfg)
@@ -2067,7 +2067,7 @@ fn raw_configured_entry(dir: &str, name: &str) -> Option<Value> {
     if let Some(value) = lock(&*OVERRIDES).get(&key).cloned() {
         return Some(value);
     }
-    let cfg = crate::config::base_config_for(dir);
+    let cfg = crate::config::base_config_for_shared(dir);
     let mcp = cfg.get("mcp").and_then(Value::as_object)?;
     let map = mcp.get("servers").and_then(Value::as_object).unwrap_or(mcp);
     map.get(name).cloned()

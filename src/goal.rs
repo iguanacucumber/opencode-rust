@@ -1158,12 +1158,7 @@ fn spawn_wake(s: &crate::AppState, session_id: &str) {
     let bus = s.bus.clone();
     let target = session_id.to_string();
     tokio::spawn(async move {
-        while engine.is_running(&target) {
-            if !engine.exists(&target) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        engine.wait_until_idle(&target).await;
         if !engine.exists(&target) {
             return;
         }

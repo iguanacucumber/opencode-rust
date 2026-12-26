@@ -673,9 +673,7 @@ fn spawn_subagent_parent_wake(engine: &std::sync::Arc<crate::session::Engine>, p
     tokio::spawn(async move {
         // A parent mid-turn cannot be woken concurrently; wait for its
         // current execution to settle, then consume the notice.
-        while engine_wake.is_running(&parent_id) {
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
+        engine_wake.wait_until_idle(&parent_id).await;
         if !engine_wake.exists(&parent_id)
             || !engine_wake
                 .list_inbox(&parent_id)

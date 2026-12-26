@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone)]
@@ -200,12 +200,17 @@ fn hash_file_meta(hash: &mut u64, path: &Path) {
 }
 
 fn env_signature() -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for (key, value) in std::env::vars_os() {
-        hash_str(&mut hash, &key.to_string_lossy());
-        hash_str(&mut hash, &value.to_string_lossy());
-    }
-    hash
+    // `#![forbid(unsafe_code)]` plus edition 2024 rules out in-process
+    // `set_var`; env is immutable for this process, so hash it once.
+    static ENV_SIGNATURE: OnceLock<u64> = OnceLock::new();
+    *ENV_SIGNATURE.get_or_init(|| {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for (key, value) in std::env::vars_os() {
+            hash_str(&mut hash, &key.to_string_lossy());
+            hash_str(&mut hash, &value.to_string_lossy());
+        }
+        hash
+    })
 }
 
 fn chain_files_signature(chain: &[PathBuf], include_env: bool) -> u64 {
@@ -6137,8 +6142,8 @@ fn console_workspace_id_in_dir(directory: &str, global_dir: &Path) -> Option<Str
     if !Path::new(directory).is_absolute() {
         return None;
     }
-    console_workspace_id_in(&base_config_for(directory))
-        .or_else(|| console_workspace_id_in(&base_config_for(&global_dir.display().to_string())))
+    console_workspace_id_in(&base_config_for_shared(directory))
+        .or_else(|| console_workspace_id_in(&base_config_for_shared(&global_dir.display().to_string())))
 }
 
 /// Console workspace id from `directory`'s merged raw config (anchored
@@ -6602,10 +6607,10 @@ fn artifacts_enabled_in(directory: &str, global_dir: &Path) -> bool {
     if !Path::new(directory).is_absolute() {
         return false;
     }
-    if let Some(v) = artifacts_value(&base_config_for(directory)) {
+    if let Some(v) = artifacts_value(&base_config_for_shared(directory)) {
         return v;
     }
-    artifacts_value(&base_config_for(&global_dir.display().to_string())).unwrap_or(false)
+    artifacts_value(&base_config_for_shared(&global_dir.display().to_string())).unwrap_or(false)
 }
 
 /// Whether artifacts are enabled for `directory`: `true` iff its merged

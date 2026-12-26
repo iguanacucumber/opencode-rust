@@ -46,7 +46,7 @@ impl Truncated {
 
 /// Configured `tool_output` limits from the merged config for `directory`.
 pub fn limits_for(directory: &str) -> Limits {
-    let cfg = crate::config::base_config_for(directory);
+    let cfg = crate::config::base_config_for_shared(directory);
     let section = cfg.get("tool_output");
     let get = |key: &str| {
         section

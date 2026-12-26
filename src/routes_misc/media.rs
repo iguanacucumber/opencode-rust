@@ -179,7 +179,7 @@ pub(crate) async fn generate_text_handler(
                 .into_response();
             }
             Some("config_model") => {
-                let base = crate::config::base_config_for(&s.directory);
+                let base = crate::config::base_config_for_shared(&s.directory);
                 let payload = match base.get("model").and_then(Value::as_str).and_then(|value| value.split_once('/')) {
                     Some((provider_id, model_id)) => json!({
                         "model": {"providerID": provider_id, "model": model_id}
@@ -200,7 +200,7 @@ pub(crate) async fn generate_text_handler(
             Err(resp) => return resp.into_response(),
         },
         _ => {
-            let base_config = crate::config::base_config_for(&s.directory);
+            let base_config = crate::config::base_config_for_shared(&s.directory);
             let (dp, dm) = match crate::providers::generate_request_model(&base_config, &parsed) {
                 Ok(v) => v,
                 Err(_) => s.engine.default_model(),

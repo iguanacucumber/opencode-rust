@@ -875,6 +875,11 @@ fn session_upsert_on(conn: &Connection, s: &Value) -> rusqlite::Result<usize> {
 }
 
 fn message_insert_on(conn: &Connection, session_id: &str, msg: &Value) -> rusqlite::Result<usize> {
+    let data_json = msg.to_string();
+    message_insert_json_on(conn, session_id, msg, &data_json)
+}
+
+fn message_insert_json_on(conn: &Connection, session_id: &str, msg: &Value, data_json: &str) -> rusqlite::Result<usize> {
     let created = msg.pointer("/time/created").and_then(|v| v.as_i64()).unwrap_or(0);
     // `seq` is persisted when the JSON carries it (values round-tripped
     // from the compat view); otherwise the engine assigns it here:
@@ -889,7 +894,6 @@ fn message_insert_on(conn: &Connection, session_id: &str, msg: &Value) -> rusqli
     // `time_created` when the JSON carries no `time.updated`.
     let seq = msg.get("seq").and_then(|v| v.as_i64());
     let updated = msg.pointer("/time/updated").and_then(|v| v.as_i64()).unwrap_or(created);
-    let data_json = msg.to_string();
     let mut stmt = conn.prepare_cached(
         "INSERT OR REPLACE INTO messages(id,session_id,data_json,time_created,seq,time_updated) \
          VALUES(?1,?2,?3,?4,COALESCE(?5,(SELECT COALESCE(MAX(COALESCE(seq,rowid)),0)+1 FROM messages WHERE session_id=?2)),?6)",
@@ -2742,8 +2746,9 @@ impl Db {
     }
 
     pub fn insert_message(&self, session_id: &str, msg: &Value) -> anyhow::Result<()> {
+        let data_json = msg.to_string();
         let c = self.conn.lock().unwrap();
-        message_insert_on(&c, session_id, msg)?;
+        message_insert_json_on(&c, session_id, msg, &data_json)?;
         Ok(())
     }
 
@@ -3362,6 +3367,7 @@ impl Db {
             .or_else(|| data.get("time_created").and_then(|v| v.as_i64()))
             .unwrap_or_else(now_ms);
         let durable = crate::types::durable_event_version(ty).is_some();
+        let data_json = data.to_string();
         let (aggregate_id, aggregate_seq) = if durable {
             let aggregate = crate::types::durable_aggregate_id(ty, session_id, data);
             let aggregate_seq = self.next_durable_seq(&aggregate)?;
@@ -3376,7 +3382,7 @@ impl Db {
                 seq,
                 session_id: session_id.map(str::to_owned),
                 ty: ty.to_owned(),
-                data_json: data.to_string(),
+                data_json,
                 created,
                 aggregate_id,
                 aggregate_seq,

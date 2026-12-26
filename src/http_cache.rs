@@ -75,7 +75,7 @@ fn strip_weak(tag: &str) -> &str {
 
 /// RFC 9110 weak If-None-Match comparison matching upstream's strict list
 /// parser (an invalid member makes the whole header a miss).
-fn matches_if_none_match(header: Option<&str>, etag: &str) -> bool {
+pub(crate) fn matches_if_none_match(header: Option<&str>, etag: &str) -> bool {
     let Some(raw) = header else {
         return false;
     };
@@ -222,6 +222,13 @@ fn compressible_content_type(value: &str) -> bool {
         || media == "image/svg+xml"
 }
 
+/// Weak SHA-256 ETag matching the middleware's buffered-JSON format.
+pub(crate) fn weak_etag(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+    format!("W/\"{encoded}\"")
+}
+
 fn gzip_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
     encoder.write_all(bytes).ok()?;
@@ -276,22 +283,19 @@ fn gzip_event_stream(body: Body) -> Body {
 /// `etagMiddleware` + buffered response compression.
 pub async fn cache_compression_middleware(req: Request, next: Next) -> Response {
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    let accept_gzip = accepts_explicit_gzip(req.headers().get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()));
-    let if_none_match = req
-        .headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let raw_origin_form = req.uri().to_string().starts_with('/');
-    let raw_path = req.uri().path().to_string();
+    let accept_encoding = req.headers().get(header::ACCEPT_ENCODING).cloned();
+    let if_none_match_header = req.headers().get(header::IF_NONE_MATCH).cloned();
+    let path = req.uri().path();
+    let raw_origin_form = req.uri().scheme().is_none() && req.uri().authority().is_none() && path.starts_with('/');
+    let is_event_path = path == "/api/event";
+    let cacheable = cacheable_path(path);
     let is_head = method == Method::HEAD;
     let mut req = req;
     // Axum's `get()` method router answers HEAD by stripping the GET body
     // before outer middleware runs, which would hash an empty body into a
     // different ETag. Re-run the GET handler for allowlisted cacheable
     // HEADs and strip the body again after validators/compression.
-    if is_head && raw_origin_form && cacheable_path(&raw_path) {
+    if is_head && raw_origin_form && cacheable {
         *req.method_mut() = Method::GET;
     }
 
@@ -299,7 +303,7 @@ pub async fn cache_compression_middleware(req: Request, next: Next) -> Response 
 
     // `/api/event`: add Vary: Accept-Encoding always; gzip explicitly with
     // per-frame sync flush when the client asks for gzip by name.
-    if method == Method::GET && raw_origin_form && raw_path == "/api/event" {
+    if method == Method::GET && raw_origin_form && is_event_path {
         let is_sse = resp
             .headers()
             .get(header::CONTENT_TYPE)
@@ -307,6 +311,7 @@ pub async fn cache_compression_middleware(req: Request, next: Next) -> Response 
             .is_some_and(is_event_stream);
         if resp.status() == StatusCode::OK && is_sse {
             set_vary(resp.headers_mut(), &["Accept-Encoding"]);
+            let accept_gzip = accepts_explicit_gzip(accept_encoding.as_ref().and_then(|v| v.to_str().ok()));
             if accept_gzip && !resp.headers().contains_key(header::CONTENT_ENCODING) {
                 let body = std::mem::replace(resp.body_mut(), Body::empty());
                 *resp.body_mut() = gzip_event_stream(body);
@@ -322,7 +327,7 @@ pub async fn cache_compression_middleware(req: Request, next: Next) -> Response 
     // Weak ETag + conditional 304 for buffered JSON catalog responses <= 2 MiB.
     let etag_allowed = matches!(method, Method::GET | Method::HEAD)
         && raw_origin_form
-        && cacheable_path(&raw_path)
+        && cacheable
         && resp.status() == StatusCode::OK
         && !resp.headers().contains_key(header::ETAG)
         && !resp.headers().contains_key(header::CONTENT_ENCODING)
@@ -344,9 +349,7 @@ pub async fn cache_compression_middleware(req: Request, next: Next) -> Response 
         let body = std::mem::replace(resp.body_mut(), Body::empty());
         match axum::body::to_bytes(body, MAX_ETAG_BYTES + 1).await {
             Ok(bytes) if bytes.len() <= MAX_ETAG_BYTES => {
-                let digest = Sha256::digest(&bytes);
-                let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
-                let etag = format!("W/\"{encoded}\"");
+                let etag = weak_etag(&bytes);
                 let cache_control_was_set = resp.headers().contains_key(header::CACHE_CONTROL);
                 let headers = resp.headers_mut();
                 headers.insert(header::ETAG, HeaderValue::from_str(&etag).expect("etag ascii"));
@@ -354,7 +357,8 @@ pub async fn cache_compression_middleware(req: Request, next: Next) -> Response 
                     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
                 }
                 set_vary(headers, &["Accept-Encoding", "Authorization", "X-OpenCode-Directory"]);
-                if matches_if_none_match(if_none_match.as_deref(), &etag) {
+                let if_none_match = if_none_match_header.as_ref().and_then(|v| v.to_str().ok());
+                if matches_if_none_match(if_none_match, &etag) {
                     *resp.status_mut() = StatusCode::NOT_MODIFIED;
                     *resp.body_mut() = Body::empty();
                     resp.headers_mut().remove(header::CONTENT_TYPE);
@@ -374,8 +378,7 @@ pub async fn cache_compression_middleware(req: Request, next: Next) -> Response 
 
     // Buffered gzip compression (upstream `HttpMiddleware.compression()`):
     // ETag already hashed the uncompressed body; 304 has returned above.
-    let can_compress = accept_gzip
-        && resp.status() == StatusCode::OK
+    let can_compress = resp.status() == StatusCode::OK
         && !resp.headers().contains_key(header::CONTENT_ENCODING)
         && !no_transform(resp.headers())
         && resp.body().size_hint().exact().is_some()
@@ -383,7 +386,8 @@ pub async fn cache_compression_middleware(req: Request, next: Next) -> Response 
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(compressible_content_type);
+            .is_some_and(compressible_content_type)
+        && accepts_explicit_gzip(accept_encoding.as_ref().and_then(|v| v.to_str().ok()));
     if can_compress {
         let body = std::mem::replace(resp.body_mut(), Body::empty());
         match axum::body::to_bytes(body, usize::MAX).await {

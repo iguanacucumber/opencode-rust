@@ -258,18 +258,52 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+struct UrandomSource {
+    file: Option<std::fs::File>,
+    buf: [u8; 1024],
+    pos: usize,
+    len: usize,
+}
+
 /// Fill `buf` from one process-wide `/dev/urandom` handle. Returns false
 /// when the device cannot be opened/read (callers keep their fallback).
+/// The handle is drained through an in-memory buffer so ID generation does
+/// not pay a mutex acquisition + syscall for every 14–16 byte suffix.
 pub(crate) fn read_urandom(buf: &mut [u8]) -> bool {
     use std::io::Read as _;
     use std::sync::Mutex;
-    static URANDOM: std::sync::OnceLock<Mutex<Option<std::fs::File>>> = std::sync::OnceLock::new();
-    let handle = URANDOM.get_or_init(|| Mutex::new(std::fs::File::open("/dev/urandom").ok()));
+    static URANDOM: std::sync::OnceLock<Mutex<UrandomSource>> = std::sync::OnceLock::new();
+    let handle = URANDOM.get_or_init(|| {
+        Mutex::new(UrandomSource {
+            file: std::fs::File::open("/dev/urandom").ok(),
+            buf: [0u8; 1024],
+            pos: 0,
+            len: 0,
+        })
+    });
     let mut guard = handle.lock().unwrap_or_else(|err| err.into_inner());
-    match guard.as_mut() {
-        Some(file) => file.read_exact(buf).is_ok(),
-        None => false,
+    let state = &mut *guard;
+    let Some(file) = state.file.as_mut() else {
+        return false;
+    };
+    let capacity = state.buf.len();
+    if buf.len() > capacity {
+        return file.read_exact(buf).is_ok();
     }
+    if state.len - state.pos < buf.len() {
+        if file.read_exact(&mut state.buf).is_err() {
+            state.pos = 0;
+            state.len = 0;
+            return false;
+        }
+        state.pos = 0;
+        state.len = capacity;
+    }
+    let pos = state.pos;
+    let end = pos + buf.len();
+    buf.copy_from_slice(&state.buf[pos..end]);
+    state.pos = end;
+    true
 }
 
 /// Upstream `packages/schema/src/identifier.ts`: 12 lowercase hex timestamp/counter chars + 14 charset chars.

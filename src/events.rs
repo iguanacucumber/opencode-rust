@@ -20,7 +20,7 @@
 
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
@@ -502,6 +502,9 @@ struct FilteredEntry {
 struct FilteredRegistry {
     subs: Mutex<HashMap<u64, FilteredEntry>>,
     next_id: AtomicU64,
+    /// Number of live entries, mirrored outside the mutex so zero-subscriber
+    /// publishes skip locking and snapshot allocation.
+    live: AtomicUsize,
     /// Lazy encodes performed (one per publish with >=1 matching sub).
     encode_count: AtomicU64,
     /// One-shot encoding-failure arm (test seam): the next matching
@@ -514,6 +517,7 @@ impl FilteredRegistry {
         Self {
             subs: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
+            live: AtomicUsize::new(0),
             encode_count: AtomicU64::new(0),
             fail_next_encoding: AtomicBool::new(false),
         }
@@ -535,22 +539,35 @@ impl FilteredRegistry {
             tx,
             lagged: Arc::clone(&lagged),
         };
-        self.lock().insert(id, entry);
+        let mut subs = self.lock();
+        subs.insert(id, entry);
+        self.live.store(subs.len(), Ordering::Release);
         (id, rx, lagged)
     }
 
     fn remove(&self, id: u64) {
-        self.lock().remove(&id);
+        let mut subs = self.lock();
+        subs.remove(&id);
+        self.live.store(subs.len(), Ordering::Release);
+    }
+
+    fn clear(&self) {
+        let mut subs = self.lock();
+        subs.clear();
+        self.live.store(0, Ordering::Release);
     }
 
     fn count(&self) -> usize {
-        self.lock().len()
+        self.live.load(Ordering::Relaxed)
     }
 
     /// Snapshot of live entries (cloned senders/filters) so publish
     /// can fan out without holding the lock while sharing the
     /// once-encoded frame.
     fn snapshot(&self) -> Vec<(u64, Option<Arc<HashSet<String>>>, mpsc::Sender<Arc<str>>, Arc<AtomicBool>)> {
+        if self.live.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
         self.lock()
             .iter()
             .map(|(id, e)| (*id, e.types.clone(), e.tx.clone(), Arc::clone(&e.lagged)))
@@ -839,11 +856,14 @@ impl EventBus {
     /// With no matching subscriber — none registered, non-public,
     /// or all filtered out — nothing is encoded.
     fn fanout_filtered(&self, event: &Value) -> bool {
-        let snapshot = self.filtered.snapshot();
-        if snapshot.is_empty() {
+        if self.filtered.live.load(Ordering::Acquire) == 0 {
             return false;
         }
         if !is_public_event(event) {
+            return false;
+        }
+        let snapshot = self.filtered.snapshot();
+        if snapshot.is_empty() {
             return false;
         }
         let ty = event.get("type").and_then(Value::as_str);
@@ -856,7 +876,7 @@ impl EventBus {
                 for (_, _, _, lagged) in &snapshot {
                     lagged.store(true, Ordering::SeqCst);
                 }
-                self.filtered.lock().clear();
+                self.filtered.clear();
                 return false;
             }
         }

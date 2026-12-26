@@ -165,7 +165,7 @@ fn worktree_for(directory: &str) -> Option<PathBuf> {
 }
 
 fn snapshots_configured(directory: &str) -> bool {
-    let raw = crate::config::base_config_for(directory);
+    let raw = crate::config::base_config_for_shared(directory);
     if let Some(value) = raw.get("snapshots").and_then(serde_json::Value::as_bool) {
         return value;
     }
