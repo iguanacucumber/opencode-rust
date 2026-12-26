@@ -14,15 +14,12 @@
 
 Requires Rust 1.91+ and a C toolchain. Tested on Linux.
 
-Build and install as `opencode`:
+Build the server:
 
 ```sh
 cargo build --release
-mkdir -p ~/.local/bin
-install -m 755 target/release/opencode-rust ~/.local/bin/opencode
+./target/release/opencode-rust
 ```
-
-The install overwrites an existing `~/.local/bin/opencode`. Make sure `~/.local/bin` is on your `PATH`.
 
 Start the server:
 
