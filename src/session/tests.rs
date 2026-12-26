@@ -1913,9 +1913,12 @@ fn tool_media_externalizes_migrates_and_forks_refs() {
     assert_eq!(stored[0]["content"][0]["state"]["content"][1]["uri"], serde_json::json!(ref_uri));
     assert_eq!(engine.db.get_blob(&hash).unwrap(), Some((png.to_vec(), "image/png".to_string())));
     assert!(
-        engine.db.refs_for_blob(&hash).unwrap().iter().any(|r| {
-            r["sessionID"] == serde_json::json!(sid) && r["messageID"] == serde_json::json!("msg_tool_media")
-        })
+        engine
+            .db
+            .refs_for_blob(&hash)
+            .unwrap()
+            .iter()
+            .any(|r| { r["sessionID"] == serde_json::json!(sid) && r["messageID"] == serde_json::json!("msg_tool_media") })
     );
     let chat = engine.to_chat(&sid);
     let tool = chat.iter().find(|m| m.role == "tool").expect("tool message");
@@ -1946,9 +1949,14 @@ fn tool_media_externalizes_migrates_and_forks_refs() {
     assert!(engine.hydrate_session(legacy_id));
     let migrated = engine.db.list_messages(legacy_id).unwrap();
     assert_eq!(migrated[0]["content"][0]["state"]["content"][1]["uri"], serde_json::json!(ref_uri));
-    assert!(engine.db.refs_for_blob(&hash).unwrap().iter().any(|r| {
-        r["sessionID"] == serde_json::json!(legacy_id) && r["messageID"] == serde_json::json!("msg_legacy_media")
-    }));
+    assert!(
+        engine
+            .db
+            .refs_for_blob(&hash)
+            .unwrap()
+            .iter()
+            .any(|r| { r["sessionID"] == serde_json::json!(legacy_id) && r["messageID"] == serde_json::json!("msg_legacy_media") })
+    );
 
     // Forking the externalized session records refs for the copied message id.
     let fork = engine.fork_session_before(&sid, None).expect("fork");
@@ -1961,9 +1969,12 @@ fn tool_media_externalizes_migrates_and_forks_refs() {
         .expect("fork copied assistant message")
         .to_string();
     assert!(
-        engine.db.refs_for_blob(&hash).unwrap().iter().any(|r| {
-            r["sessionID"] == serde_json::json!(fork_id) && r["messageID"] == serde_json::json!(fork_message_id)
-        }),
+        engine
+            .db
+            .refs_for_blob(&hash)
+            .unwrap()
+            .iter()
+            .any(|r| { r["sessionID"] == serde_json::json!(fork_id) && r["messageID"] == serde_json::json!(fork_message_id) }),
         "fork copy must record its own blob ref: {:?}",
         engine.db.refs_for_blob(&hash).unwrap()
     );
@@ -3172,12 +3183,7 @@ async fn codemode_repl_persists_across_restart_scopes_inputs_and_resets_on_mode_
             infos: Vec::new(),
             models: std::sync::RwLock::new(vec![model.clone()]),
         });
-        let engine = Arc::new(Engine::new(
-            registry,
-            EventBus::new(),
-            db,
-            root.display().to_string(),
-        ));
+        let engine = Arc::new(Engine::new(registry, EventBus::new(), db, root.display().to_string()));
         engine.attach_runtime(&engine, Arc::new(crate::job::JobStore::new()));
         engine
     };
@@ -3205,10 +3211,7 @@ async fn codemode_repl_persists_across_restart_scopes_inputs_and_resets_on_mode_
         .unwrap();
     let id = info["id"].as_str().unwrap().to_string();
     engine.run_prompt(&id, "one".to_string()).await.expect("prompt one");
-    assert_eq!(
-        last_execute_value(&engine, &id),
-        serde_json::json!({"x": "hello", "f": "hello!"})
-    );
+    assert_eq!(last_execute_value(&engine, &id), serde_json::json!({"x": "hello", "f": "hello!"}));
     engine.run_prompt(&id, "two".to_string()).await.expect("prompt two");
     assert_eq!(
         last_execute_value(&engine, &id),
@@ -3235,10 +3238,7 @@ async fn codemode_repl_persists_across_restart_scopes_inputs_and_resets_on_mode_
     )
     .unwrap();
     engine.run_prompt(&id, "four".to_string()).await.expect("prompt four");
-    assert_eq!(
-        last_execute_value(&engine, &id),
-        serde_json::json!(["undefined", "undefined"])
-    );
+    assert_eq!(last_execute_value(&engine, &id), serde_json::json!(["undefined", "undefined"]));
     assert!(
         engine.messages(&id).iter().any(|message| {
             message.get("type").and_then(Value::as_str) == Some("synthetic")

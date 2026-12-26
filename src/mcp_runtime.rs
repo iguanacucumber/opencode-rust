@@ -259,6 +259,9 @@ fn persist_refreshed_mcp_credential(
     if !value.get("metadata").is_some_and(Value::is_object) {
         value["metadata"] = json!({});
     }
+    if let Some(metadata) = value.get_mut("metadata").and_then(Value::as_object_mut) {
+        metadata.remove("rejected");
+    }
     if let (Some(metadata), Some(extra)) = (
         value.get_mut("metadata").and_then(Value::as_object_mut),
         tokens.metadata.as_object(),
@@ -276,37 +279,30 @@ fn persist_refreshed_mcp_credential(
     Some(tokens.access.clone())
 }
 
-fn remove_mcp_credential(credential_id: &str) {
+/// Invalidate a refused refresh in place: keep the row selected so no other
+/// saved account takes over, but drop its tokens until a new sign-in replaces it.
+fn invalidate_mcp_credential(credential_id: &str, integration_id: &str, original_value: &Value) {
     let Some(db) = MCP_CREDENTIAL_DB.get() else {
         return;
     };
-    let before = db.get_credential(credential_id).ok().flatten();
-    match db.delete_credential(credential_id) {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(error) => {
-            tracing::warn!("failed to remove rejected MCP OAuth credential {credential_id}: {error:#}");
-            return;
-        }
+    let mut value = original_value.clone();
+    value["access"] = Value::String(String::new());
+    value["refresh"] = Value::String(String::new());
+    value["expires"] = json!(0);
+    if !value.get("metadata").is_some_and(Value::is_object) {
+        value["metadata"] = json!({});
+    }
+    if let Some(metadata) = value.get_mut("metadata").and_then(Value::as_object_mut) {
+        metadata.insert("rejected".to_owned(), Value::Bool(true));
+    }
+    if let Err(error) = db.update_credential_fields(credential_id, None, Some(&value)) {
+        tracing::warn!("failed to invalidate rejected MCP OAuth credential {credential_id}: {error:#}");
     }
     if let Ok(entries) = db.list_credentials() {
         crate::providers::apply_active_credentials(&entries);
     }
-    let Some(entry) = before else {
-        return;
-    };
-    let integration_id = entry.get("integrationID").and_then(Value::as_str).unwrap_or_default();
-    if integration_id.is_empty() {
-        return;
-    }
-    publish_credential_event("credential.updated", integration_id, Some(credential_id));
-    if entry.get("active").and_then(Value::as_bool) == Some(true) {
-        let replacement = db
-            .active_credential(integration_id)
-            .ok()
-            .flatten()
-            .and_then(|value| value.get("id").and_then(Value::as_str).map(str::to_owned));
-        publish_credential_event("credential.switched", integration_id, replacement.as_deref());
+    if !integration_id.is_empty() {
+        publish_credential_event("credential.updated", integration_id, Some(credential_id));
     }
 }
 
@@ -349,7 +345,7 @@ async fn resolve_mcp_oauth_token(server_name: &str, config: &RemoteServerConfig,
         Ok(tokens) => persist_refreshed_mcp_credential(credential_id, value, &tokens),
         Err(crate::oauth_flow::RefreshCredentialError::NoClient) => {
             if force_refresh {
-                remove_mcp_credential(credential_id);
+                invalidate_mcp_credential(credential_id, &integration_id, value);
                 None
             } else {
                 access
@@ -357,7 +353,7 @@ async fn resolve_mcp_oauth_token(server_name: &str, config: &RemoteServerConfig,
         }
         Err(crate::oauth_flow::RefreshCredentialError::Revoked) => {
             if force_refresh {
-                remove_mcp_credential(credential_id);
+                invalidate_mcp_credential(credential_id, &integration_id, value);
                 None
             } else {
                 access

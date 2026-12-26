@@ -1235,12 +1235,27 @@ fn redact(detail: &str, secrets: &[&str]) -> String {
 }
 
 fn oauth_error_field(value: &Value) -> Option<String> {
-    let error = value.get("error")?;
-    let detail = error
-        .as_str()
-        .or_else(|| error.get("message").and_then(Value::as_str))
-        .or_else(|| error.get("code").and_then(Value::as_str))?;
-    let detail = truncate_detail(detail);
+    if let Some(error) = value.get("error") {
+        let detail = error
+            .as_str()
+            .or_else(|| error.get("message").and_then(Value::as_str))
+            .or_else(|| error.get("code").and_then(Value::as_str))?;
+        let detail = truncate_detail(detail);
+        return (!detail.is_empty()).then_some(detail);
+    }
+    // Some authorization servers (awork) name the OAuth error in `code` instead of `error`:
+    // `{code, description}`. Accept it so a rejected refresh still signs out.
+    let code = value.get("code").and_then(Value::as_str).filter(|code| !code.is_empty())?;
+    let description = value
+        .get("description")
+        .or_else(|| value.get("error_description"))
+        .and_then(Value::as_str)
+        .filter(|description| !description.is_empty());
+    let detail = match description {
+        Some(description) => format!("{code}: {description}"),
+        None => code.to_owned(),
+    };
+    let detail = truncate_detail(&detail);
     (!detail.is_empty()).then_some(detail)
 }
 
@@ -1628,7 +1643,19 @@ pub(crate) async fn refresh_mcp_credential(
     provider.refresh_url = token_url.to_owned();
     let secrets = [refresh, provider.client_secret.as_deref().unwrap_or("")];
     let form = build_refresh_form(&provider, refresh);
-    match post_token_form(&client, &provider, token_url, form, Some(refresh), &secrets).await {
+    let result = post_token_form(&client, &provider, token_url, form, Some(refresh), &secrets).await;
+    // Some authorization servers (Microsoft Entra ID) refuse a refresh that names no scope, and others
+    // (Samokat) one that names any. Retry once without scope when the server explicitly refuses it.
+    let result = match result {
+        Err(error) if !provider.scope.is_empty() && error.to_ascii_lowercase().contains("invalid_scope") => {
+            let mut unscoped = provider.clone();
+            unscoped.scope.clear();
+            let form = build_refresh_form(&unscoped, refresh);
+            post_token_form(&client, &unscoped, token_url, form, Some(refresh), &secrets).await
+        }
+        other => other,
+    };
+    match result {
         Ok(mut tokens) => {
             if !tokens.metadata.is_object() {
                 tokens.metadata = serde_json::json!({});
@@ -1929,6 +1956,15 @@ mod tests {
         assert_eq!(ms.expires, 1_700_000_000_000);
         let secs = normalize_token_response(&json!({"access_token": "a", "expires_at": 1_700_000_000i64}), None, &[], 1).unwrap();
         assert_eq!(secs.expires, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn oauth_error_from_text_accepts_misnamed_code_shape_and_redacts() {
+        let detail =
+            oauth_error_from_text(r#"{"code":"invalid_grant","description":"echo refresh-secret"}"#).expect("misnamed code recognized");
+        assert!(detail.contains("invalid_grant"), "detail: {detail}");
+        assert_eq!(redact(&detail, &["refresh-secret"]), detail.replace("refresh-secret", "[redacted]"));
+        assert!(!redact(&detail, &["refresh-secret"]).contains("refresh-secret"));
     }
 
     #[test]

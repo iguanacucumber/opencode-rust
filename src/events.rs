@@ -101,7 +101,7 @@ pub fn try_serialize(v: &Value) -> String {
 /// Parse the `types` filter from `GET /api/event` query pairs.
 ///
 /// Upstream's query schema (`packages/protocol/src/groups/event.ts`)
-/// is `types?: ArrayEnsure<Union<105 event-type literals, rpc.*>>`:
+/// is `types?: ArrayEnsure<Union<104 event-type literals, rpc.*>>`:
 /// the parameter is `types` (plural — a singular `type=` is ignored),
 /// a single value means a one-element filter, and repeated parameters
 /// (`?types=a&types=b`) collect in order. Comma-separated values
@@ -181,7 +181,7 @@ pub fn validate_event_type_values(types: &[String]) -> Result<(), String> {
 }
 
 /// Event types a `GET /api/event` subscriber may request via `?types=`:
-/// the 105 `ServerDefinitions` literals of upstream's query schema
+/// the 104 `ServerDefinitions` literals of upstream's query schema
 /// (`packages/protocol/src/groups/event.ts`, snapshot enum in
 /// `docs/spec/openapi.json` `paths./api/event.parameters[0]`), plus the
 /// `rpc.*` pattern alternative handled by [`is_subscribe_event_type`].
@@ -282,7 +282,6 @@ pub const SUBSCRIBE_EVENT_TYPES: &[&str] = &[
     "session.asset.added",
     "session.asset.updated",
     "session.asset.removed",
-    "env_secret.updated",
     "session.status",
     "session.idle",
     "tui.prompt.append",
@@ -297,7 +296,7 @@ pub const SUBSCRIBE_EVENT_TYPES: &[&str] = &[
     "experimental.mcp.event",
 ];
 
-/// Whether `ty` is a valid `?types=` value upstream: one of the 105
+/// Whether `ty` is a valid `?types=` value upstream: one of the 104
 /// [`SUBSCRIBE_EVENT_TYPES`] literals, or matching the query schema's
 /// `rpc.*` alternative (pattern `^rpc\.[\s\S]*?$` — any suffix,
 /// including empty). Exact and case-sensitive, like the schema.
@@ -308,7 +307,7 @@ pub fn is_subscribe_event_type(ty: &str) -> bool {
 
 /// Schema-level validation of parsed `?types=` values, mirroring
 /// upstream's Effect query decode (`protocol/src/groups/event.ts`
-/// `query()` schema): a value outside the 105 literals + `rpc.*`
+/// `query()` schema): a value outside the 104 literals + `rpc.*`
 /// fails request decoding with a `400` before the handler subscribes.
 /// The handler maps the `Err` message to its `400 InvalidRequestError`
 /// body. Complements (does not replace) the structural hygiene of
@@ -459,84 +458,15 @@ pub fn stream_id() -> String {
     out
 }
 
-/// `(last_timestamp_ms, counter)` behind [`event_id`]; see there.
-static EVENT_ID_STATE: Mutex<(u64, u64)> = Mutex::new((0, 0));
-
-/// 14-char random suffix alphabet of upstream's `ascending()`
-/// (`packages/schema/src/identifier.ts`): digits, upper-case, lower-case.
-const EVENT_ID_ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-
-/// Random 14-char suffix for [`event_id`], upstream-style: one random
-/// byte per character, mapped with `byte % 62` (`crypto.getRandomValues`
-/// upstream; `/dev/urandom` here, splitmix64 fallback like [`stream_id`]).
-fn event_id_random_suffix() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static STATE: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
-    let state = STATE.get_or_init(|| {
-        let mut bytes = [0u8; 8];
-        let mut seed = if crate::types::read_urandom(&mut bytes) {
-            u64::from_le_bytes(bytes)
-        } else {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0)
-                ^ u64::from(std::process::id()).rotate_left(32)
-        };
-        if seed == 0 {
-            seed = 0x9e37_79b9_7f4a_7c15;
-        }
-        AtomicU64::new(seed)
-    });
-    let counter = state.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
-    let mut value = counter;
-    let mut bytes = [0u8; 14];
-    for chunk in bytes.chunks_mut(8) {
-        value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = value;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
-    }
-    bytes.iter().map(|b| EVENT_ID_ALPHABET[usize::from(b % 62)] as char).collect()
-}
-
-/// Fresh `Event.ID`, upstream's ascending format
-/// (`packages/schema/src/identifier.ts` `ascending()`, used by
-/// `Event.ID.create` in `packages/schema/src/event.ts`):
-/// `evt_` + 12 lowercase hex digits + 14 alphanumeric chars (26 chars
-/// after the prefix). The hex is the low 48 bits of
-/// `timestamp_ms * 0x1000 + counter`, where the counter resets to 1 when
-/// the millisecond advances and increments within a millisecond — so
-/// IDs are strictly lexicographically increasing in creation order
-/// (modulo upstream's own 48-bit wrap, replicated verbatim). One
-/// deliberate deviation: on a backwards clock step the last timestamp
-/// is kept (counter keeps incrementing) instead of upstream's reset,
-/// preserving monotonicity across NTP adjustments.
-/// Monotonic envelope id, shared with space-store frames so the SSE
-/// merge in `event_stream` can order bus vs space events by
-/// generation sequence (fixed-width ts+counter prefix).
+/// Upstream `ascending()` (identifier.ts): `evt_` + 12 hex timestamp/counter
+/// + 14 random base62 chars, shared process-wide with every other ascending id
+/// through [`crate::types::ascending_id`].
 pub(crate) fn next_event_id() -> String {
-    event_id()
+    format!("evt_{}", crate::types::ascending_id())
 }
 
 fn event_id() -> String {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0);
-    let value = {
-        let mut state = EVENT_ID_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if now_ms > state.0 {
-            state.0 = now_ms;
-            state.1 = 1;
-        } else {
-            state.1 += 1;
-        }
-        state.0.wrapping_mul(0x1000).wrapping_add(state.1)
-    };
-    format!("evt_{:012x}{}", value & 0xFFFF_FFFF_FFFF, event_id_random_suffix())
+    next_event_id()
 }
 
 /// Milliseconds since the Unix epoch, as a JSON number (`created`).
@@ -1846,8 +1776,8 @@ mod tests {
 
     #[test]
     fn subscribe_event_types_schema_validation() {
-        // The 105-literal snapshot pick: one entry per prefix family.
-        assert_eq!(SUBSCRIBE_EVENT_TYPES.len(), 105);
+        // The 104-literal snapshot pick: one entry per prefix family.
+        assert_eq!(SUBSCRIBE_EVENT_TYPES.len(), 104);
         for ty in [
             "location.shutdown",
             "credential.switched",

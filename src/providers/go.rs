@@ -495,6 +495,7 @@ pub fn build_anthropic_body(model: &ModelInfo, messages: &[ChatMessage], tools: 
             .collect();
         body.insert("tools".to_owned(), Value::Array(tools));
     }
+    crate::providers::apply_anthropic_thinking_default(model, &mut body);
     Ok(Value::Object(body))
 }
 
@@ -1289,7 +1290,7 @@ impl Provider for GoProvider {
             let kind = native_api_for(model);
             let custom_fields = crate::providers::freeform::custom_fields(model, tools);
             let mut messages = Some(messages);
-            let (body, headers, url, label) = match kind {
+            let (body, mut headers, url, label) = match kind {
                 NativeApi::Anthropic => (
                     build_anthropic_body(model, messages.as_ref().map(Vec::as_slice).unwrap_or(&[]), tools)?,
                     self.build_native_headers(model, session_id, trace_headers),
@@ -1313,6 +1314,10 @@ impl Provider for GoProvider {
                     )
                 }
             };
+            if kind == NativeApi::Anthropic {
+                let betas = crate::providers::required_anthropic_betas(&body);
+                crate::providers::merge_beta_header(&mut headers, &betas);
+            }
             drop(messages);
             let request_body = crate::providers::serialize_json_chunks(body).context("serialize opencode-go request body")?;
             let needs_json_content_type = !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
@@ -1461,8 +1466,13 @@ fn anthropic_finish_reason(stop_reason: &str) -> String {
         "tool_use" => "tool_calls".to_owned(),
         "max_tokens" => "length".to_owned(),
         "refusal" => "content_filter".to_owned(),
+        "schema_enforcement_failed" => "error".to_owned(),
         other => other.to_owned(),
     }
+}
+
+pub(crate) fn is_schema_enforcement_error(event: &anyhow::Result<StreamEvent>) -> bool {
+    matches!(event, Err(error) if error.to_string().contains("schema_enforcement_failed"))
 }
 
 /// The initial `input` of a streaming Anthropic `tool_use` block is
@@ -1538,10 +1548,16 @@ fn responses_finish_reason(response: &Value) -> String {
 /// sent by Anthropic; accepted defensively) yields `Done { None }`.
 #[must_use]
 pub fn parse_anthropic_sse_line(line: &str) -> Vec<anyhow::Result<StreamEvent>> {
-    sse_data_payloads(line)
-        .iter()
-        .flat_map(|payload| parse_anthropic_payload(payload))
-        .collect()
+    let mut events = Vec::new();
+    for payload in sse_data_payloads(line) {
+        let parsed = parse_anthropic_payload(&payload);
+        let fatal = parsed.iter().any(is_schema_enforcement_error);
+        events.extend(parsed);
+        if fatal {
+            break;
+        }
+    }
+    events
 }
 
 fn parse_anthropic_payload(payload: &str) -> Vec<anyhow::Result<StreamEvent>> {
@@ -1618,6 +1634,16 @@ fn parse_anthropic_payload(payload: &str) -> Vec<anyhow::Result<StreamEvent>> {
             }
         }
         Some("message_delta") => {
+            if event
+                .get("delta")
+                .and_then(|delta| delta.get("stop_reason"))
+                .and_then(Value::as_str)
+                == Some("schema_enforcement_failed")
+            {
+                return vec![Err(anyhow::anyhow!(
+                    "anthropic stream error: schema_enforcement_failed (incomplete-stream)"
+                ))];
+            }
             let mut events = Vec::new();
             if let Some(usage) = event.get("usage").filter(|usage| !usage.is_null()) {
                 events.push(Ok(StreamEvent::Usage(usage.clone())));
@@ -2106,13 +2132,16 @@ where
 {
     use futures_util::StreamExt;
     // Buffered unfold: holds partial line across chunk boundaries.
-    let init = (stream.boxed(), String::new(), std::collections::VecDeque::new(), parser);
+    let init = (stream.boxed(), String::new(), std::collections::VecDeque::new(), parser, false);
     Box::pin(futures_util::stream::unfold(
         init,
-        |(mut stream, mut buf, mut pending, parser)| async move {
+        |(mut stream, mut buf, mut pending, parser, mut halted)| async move {
             loop {
                 if let Some(ev) = pending.pop_front() {
-                    return Some((ev, (stream, buf, pending, parser)));
+                    return Some((ev, (stream, buf, pending, parser, halted)));
+                }
+                if halted {
+                    return None;
                 }
                 match stream.next().await {
                     Some(Ok(chunk)) => {
@@ -2123,20 +2152,26 @@ where
                             continue;
                         }
                         for ev in parser(&complete) {
+                            if is_schema_enforcement_error(&ev) {
+                                halted = true;
+                            }
                             pending.push_back(ev);
                         }
                     }
-                    Some(Err(e)) => return Some((Err(e.into()), (stream, buf, pending, parser))),
+                    Some(Err(e)) => return Some((Err(e.into()), (stream, buf, pending, parser, halted))),
                     None => {
                         if buf.is_empty() {
                             return None;
                         }
                         let rest = std::mem::take(&mut buf);
                         for ev in parser(&rest) {
+                            if is_schema_enforcement_error(&ev) {
+                                halted = true;
+                            }
                             pending.push_back(ev);
                         }
                         if let Some(ev) = pending.pop_front() {
-                            return Some((ev, (stream, buf, pending, parser)));
+                            return Some((ev, (stream, buf, pending, parser, halted)));
                         }
                         return None;
                     }

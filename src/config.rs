@@ -285,23 +285,14 @@ static CONFIG_DOC_CACHE: Mutex<Option<HashMap<String, CachedConfigVec>>> = Mutex
 static FLAG_MAP_CACHE: Mutex<Option<HashMap<String, (u64, Arc<JsonMap>)>>> = Mutex::new(None);
 static AGENTS_CACHE: Mutex<Option<HashMap<String, CachedConfigVec>>> = Mutex::new(None);
 
-fn cache_lookup_value(
-    cache: &Mutex<Option<HashMap<String, CachedConfigValue>>>,
-    key: &str,
-    signature: u64,
-) -> Option<Arc<Value>> {
+fn cache_lookup_value(cache: &Mutex<Option<HashMap<String, CachedConfigValue>>>, key: &str, signature: u64) -> Option<Arc<Value>> {
     let guard = cache.lock().unwrap_or_else(|err| err.into_inner());
     let map = guard.as_ref()?;
     let entry = map.get(key)?;
     (entry.signature == signature).then(|| Arc::clone(&entry.value))
 }
 
-fn cache_store_value(
-    cache: &Mutex<Option<HashMap<String, CachedConfigValue>>>,
-    key: String,
-    signature: u64,
-    value: Arc<Value>,
-) {
+fn cache_store_value(cache: &Mutex<Option<HashMap<String, CachedConfigValue>>>, key: String, signature: u64, value: Arc<Value>) {
     let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     if map.len() >= 32 {
@@ -310,23 +301,14 @@ fn cache_store_value(
     map.insert(key, CachedConfigValue { signature, value });
 }
 
-fn cache_lookup_vec(
-    cache: &Mutex<Option<HashMap<String, CachedConfigVec>>>,
-    key: &str,
-    signature: u64,
-) -> Option<Arc<Vec<Value>>> {
+fn cache_lookup_vec(cache: &Mutex<Option<HashMap<String, CachedConfigVec>>>, key: &str, signature: u64) -> Option<Arc<Vec<Value>>> {
     let guard = cache.lock().unwrap_or_else(|err| err.into_inner());
     let map = guard.as_ref()?;
     let entry = map.get(key)?;
     (entry.signature == signature).then(|| Arc::clone(&entry.value))
 }
 
-fn cache_store_vec(
-    cache: &Mutex<Option<HashMap<String, CachedConfigVec>>>,
-    key: String,
-    signature: u64,
-    value: Arc<Vec<Value>>,
-) {
+fn cache_store_vec(cache: &Mutex<Option<HashMap<String, CachedConfigVec>>>, key: String, signature: u64, value: Arc<Vec<Value>>) {
     let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     if map.len() >= 32 {
@@ -844,12 +826,7 @@ fn config_documents_in_shared(directory: &str, global_dir: &Path) -> Arc<Vec<Val
     config_documents_in_shared_with_sig(directory, global_dir, signature, key)
 }
 
-fn config_documents_in_shared_with_sig(
-    directory: &str,
-    global_dir: &Path,
-    signature: u64,
-    key: String,
-) -> Arc<Vec<Value>> {
+fn config_documents_in_shared_with_sig(directory: &str, global_dir: &Path, signature: u64, key: String) -> Arc<Vec<Value>> {
     if let Some(cached) = cache_lookup_vec(&CONFIG_DOC_CACHE, &key, signature) {
         return cached;
     }
@@ -916,7 +893,6 @@ pub const FLAG_REGISTRY_KEYS: &[&str] = &[
     "model_promotions",
     "model_speeds",
     "full_codemode",
-    "codemode_wait",
     "subagent_join",
     "codemode_repl",
     "codemode_shell_timeout",
@@ -925,28 +901,26 @@ pub const FLAG_REGISTRY_KEYS: &[&str] = &[
     "home_memory",
     "project_overlay",
     "opencode_api",
-    "idle_compaction",
     "compaction_jobs",
     "sqlite_fts",
+    "litellm_gateways",
     "portkey",
     "bifrost",
-    "identity_status",
     "browser_stream_tunnel",
     "rich_media",
     "mcp_apps",
     "no_project",
     "sidebar_multi_select",
-    "env_secrets",
 ];
 
 /// Flags the server reports to clients at `GET /api/experimental/flag`
 /// (upstream `ConfigFlag.ui`, in order); all other registry flags stay internal.
-pub const FLAG_UI_KEYS: &[&str] = &["full_codemode", "mcp_apps", "env_secrets", "sidebar_multi_select", "no_project"];
+pub const FLAG_UI_KEYS: &[&str] = &["full_codemode", "mcp_apps", "sidebar_multi_select", "no_project"];
 
 /// Opt-in-only flags (upstream `ConfigFlag.optInOnly`): off by default on every
 /// channel, and skipped by both wildcards (`OPENCODE_FLAGS=all`,
 /// `experimental.all_flags`); an explicit per-flag setting still enables them.
-const FLAG_OPT_IN_ONLY: &[&str] = &["todo", "codemode_wait", "env_secrets", "model_speeds", "idle_compaction"];
+const FLAG_OPT_IN_ONLY: &[&str] = &["todo", "model_speeds"];
 
 /// Local-only flags (upstream `ConfigFlag.localOnly`): off outside local/dev
 /// builds whatever `OPENCODE_FLAGS` or config say.
@@ -1080,16 +1054,15 @@ fn resolve_feature_flags(entries: &[Value], channel: &str, overrides: Option<&st
 
 /// Ordered wire form of the flag `data` object. `serde_json::Value` objects
 /// are `BTreeMap`s here (no `preserve_order`), so a `Value` serializes the UI
-/// keys alphabetically (`env_secrets`, `full_codemode`, `mcp_apps`) and
-/// upstream's `Object.keys(data)` order assertion fails. This struct's manual
-/// `Serialize` emits exactly [`FLAG_UI_KEYS`] order when serialized directly
-/// (e.g. inside an axum `Json<T: Serialize>` handler response, with no
-/// `to_value` round-trip); handlers should prefer it over [`feature_flags`].
+/// keys alphabetically (`full_codemode`, `mcp_apps`) and upstream's
+/// `Object.keys(data)` order assertion fails. This struct's manual `Serialize`
+/// emits exactly [`FLAG_UI_KEYS`] order when serialized directly (e.g. inside
+/// an axum `Json<T: Serialize>` handler response, with no `to_value`
+/// round-trip); handlers should prefer it over [`feature_flags`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeatureFlagData {
     pub full_codemode: bool,
     pub mcp_apps: bool,
-    pub env_secrets: bool,
     pub sidebar_multi_select: bool,
     pub no_project: bool,
 }
@@ -1099,7 +1072,6 @@ impl FeatureFlagData {
         match key {
             "full_codemode" => self.full_codemode,
             "mcp_apps" => self.mcp_apps,
-            "env_secrets" => self.env_secrets,
             "sidebar_multi_select" => self.sidebar_multi_select,
             "no_project" => self.no_project,
             _ => false,
@@ -1133,18 +1105,9 @@ pub struct FeatureFlagsResponse {
     pub data: FeatureFlagData,
 }
 
-fn resolved_feature_flags_cached(
-    directory: &str,
-    global_dir: &Path,
-    channel: &str,
-    overrides: Option<&str>,
-) -> Arc<JsonMap> {
+fn resolved_feature_flags_cached(directory: &str, global_dir: &Path, channel: &str, overrides: Option<&str>) -> Arc<JsonMap> {
     let signature = config_files_signature(directory, global_dir);
-    let key = format!(
-        "{directory}\0{}\0{channel}\0{}",
-        global_dir.display(),
-        overrides.unwrap_or("")
-    );
+    let key = format!("{directory}\0{}\0{channel}\0{}", global_dir.display(), overrides.unwrap_or(""));
     {
         let guard = FLAG_MAP_CACHE.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(map) = guard.as_ref()
@@ -1168,12 +1131,7 @@ fn resolved_feature_flags_cached(
 
 pub(crate) fn resolved_feature_flags(directory: &str) -> Arc<JsonMap> {
     let overrides = std::env::var("OPENCODE_FLAGS").ok();
-    resolved_feature_flags_cached(
-        directory,
-        &resolved_global_config_dir(),
-        &flag_channel(),
-        overrides.as_deref(),
-    )
+    resolved_feature_flags_cached(directory, &resolved_global_config_dir(), &flag_channel(), overrides.as_deref())
 }
 
 fn feature_flag_data_in(directory: &str, global_dir: &Path, channel: &str, overrides: Option<&str>) -> FeatureFlagData {
@@ -1182,7 +1140,6 @@ fn feature_flag_data_in(directory: &str, global_dir: &Path, channel: &str, overr
     FeatureFlagData {
         full_codemode: flag("full_codemode"),
         mcp_apps: flag("mcp_apps"),
-        env_secrets: flag("env_secrets"),
         sidebar_multi_select: flag("sidebar_multi_select"),
         no_project: flag("no_project"),
     }
@@ -1200,10 +1157,11 @@ fn feature_flags_in(directory: &str, global_dir: &Path, channel: &str, overrides
 
 /// Resolved feature flags for `directory`, in the shape the
 /// `GET /api/experimental/flag` handler puts under `data`: an object with
-/// exactly the upstream UI keys (`full_codemode`, `mcp_apps`, `env_secrets`)
-/// mapped to booleans (upstream protocol `Record<String, Boolean>`; the
-/// handler in `packages/server/src/handlers/flag.ts` filters
-/// `Flag.all` down to `ConfigFlag.ui` the same way).
+/// exactly the upstream UI keys (`full_codemode`, `mcp_apps`,
+/// `sidebar_multi_select`, `no_project`) mapped to booleans (upstream
+/// protocol `Record<String, Boolean>`; the handler in
+/// `packages/server/src/handlers/flag.ts` filters `Flag.all` down to
+/// `ConfigFlag.ui` the same way).
 ///
 /// Sources, highest precedence first: `OPENCODE_FLAGS` (comma list, `-key`
 /// disables, `all` enables all but opt-in-only flags), then the normalized
@@ -1211,9 +1169,9 @@ fn feature_flags_in(directory: &str, global_dir: &Path, channel: &str, overrides
 /// `.opencode`, via [`config_documents`]; `experimental.<key>`, plus
 /// `all_flags`), then build defaults from the build channel (see
 /// `flag_channel`: `OPENCODE_RUST_CHANNEL`, else `RUST_SHIM_CHANNEL`, else
-/// `dev`; `local`/`dev` on, explicit anything else off; `env_secrets`
-/// is opt-in-only and defaults off everywhere). Re-read on every call, like
-/// upstream `flags.all`.
+/// `dev`; `local`/`dev` on, explicit anything else off; opt-in-only flags
+/// such as `todo` and `model_speeds` default off everywhere). Re-read on
+/// every call, like upstream `flags.all`.
 ///
 /// Note: as a `Value`, the keys serialize alphabetically (see
 /// [`FeatureFlagData`]); use [`feature_flags_response`] at the handler for
@@ -1231,10 +1189,7 @@ pub fn feature_flag_enabled(directory: &str, key: &str) -> bool {
     if !FLAG_REGISTRY_KEYS.contains(&key) {
         return false;
     }
-    resolved_feature_flags(directory)
-        .get(key)
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+    resolved_feature_flags(directory).get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// Resolved flags for `directory` as the ordered [`FeatureFlagData`] wire
@@ -2595,7 +2550,6 @@ const EXPERIMENTAL_BOOL_KEYS: &[&str] = &[
     "model_promotions",
     "model_speeds",
     "full_codemode",
-    "codemode_wait",
     "subagent_join",
     "codemode_repl",
     "codemode_shell_timeout",
@@ -2604,18 +2558,16 @@ const EXPERIMENTAL_BOOL_KEYS: &[&str] = &[
     "home_memory",
     "project_overlay",
     "opencode_api",
-    "idle_compaction",
     "compaction_jobs",
     "sqlite_fts",
+    "litellm_gateways",
     "portkey",
     "bifrost",
-    "identity_status",
     "browser_stream_tunnel",
     "rich_media",
     "mcp_apps",
     "no_project",
     "sidebar_multi_select",
-    "env_secrets",
 ];
 
 fn normalize_experimental_section(input: &JsonMap) -> Option<Value> {
@@ -3471,11 +3423,7 @@ pub(crate) fn discover_agents_shared(directory: &str) -> Arc<Vec<Value>> {
 
 /// Variant sharing an already-computed config signature from
 /// [`load_shared_with_sig`].
-pub(crate) fn discover_agents_shared_with_sig(
-    directory: &str,
-    cfg_raw: Arc<Value>,
-    config_sig: u64,
-) -> Arc<Vec<Value>> {
+pub(crate) fn discover_agents_shared_with_sig(directory: &str, cfg_raw: Arc<Value>, config_sig: u64) -> Arc<Vec<Value>> {
     let config_home = config_home();
     let mut signature = config_sig;
     hash_agent_dir(&mut signature, &config_home.join("opencode").join("agents"));
@@ -5252,7 +5200,6 @@ mod tests {
             }
             // Opt-in-only flags stay off even on local/dev builds.
             assert_eq!(resolved["todo"], json!(false));
-            assert_eq!(resolved["env_secrets"], json!(false));
             assert_eq!(resolved["model_speeds"], json!(false));
             assert_eq!(resolved["opencode_api"], json!(true));
         }
@@ -5288,7 +5235,6 @@ mod tests {
         assert_eq!(resolved["media_blob"], json!(false));
         assert_eq!(resolved["artifacts"], json!(true));
         assert_eq!(resolved["full_codemode"], json!(true));
-        assert_eq!(resolved["env_secrets"], json!(false));
         assert_eq!(resolved["todo"], json!(false));
         assert_eq!(resolved["model_speeds"], json!(false));
 
@@ -5298,7 +5244,6 @@ mod tests {
         let resolved = resolve_feature_flags(&entries, "latest", None);
         assert_eq!(resolved["full_codemode"], json!(false));
         assert_eq!(resolved["mcp_apps"], json!(true));
-        assert_eq!(resolved["env_secrets"], json!(false));
 
         // A later all_flags:false stops an earlier all_flags:true, and
         // all_flags:false alone is not a kill switch on dev builds.
@@ -5307,7 +5252,6 @@ mod tests {
         assert!(resolved.values().all(|v| v == &json!(false)), "stopped: {resolved:?}");
         let resolved = resolve_feature_flags(&[flag_doc(json!({"all_flags": false}))], "dev", None);
         assert_eq!(resolved["full_codemode"], json!(true));
-        assert_eq!(resolved["env_secrets"], json!(false));
     }
 
     #[test]
@@ -5325,7 +5269,6 @@ mod tests {
         let entries = [flag_doc(json!({"media_blob": false}))];
         let resolved = resolve_feature_flags(&entries, "latest", Some("all"));
         assert_eq!(resolved["media_blob"], json!(true));
-        assert_eq!(resolved["env_secrets"], json!(false));
         assert_eq!(resolved["todo"], json!(false));
         let resolved = resolve_feature_flags(&entries, "latest", Some(" -media_blob , all,unknown_flag "));
         assert_eq!(resolved["media_blob"], json!(false));
@@ -5338,8 +5281,8 @@ mod tests {
 
         // Explicit opt-in works on any channel; `all_flags` in the env does
         // nothing (unknown key).
-        let resolved = resolve_feature_flags(&[], "latest", Some("env_secrets"));
-        assert_eq!(resolved["env_secrets"], json!(true));
+        let resolved = resolve_feature_flags(&[], "latest", Some("model_speeds"));
+        assert_eq!(resolved["model_speeds"], json!(true));
         let resolved = resolve_feature_flags(&[], "latest", Some("all_flags"));
         assert_eq!(resolved["full_codemode"], json!(false));
 
@@ -5370,13 +5313,9 @@ mod tests {
             assert!(FLAG_REGISTRY_KEYS.contains(&key), "ui key {key} not in registry");
         }
         assert!(!FLAG_LOCAL_ONLY.iter().any(|key| FLAG_UI_KEYS.contains(key)));
-        // env_secrets is both reported to clients and opt-in-only.
-        assert!(FLAG_UI_KEYS.contains(&"env_secrets"));
-        assert!(FLAG_OPT_IN_ONLY.contains(&"env_secrets"));
-        assert_eq!(
-            FLAG_UI_KEYS,
-            &["full_codemode", "mcp_apps", "env_secrets", "sidebar_multi_select", "no_project"]
-        );
+        assert!(FLAG_OPT_IN_ONLY.contains(&"todo"));
+        assert!(FLAG_OPT_IN_ONLY.contains(&"model_speeds"));
+        assert_eq!(FLAG_UI_KEYS, &["full_codemode", "mcp_apps", "sidebar_multi_select", "no_project"]);
     }
 
     #[test]
@@ -5387,11 +5326,16 @@ mod tests {
         write_at(&global.join("opencode.json"), r#"{"experimental":{"todo":true}}"#);
         write_at(
             &project.join("opencode.json"),
-            r#"{"experimental":{"full_codemode":true,"mcp_apps":false,"env_secrets":true}}"#,
+            r#"{"experimental":{"full_codemode":true,"mcp_apps":false}}"#,
         );
         let latest = feature_flags_in(&project.display().to_string(), &global, "latest", None);
         let dev = feature_flags_in(&project.display().to_string(), &global, "dev", None);
-        let env_on = feature_flags_in(&project.display().to_string(), &global, "latest", Some("mcp_apps,-env_secrets"));
+        let env_on = feature_flags_in(
+            &project.display().to_string(),
+            &global,
+            "latest",
+            Some("mcp_apps,-sidebar_multi_select"),
+        );
         let _ = std::fs::remove_dir_all(&base);
         // Exactly the UI keys, nothing else (upstream allowlist).
         assert_eq!(
@@ -5399,7 +5343,6 @@ mod tests {
             json!({
                 "full_codemode": true,
                 "mcp_apps": false,
-                "env_secrets": true,
                 "sidebar_multi_select": false,
                 "no_project": false
             })
@@ -5409,7 +5352,6 @@ mod tests {
             json!({
                 "full_codemode": true,
                 "mcp_apps": false,
-                "env_secrets": true,
                 "sidebar_multi_select": true,
                 "no_project": true
             })
@@ -5419,16 +5361,12 @@ mod tests {
             json!({
                 "full_codemode": true,
                 "mcp_apps": true,
-                "env_secrets": false,
                 "sidebar_multi_select": false,
                 "no_project": false
             })
         );
         let keys: Vec<&str> = latest.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(
-            keys,
-            vec!["env_secrets", "full_codemode", "mcp_apps", "no_project", "sidebar_multi_select"]
-        );
+        assert_eq!(keys, vec!["full_codemode", "mcp_apps", "no_project", "sidebar_multi_select"]);
     }
 
     #[test]
@@ -5445,7 +5383,6 @@ mod tests {
         assert_eq!(
             latest,
             json!({
-                "env_secrets": false,
                 "full_codemode": false,
                 "mcp_apps": false,
                 "no_project": false,
@@ -5455,7 +5392,6 @@ mod tests {
         assert_eq!(
             dev,
             json!({
-                "env_secrets": false,
                 "full_codemode": true,
                 "mcp_apps": true,
                 "no_project": true,
@@ -5492,13 +5428,12 @@ mod tests {
         let data = FeatureFlagData {
             full_codemode: true,
             mcp_apps: true,
-            env_secrets: false,
             sidebar_multi_select: false,
             no_project: false,
         };
         assert_eq!(
             serde_json::to_string(&data).unwrap(),
-            r#"{"full_codemode":true,"mcp_apps":true,"env_secrets":false,"sidebar_multi_select":false,"no_project":false}"#
+            r#"{"full_codemode":true,"mcp_apps":true,"sidebar_multi_select":false,"no_project":false}"#
         );
         let response = FeatureFlagsResponse {
             location: FeatureFlagLocation {
@@ -5508,7 +5443,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&response).unwrap(),
-            r#"{"location":{"directory":"/tmp/project"},"data":{"full_codemode":true,"mcp_apps":true,"env_secrets":false,"sidebar_multi_select":false,"no_project":false}}"#
+            r#"{"location":{"directory":"/tmp/project"},"data":{"full_codemode":true,"mcp_apps":true,"sidebar_multi_select":false,"no_project":false}}"#
         );
     }
 

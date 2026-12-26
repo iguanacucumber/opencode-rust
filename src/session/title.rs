@@ -515,7 +515,10 @@ async fn attempt_title(
         }
         *std::sync::Arc::make_mut(&mut request_model.settings) = Value::Object(settings);
     }
-    let mut stream = provider.stream_chat_owned(&request_model, messages, &[], session_id, &[]).await.ok()?;
+    let mut stream = provider
+        .stream_chat_owned(&request_model, messages, &[], session_id, &[])
+        .await
+        .ok()?;
     use futures_util::StreamExt as _;
     let mut text = String::new();
     let mut usage = Value::Null;

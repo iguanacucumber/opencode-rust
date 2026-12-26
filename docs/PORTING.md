@@ -21,19 +21,19 @@ This section supersedes earlier-round statements below where they conflict.
 
 | TS surface | Rust |
 |---|---|
-| HttpApi routes (171 paths/212 ops) | axum Router in src/main.rs + src/routes_misc.rs (212/212 registered); domain handlers and tests split across src/routes_misc/*.rs |
+| HttpApi routes (174 paths/214 ops) | axum Router in src/main.rs + src/routes_misc.rs (214/214 registered); domain handlers and tests split across src/routes_misc/*.rs |
 | Provider runtimes (openrouter, go, config providers) | src/providers/{openrouter,go,config_provider}.rs, normalized SSE in providers/mod.rs |
 | Session execution + inbox/revert engines | src/session.rs `Engine` (tool loop, fork/switch/synthetic; inbox `list_inbox`/`get_inbox`/`cancel_inbox`/`patch_inbox` + enqueue/take-next, revert `stage_revert`/`clear_revert`/`commit_revert`), handlers in src/main.rs, persistence via `Db::set_revert`/`inbox_items` in src/storage.rs — caveat: staging only records the `{messageID}` boundary (no message/file touched until commit); commit truncates inclusively to the boundary message |
 | Tools (read/write/edit/bash/grep/glob/list) | src/tools.rs |
 | Storage (drizzle-sqlite upstream) | src/storage.rs (own rusqlite schema; interchange pending) |
-| Events (107-variant V2Event) | src/events.rs envelope {id,created,type,data} |
+| Events (109-variant V2Event) | src/events.rs envelope {id,created,type,data} |
 | Config/agents/skills discovery | src/config.rs |
 | PTY WebSocket transport | src/pty_ws.rs (`PtyHub`/`PtyHandle`, WS handler; `pty_hub` in AppState in src/main.rs) — caveat: `ws_handler` spawns via `spawn_terminal`, a real PTY through util-linux `script(1)` when present on PATH (initial winsize via an `stty cols/rows; exec …` prefix; 80x24 for `ws_handler`) with stdio-pipe fallback when `script` is absent/fails; post-spawn resize is real `TIOCSWINSZ` on master-backed (`portable-pty`) terminals, record-only on script/stdio fallbacks (see src/pty_ws.rs) |
 | Persistent PTY + connect tickets | src/pty_ws.rs `PersistentPtyHub` + `TicketStore` (both held in AppState as `pty_persistent`/`pty_tickets` in src/main.rs; `TicketStore::mint`/`consume` wired in the persistent-pty handlers in src/routes_misc.rs) — caveat: those handlers are backed by `PtyHub` live children + static `PERSISTENT_PTYS` metadata (round 23: hub children drain stdout/stderr into a bounded 2 MiB replay ring from spawn, and Info `output` offsets, snapshot/read text and connect replay read the live handle directly — `PERSISTENT_REPLAY_CAPACITY_BYTES` in src/pty_ws.rs, persistent handlers in src/routes_misc.rs); `PersistentPtyHub` is bookkeeping only (spawns nothing, no process-global bridge in its `snapshot`) and is not the route backing store |
 | Experimental space sync | src/space.rs `SpaceStore` (MVS; `space_store` in AppState, handlers in src/routes_misc/pty_routes.rs) — transactional SQLite persistence in shared `Db` (`space`/`space_state`/`space_order` tables), one-time legacy `.space.json` import, writes fail without mutating memory |
 | Experimental blob/media | `blobs`/`blob_catalog`/`blob_refs` tables + DB-first catalog API (`put_catalog2_with_blob`, `put_catalog2_with_blob_file`, `get_catalog_wire`, `list_catalog_wire_page`, `patch_catalog_full`, `delete_catalog`) in src/storage.rs; handlers (`blob_*`/`media_get`) in src/routes_misc.rs, prompt-path externalize in src/session.rs `Engine::externalize_attachments` — DB-first (no full-byte in-memory static): bytes+catalog written atomically in one transaction, newest-first cursor pagination whose cursor carries its session/mime filter, patch/delete persisted in the DB, restart-durable; streaming upload helpers in src/upload.rs: `POST /api/experimental/blob` streams to a bounded temp file (512 MiB cap `BLOB_MAX_UPLOAD_BYTES`) with incremental SHA-256, then inserts bytes into SQLite via incremental blob I/O without a full-body RAM buffer; fs write streams to a same-directory temp and atomically renames (explicit 2 MiB cap, JSON/raw forms preserved); session import uses an explicit bounded 2 MiB body reader with clear 413 and existing rollback cleanup (`tests/upload_streaming.rs`, `tests/blob_store.rs`, `tests/session_import_cleanup.rs`) |
 | MCP runtime | `src/mcp_runtime.rs` supports configured local stdio and remote Streamable HTTP servers (spawn per `(directory, name)`, legacy `initialize`/`notifications/initialized` with modern `2026-07-28` `server/discover` fallback, paginated `tools/list`/`resources/list`/`resources/templates/list`/`prompts/list`, capability-gated bounded `resources/read`/`prompts/get`, `tools/call`, lazy list-change refresh, reconnect/respawn, MCP Events `events/list`/local push-schema `check`/live `events/stream` over stdio and HTTP SSE); session prompt-loop exposure in src/session.rs adds configured MCP tools, resources/prompts/skills, `opencode_list_mcp_events`, and attached client-MCP precedence; handlers in src/routes_misc/mcp_routes.rs wire `/api/mcp`, `/api/mcp/resource`, `/api/skill`, connect/disconnect/add/remove and MCP Apps routes; `/api/location/reload` and shutdown reap servers |
-| Server pairing | src/pairing.rs `PairingStore` (in-memory codes/tokens) + `pair_create`/`pair_connect` handlers in src/main.rs (`POST /api/pair`, `GET /auth/connect/{code}`) — registered as part of the round-8 212/212 route set |
+| Server pairing | src/pairing.rs `PairingStore` (in-memory codes/tokens) + `pair_create`/`pair_connect` handlers in src/main.rs (`POST /api/pair`, `GET /auth/connect/{code}`) — part of the registered spec route set |
 | One-shot text generation | `generate_text` in src/providers/mod.rs + `generate_text_handler` in src/routes_misc.rs |
 | Decisions generator | `parse_decisions_request`/`generate_decisions` in src/providers/mod.rs + `generate_decisions_handler` in src/routes_misc.rs (`POST /api/experimental/generate/decisions`) |
 | Config documents listing | `config_documents(directory)` in src/config.rs (served from src/main.rs) |
@@ -127,9 +127,9 @@ is no full plugin host).
 
 | Layer | Main implementation | Round-19 state |
 |---|---|---|
-| HTTP surface | `src/main.rs` + `src/routes_misc.rs` | 212/212 spec operations registered (171 paths); 178 `.route(...)` registrations / 234 method bindings; 18 extra non-spec routes (see `docs/route-coverage.md`) |
+| HTTP surface | `src/main.rs` + `src/routes_misc.rs` | 214/214 spec operations registered (174 paths); 188 `.route(...)` registrations / 246 method bindings; 31 extra non-spec routes (see `docs/route-coverage.md`) |
 | Config / agents / skills | `src/config.rs`, `src/catalog.rs` | Per-directory config merge, provider/model catalog, agent/skill discovery; catalog refresh is the background `catalog::refresh_loop` (`src/catalog.rs:1637`) spawned before bind (`src/main.rs:3060`, bind at `:3132`) |
-| Events | `src/events.rs`, `EventBus` | SSE envelope `{id,created,type,data}` for the 107-variant V2Event union; broadcast bus feeds event and space streams |
+| Events | `src/events.rs`, `EventBus` | SSE envelope `{id,created,type,data}` for the 109-variant V2Event union; broadcast bus feeds event and space streams |
 | Providers | `src/providers/{mod,go,openrouter,config_provider}.rs` | Shared `Provider` trait + normalized `StreamEvent`; Go, OpenRouter and generic config providers (package-dispatched: OpenAI-compatible chat, Anthropic Messages, Google GenerateContent, Azure chat completions, AWS Bedrock Converse streaming with SigV4/bearer auth and the AWS binary event-stream parser; `google-vertex` and Bedrock Mantle unclaimed) |
 | Storage | `src/storage.rs` | Own SQLite schema via rusqlite 0.44 (bundled), WAL, `user_version=1`; sessions/messages/inbox/events/blobs/catalog/refs/automations/pty state; blob store is DB-first (`put_catalog2_with_blob` atomic bytes+catalog transaction, `list_catalog_wire_page` newest-first cursor pagination, DB-persisted `patch_catalog_full`/`delete_catalog`, restart-durable) |
 | Session engine | `src/session.rs` `Engine` | Async prompt/tool loop, inbox, revert, fork/switch, diffs; DB persistence through `Db` |
@@ -141,7 +141,7 @@ is no full plugin host).
 | Automation | `src/routes_misc/automation.rs`; scheduler in `src/main.rs` | Experimental CRUD/pause/resume/runNow; persisted in SQLite; background scheduler (`spawn_automation_scheduler`, 150 ms) fires due `at`/`every`/`cron` runs with per-id claims (`automation_claim`), serialized runs, and disabled-directory skip, with lazy ticks on list/get/resume. Session tools expose `automation_create/list/pause/resume/delete` and `opencode_list_mcp_events`; event watches validate trigger args, require `opencode_watch_mcp_event`, follow push streams with cursor/seen checkpoints, run prompt/code actions with untrusted event formatting and 32 KiB skip, admit code `send` handoffs before state/done/cursor commit, replay from saved cursor on resume, and pause/expire/disable on revocation/terminal/expiry/config; stateless HTTP event-trigger create still returns the local-session tool-call error |
 | MCP runtime | `src/mcp_runtime.rs`; handlers in `src/routes_misc/mcp_routes.rs`; prompt-loop exposure in `src/session.rs` | Configured local stdio and remote Streamable HTTP servers: spawn/handshake (`initialize` with `2026-07-28` `server/discover` fallback), paginated tools/resources/templates/prompts caches with bounded framing/stderr/timeouts, `tools/call` routing, lazy `list_changed` refresh, reconnect/respawn, capability-gated resources/prompts/skills/Apps, MCP Events (`events/list`, local push-schema `check`, `events/stream` over stdio and HTTP SSE with cursor/replay/heartbeat/termination and cancellation); `/api/mcp` lifecycle routes wired; attached client-MCP tools take precedence; `/api/location/reload` and main shutdown reap servers; residual limit: no `subscriptions/listen` auto-relist |
 
-Registration is not behavioral completeness: 212/212 means every spec
+Registration is not behavioral completeness: 214/214 means every spec
 operation resolves to a handler, not that every response branch matches
 upstream. Some handlers are intentionally shape-only or backed by process-local
 stores (see Limitations).
@@ -340,7 +340,7 @@ stores (see Limitations).
 
 | Check | Result | Provenance / caveat |
 |---|---|---|
-| Spec route coverage | **212/212** operations (171 paths) | `docs/route-coverage.md`; registration only, behavioral parity is separate |
+| Spec route coverage | **214/214** operations (174 paths) | `docs/route-coverage.md`; registration only, behavioral parity is separate |
 | Rust ported official suites | **405 active pass, 0 fail, 3 pending** | `tests/official_*.rs`; **405 active** (408 `official_*` attrs − 3 ignores, anchored grep r65); pending = 3 `#[ignore]` anchors (2 events: live-xAI voice entitlement + generated-client SSE propagation; 1 experimental: workerd WebSocketPair); r53 flipped encode-once/encoding-failure/session-log-failure via env-gated seams (`docs/r53-event-feed-seams.md`), r55 flipped the machine-iroh add/join wire leg (`docs/r55-space-store-waiver.md`), r62 added 4 machine-link live-gap mirrors (`docs/r62-machine-link-mirrors.md`), r65 added 2 space-store restart/multi-space legs (`docs/r65-space-legs.md`); newer suites in separate non-`official_*` files do not change the official count |
 | Upstream A | **64/64 pass, 0 fail** | 23 files (`automation`, `config`, `heap-dump`, `session-*`, …) incl. `persistent-pty` 7 gated (r26), `process` 4 gated (joined upstream-a r41; T2/T4 Rust-served, T1/T3 vacuous TS-boot), `browser-tunnel` 2 gated (r42), and `machine-routes` 7 Rust-served via process shim + real WS link (r46); arithmetic: 57/57 (22 files) + machine-routes 7 = 64/64 (23 files) |
 | Upstream B | **42/42 pass, 0 fail** | re-verified result JSON for 13 files, including `fetch` 14/14, `fs` 5/5, `space` 2/2, `media` 2/2; `integration-policy` now Rust-forwarded via createRoutes (r46) |
@@ -558,8 +558,8 @@ What these numbers do **not** mean:
   comments), `src/space.rs` (`SpaceStore::with_db_path`/sidecar), `src/machine.rs`
   (`MachineStore`), the machine/artifact/automation sections of
   `src/routes_misc.rs`, and `src/providers/config_provider.rs`/`go.rs`.
-- Route count from `docs/route-coverage.md` (212 registered / 0 missing; 178
-  `.route(...)` registrations, 234 method bindings, 18 extra routes).
+- Route count from `docs/route-coverage.md` (214 registered / 0 missing; 188
+  `.route(...)` registrations, 246 method bindings, 31 extra routes).
 - Pending count re-checked in r47 with the anchored grep
   (`^\s*#\[ignore\b` over `tests/official_*.rs`, plus a
   `#[test]`/`#[tokio::test]` attr count): 7 = 5 events + 2 experimental

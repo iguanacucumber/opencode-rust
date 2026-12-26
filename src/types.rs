@@ -272,39 +272,63 @@ pub(crate) fn read_urandom(buf: &mut [u8]) -> bool {
     }
 }
 
-/// Upstream-style id: `<prefix>_<22 chars base-ish>` e.g. ses_xxx, msg_xxx, cred_xxx
-pub fn gen_id(prefix: &str) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static STATE: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
-    let state = STATE.get_or_init(|| {
-        let mut buf = [0u8; 8];
-        let mut seed = if read_urandom(&mut buf) {
-            u64::from_le_bytes(buf)
-        } else {
-            (now_ms() as u64) ^ ((std::process::id() as u64) << 32)
-        };
-        if seed == 0 {
-            seed = 0x243f_6a88_85a3_08d3;
-        }
-        AtomicU64::new(seed)
-    });
-    let mut value = state.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
-    let mut buf = [0u8; 16];
-    for chunk in buf.chunks_mut(8) {
-        value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = value;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        chunk.copy_from_slice(&z.to_le_bytes());
-    }
-    let mix = buf.iter().fold(now_ms() as u64, |a, b| a.wrapping_mul(1099511628211) ^ (*b as u64));
+/// Upstream `packages/schema/src/identifier.ts`: 12 lowercase hex timestamp/counter chars + 14 charset chars.
+static ID_STATE: std::sync::Mutex<(u64, u64, u64)> = std::sync::Mutex::new((0, 0, 0));
+
+fn identifier_random_suffix() -> String {
     const CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    let mut s: Vec<u8> = (0..22)
-        .map(|i| CHARS[((mix >> ((i % 8) * 8)) ^ (buf[i % 16] as u64)).wrapping_mul(2654435761) as usize % 62])
-        .collect();
-    s[0] = CHARS[(mix as usize) % 62];
-    format!("{prefix}_{}", String::from_utf8_lossy(&s))
+    let mut bytes = [0u8; 14];
+    if !read_urandom(&mut bytes) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FALLBACK: AtomicU64 = AtomicU64::new(0x243f_6a88_85a3_08d3);
+        let mut value = FALLBACK.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+        for chunk in bytes.chunks_mut(8) {
+            value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = value;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+        }
+    }
+    bytes.iter().map(|byte| CHARS[usize::from(*byte) % 62] as char).collect()
+}
+
+/// Upstream `Identifier.create(descending, timestamp)`.
+pub(crate) fn identifier_create(descending: bool, timestamp: i64) -> String {
+    let timestamp = u64::try_from(timestamp).unwrap_or(0);
+    let mut state = ID_STATE.lock().unwrap_or_else(|error| error.into_inner());
+    let (last_timestamp, last_time, counter) = &mut *state;
+    if timestamp < *last_timestamp || timestamp > *last_time {
+        *last_time = timestamp;
+        *counter = 0;
+    }
+    *last_timestamp = timestamp;
+    if *counter == 0xfff {
+        *last_time += 1;
+        *counter = 0;
+    }
+    *counter += 1;
+    let current = last_time.wrapping_mul(0x1000).wrapping_add(*counter);
+    let value = if descending { !current } else { current } & 0xffff_ffff_ffff;
+    format!("{value:012x}{}", identifier_random_suffix())
+}
+
+pub(crate) fn ascending_id() -> String {
+    identifier_create(false, now_ms())
+}
+
+pub(crate) fn descending_id() -> String {
+    identifier_create(true, now_ms())
+}
+
+/// Upstream-style id: `<prefix>_<26 chars: timestamp/counter + random>`.
+pub fn gen_id(prefix: &str) -> String {
+    let id = match prefix {
+        "ses" | "b" | "blob" | "v" | "video" => descending_id(),
+        _ => ascending_id(),
+    };
+    format!("{prefix}_{id}")
 }
 
 /// Lowercase RFC 4122 version 4 UUID (upstream `crypto.randomUUID`): scratch

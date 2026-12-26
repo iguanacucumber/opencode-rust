@@ -145,42 +145,61 @@ pub struct Ends<'a> {
     pub cut: usize,
 }
 
-fn start_end(bytes: &[u8], limit: usize, count: usize, whole: bool, tail_start: usize) -> usize {
+fn snap_start(bytes: &[u8], bound: usize, whole: bool, tail_start: usize) -> usize {
+    if whole {
+        return bound;
+    }
+    if bytes.get(bound) == Some(&b'\n') && bound + 1 < tail_start {
+        return bound + 1;
+    }
+    let line_end = memchr::memrchr(b'\n', &bytes[..bound]).map_or(0, |position| position + 1);
+    if line_end > bound / 2 {
+        return line_end;
+    }
+    if bound > 0 && bytes[bound - 1] == b'\r' && bytes.get(bound) == Some(&b'\n') {
+        return bound - 1;
+    }
+    split_character(bytes, bound, false).map_or(bound, |(start, _)| start)
+}
+
+fn start_end(bytes: &[u8], limit: usize, count: Option<usize>, whole: bool, tail_start: usize) -> usize {
     let bound = limit.min(bytes.len());
     if bound == 0 {
         return 0;
     }
+    let Some(count) = count else {
+        return snap_start(bytes, bound, whole, tail_start);
+    };
     let mut end = 0usize;
     for _ in 0..count {
         let next = memchr::memchr(b'\n', &bytes[end..]).map(|offset| end + offset);
         match next {
             Some(next) if next < bound => end = next + 1,
-            _ => {
-                if whole {
-                    return bound;
-                }
-                if bytes.get(bound) == Some(&b'\n') && bound + 1 < tail_start {
-                    return bound + 1;
-                }
-                let line_end = memchr::memrchr(b'\n', &bytes[..bound]).map_or(0, |position| position + 1);
-                if line_end > bound / 2 {
-                    return line_end;
-                }
-                if bound > 0 && bytes[bound - 1] == b'\r' && bytes.get(bound) == Some(&b'\n') {
-                    return bound - 1;
-                }
-                return split_character(bytes, bound, false).map_or(bound, |(start, _)| start);
-            }
+            _ => return snap_start(bytes, bound, whole, tail_start),
         }
     }
     end
 }
 
-fn end_start(bytes: &[u8], from: usize, count: usize) -> usize {
+fn snap_end(bytes: &[u8], min_from: usize) -> usize {
+    if min_from == 0 || bytes[min_from - 1] == b'\n' {
+        return min_from;
+    }
+    let line_start = memchr::memchr(b'\n', &bytes[min_from..]).map_or(0, |position| min_from + position + 1);
+    if line_start > 0 && line_start < bytes.len() && (line_start - min_from) < (bytes.len() - min_from) / 2 {
+        return line_start;
+    }
+    split_character(bytes, min_from, false).map_or(min_from, |(_, end)| end.unwrap_or(min_from))
+}
+
+fn end_start(bytes: &[u8], from: usize, count: Option<usize>) -> usize {
     let min_from = from.min(bytes.len());
-    if count == 0 || min_from >= bytes.len() {
+    if count == Some(0) || min_from >= bytes.len() {
         return bytes.len();
     }
+    let Some(count) = count else {
+        return snap_end(bytes, min_from);
+    };
     let mut start = bytes.len() - usize::from(bytes.last() == Some(&b'\n'));
     for _ in 0..count {
         let previous = if start > 0 {
@@ -189,26 +208,32 @@ fn end_start(bytes: &[u8], from: usize, count: usize) -> usize {
             None
         };
         if previous.is_none() || previous.is_some_and(|position| position < min_from as isize - 1) {
-            if min_from == 0 || bytes[min_from - 1] == b'\n' {
-                return min_from;
-            }
-            let line_start = memchr::memchr(b'\n', &bytes[min_from..]).map_or(0, |position| min_from + position + 1);
-            if line_start > 0 && line_start < bytes.len() && (line_start - min_from) < (bytes.len() - min_from) / 2 {
-                return line_start;
-            }
-            return split_character(bytes, min_from, false).map_or(min_from, |(_, end)| end.unwrap_or(min_from));
+            return snap_end(bytes, min_from);
         }
         start = previous.unwrap_or(0) as usize;
     }
     start + 1
 }
 
-pub fn keep_ends<'a>(head: &'a [u8], tail: &'a [u8], tail_from: usize, size: usize, max_bytes: usize, max_lines: usize) -> Ends<'a> {
+pub fn keep_ends<'a>(
+    head: &'a [u8],
+    tail: &'a [u8],
+    tail_from: usize,
+    size: usize,
+    max_bytes: usize,
+    max_lines: Option<usize>,
+) -> Ends<'a> {
     let head_size = size.min(max_bytes.div_ceil(2));
     let tail_start = size.saturating_sub(max_bytes / 2);
-    let start_len = start_end(head, head_size, max_lines.div_ceil(2), head_size == size, tail_start);
+    let start_len = start_end(
+        head,
+        head_size,
+        max_lines.map(|lines| lines.div_ceil(2)),
+        head_size == size,
+        tail_start,
+    );
     let start = &head[..start_len.min(head.len())];
-    let from = end_start(tail, tail_start.saturating_sub(tail_from), max_lines / 2);
+    let from = end_start(tail, tail_start.saturating_sub(tail_from), max_lines.map(|lines| lines / 2));
     let end = &tail[from.min(tail.len())..];
     let end_cuts_line = !end.is_empty() && tail_from + from > 0 && tail.get(from.saturating_sub(1)).is_some_and(|byte| *byte != b'\n');
     let cut = size.saturating_sub(start.len() + end.len());
@@ -261,8 +286,14 @@ fn tool_file_name() -> String {
 
 /// Save the complete output and render the head + cut note + tail preview.
 pub fn truncate_to(text: &str, limits: &Limits, data_root: &std::path::Path) -> Truncated {
+    truncate_to_options(text, Some(limits.max_lines), limits.max_bytes, data_root)
+}
+
+/// [`truncate_to`] with optional line cap (`None` disables line capping, as
+/// upstream `maxLines: null` for Code Mode shell output re-reads).
+pub fn truncate_to_options(text: &str, max_lines: Option<usize>, max_bytes: usize, data_root: &std::path::Path) -> Truncated {
     let total_lines = count_lines(text);
-    if total_lines <= limits.max_lines && text.len() <= limits.max_bytes {
+    if max_lines.is_none_or(|max_lines| total_lines <= max_lines) && text.len() <= max_bytes {
         return Truncated {
             text: text.to_owned(),
             truncated: false,
@@ -284,7 +315,7 @@ pub fn truncate_to(text: &str, limits: &Limits, data_root: &std::path::Path) -> 
         Some(error) => format!("full output could not be saved: {error}"),
     };
     let bytes = text.as_bytes();
-    let ends = keep_ends(bytes, bytes, 0, bytes.len(), limits.max_bytes, limits.max_lines);
+    let ends = keep_ends(bytes, bytes, 0, bytes.len(), max_bytes, max_lines);
     let parts = [
         String::from_utf8_lossy(ends.start).into_owned(),
         cut_note(&ends, Some(total_lines), &saved),
@@ -309,6 +340,11 @@ pub fn truncate_to(text: &str, limits: &Limits, data_root: &std::path::Path) -> 
 
 pub fn truncate(text: &str, directory: &str) -> Truncated {
     truncate_to(text, &limits_for(directory), &crate::session::global_data_root())
+}
+
+/// Model-facing text of [`truncate`] (upstream `ToolOutput.truncateText`).
+pub fn truncate_text(text: &str, directory: &str) -> String {
+    truncate(text, directory).text
 }
 
 fn mime_extension(mime: &str) -> String {
@@ -472,5 +508,27 @@ mod tests {
         assert!(crlf.text.starts_with("one\n\n[lines 2-3 of 4 cut (12 bytes);"));
         assert!(crlf.text.ends_with("\n\nfour"));
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn keep_ends_without_max_lines_ignores_line_limit_and_cuts_on_bytes() {
+        let mut full = String::new();
+        for i in 1..=5_000 {
+            full.push_str(&format!("l{i:04}\n"));
+        }
+        let bytes = full.as_bytes();
+        let max_bytes = 13_200usize;
+        let tail_from = bytes.len() - max_bytes / 2 - 3;
+        let ends = keep_ends(
+            &bytes[..max_bytes / 2 + 3],
+            &bytes[tail_from..],
+            tail_from,
+            bytes.len(),
+            max_bytes,
+            None,
+        );
+        assert_eq!(newlines_in(ends.start), 1_100);
+        assert_eq!(newlines_in(ends.end), 1_100);
+        assert!(!ends.end_cuts_line);
     }
 }

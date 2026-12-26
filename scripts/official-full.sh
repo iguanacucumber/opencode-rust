@@ -95,7 +95,6 @@ ROWS=(
 	"config.test.ts|A|upstream-a|Real HTTP via startServer; opencode.json on disk; schema decode assertion-side only"
 	"cors.test.ts|C|upstream-b|Direct isAllowedCorsOrigin unit (r10 No); in upstream-b.sh FILES but vacuous TS evidence, Rust not under test"
 	"defect-response.test.ts|C|upstream-c|r51 Rust-served: gated fixture dedicated spawn + fake Database seam (allowlisted SQL on Rust conn) + log bridge (3/3)"
-	"env-secret.test.ts|A|upstream-a|Client over ServerFetch.make handler only; gate via HTTP config update"
 	"event-feed.test.ts|C|NOT-RUN|Permanent: in-process encode counter/throwing encoder/failure instances, no HTTP surface; wire legs active in official_events (encode-once + encoding-failure flipped r53 via seams)"
 	"fetch-option.test.ts|C|upstream-c|r52 Rust-served: gate invert (RUST_SHIM_FETCH_OPTION=1) + token loopback embedder-fetch bridge; Rust owns protocol/status (1/1)"
 	"fetch.test.ts|C|upstream-b|ServerFetch.make only; shim v5 forwards password/cors/version (r10 Yes, fully black-box)"

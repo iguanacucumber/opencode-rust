@@ -938,11 +938,6 @@ static PERMISSION_REQUESTS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static SAVED_PERMISSIONS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static FORM_REQUESTS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static AUTOMATIONS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
-static ENV_SECRETS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
-/// In-memory env_secrets gate override set by PATCH /api/experimental/config;
-/// `None` = derive from the served directory config, OPENCODE_FLAGS, then the
-/// global config file on each call (see `env_secrets_enabled`).
-static ENV_SECRETS_ENABLED: Mutex<Option<bool>> = Mutex::new(None);
 static MCP_SERVERS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 /// In-memory shell records (local and machine). Terminal entries are bounded
 /// at 25 (oldest exit evicted, capture file removed); running entries are
@@ -1111,7 +1106,6 @@ lock_store!(lock_permission_requests, PERMISSION_REQUESTS);
 lock_store!(lock_saved_permissions, SAVED_PERMISSIONS);
 lock_store!(lock_forms, FORM_REQUESTS);
 lock_store!(lock_automations, AUTOMATIONS);
-lock_store!(lock_env_secrets, ENV_SECRETS);
 lock_store!(lock_mcp_servers, MCP_SERVERS);
 lock_store!(lock_shell_runs, SHELL_RUNS);
 
@@ -2014,7 +2008,6 @@ pub fn router() -> Router<crate::AppState> {
             delete(machine_remove).get(machine_name_get_no_route),
         )
         .route("/api/experimental/machine/{name}/update", post(machine_update))
-        .route("/api/experimental/secret", get(secret_list).put(secret_set).delete(secret_remove))
         .route("/api/experimental/push", get(push_get))
         .route(
             "/api/experimental/push/device/{deviceID}",

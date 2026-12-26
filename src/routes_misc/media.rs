@@ -1110,11 +1110,7 @@ pub(crate) fn valid_video_id(id: &str) -> bool {
 }
 
 pub(crate) fn make_video_id() -> String {
-    let hex_part = format!("{:012x}", (crate::types::now_ms() as u64) & 0xffff_ffff_ffff);
-    let generated = crate::types::gen_id("v");
-    let suffix = &generated[2..];
-    let tail: String = suffix.chars().take(14).collect();
-    format!("video_{hex_part}{tail}")
+    format!("video_{}", crate::types::descending_id())
 }
 
 pub(crate) const VIDEO_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
@@ -2566,27 +2562,8 @@ pub(crate) const BLOB_LIST_DEFAULT_LIMIT: usize = 50;
 pub(crate) const BLOB_LIST_MAX_LIMIT: usize = 1000;
 
 pub(crate) fn make_blob_id() -> String {
-    // Upstream `Blob.ID.create` uses descending identifier time ordering so
-    // newest-first list tiebreaks (`created DESC, id ASC`) put newer blobs
-    // first even when two are created within the same millisecond.
-    static LAST: Mutex<(i64, u64)> = Mutex::new((0, 0));
-    let now = crate::types::now_ms();
-    let counter = {
-        let mut state = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if state.0 == now {
-            state.1 = state.1.wrapping_add(1).max(1);
-        } else {
-            state.0 = now;
-            state.1 = 1;
-        }
-        state.1
-    };
-    let current = ((now as u64).wrapping_shl(12)).wrapping_add(counter) & 0xffff_ffff_ffff;
-    let hex_part = format!("{:012x}", (!current) & 0xffff_ffff_ffff);
-    let generated = crate::types::gen_id("b");
-    let suffix = &generated[2..];
-    let tail: String = suffix.chars().take(14).collect();
-    format!("blob_{hex_part}{tail}")
+    // Upstream `Blob.ID.create` uses descending identifier time ordering.
+    format!("blob_{}", crate::types::descending_id())
 }
 
 pub(crate) fn blob_not_found(id: &str) -> axum::response::Response {

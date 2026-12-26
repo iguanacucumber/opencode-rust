@@ -157,6 +157,33 @@ fn effort_variant(effort: &str) -> Value {
     (**canonical).clone()
 }
 
+fn persistent_variant() -> Value {
+    json!({
+        "id": "persistent",
+        "settings": {
+            "reasoningEffort": "disabled",
+            "reasoningSummary": "auto",
+            "include": ["reasoning.encrypted_content"]
+        }
+    })
+}
+
+fn variant_for_effort(effort: &str, responses: bool) -> Value {
+    if responses && effort == "disabled" {
+        persistent_variant()
+    } else {
+        effort_variant(effort)
+    }
+}
+
+fn effort_variants_with(efforts: &[&str], responses: bool) -> Arc<[Value]> {
+    efforts
+        .iter()
+        .map(|effort| variant_for_effort(effort, responses))
+        .collect::<Vec<_>>()
+        .into()
+}
+
 fn effort_variants(efforts: &[&str]) -> Arc<[Value]> {
     // Share whole variant slices per effort list as well as individual
     // variant values. Without this, every model built its own deep-cloned
@@ -393,7 +420,7 @@ fn is_reasoning(raw: &impl RawFields) -> bool {
 /// are declared (`toggle`/`budget_tokens` — no effort values to derive and
 /// none invented); else the default effort set for reasoning models, and
 /// `[]` for non-reasoning models.
-fn variants_for(raw: &impl RawFields) -> Arc<[Value]> {
+fn variants_for(raw: &impl RawFields, package: &str) -> Arc<[Value]> {
     if let Some(variants) = raw.field("variants").and_then(Value::as_array).filter(|v| !v.is_empty()) {
         let variants: Vec<Value> = variants.iter().filter(|v| v.is_object()).cloned().collect();
         if !variants.is_empty() {
@@ -402,7 +429,10 @@ fn variants_for(raw: &impl RawFields) -> Arc<[Value]> {
     }
     let efforts = explicit_efforts(raw);
     if !efforts.is_empty() {
-        return effort_variants(&efforts.iter().map(String::as_str).collect::<Vec<_>>());
+        return effort_variants_with(
+            &efforts.iter().map(String::as_str).collect::<Vec<_>>(),
+            package.contains("responses"),
+        );
     }
     if has_reasoning_options(raw) {
         return Arc::from([]);
@@ -449,7 +479,7 @@ fn capabilities_for_owned(raw: &mut RawModel) -> Value {
     }
 }
 
-fn variants_for_owned(raw: &mut RawModel) -> Arc<[Value]> {
+fn variants_for_owned(raw: &mut RawModel, package: &str) -> Arc<[Value]> {
     if let Some(Value::Array(items)) = raw.variants.take() {
         let variants: Vec<Value> = items.into_iter().filter(Value::is_object).collect();
         if !variants.is_empty() {
@@ -458,7 +488,10 @@ fn variants_for_owned(raw: &mut RawModel) -> Arc<[Value]> {
     }
     let efforts = explicit_efforts(raw);
     if !efforts.is_empty() {
-        return effort_variants(&efforts.iter().map(String::as_str).collect::<Vec<_>>());
+        return effort_variants_with(
+            &efforts.iter().map(String::as_str).collect::<Vec<_>>(),
+            package.contains("responses"),
+        );
     }
     if has_reasoning_options(raw) {
         return Arc::from([]);
@@ -476,16 +509,25 @@ fn value_into_string(value: Option<Value>) -> Option<String> {
     }
 }
 
+fn raw_model_settings(compatibility: Option<&Value>, base_url: &str) -> Value {
+    let mut settings = Map::new();
+    settings.insert("baseURL".to_owned(), Value::String(base_url.to_owned()));
+    if let Some(object) = compatibility.and_then(Value::as_object).filter(|object| !object.is_empty()) {
+        settings.insert("compatibility".to_owned(), Value::Object(object.clone()));
+    }
+    Value::Object(settings)
+}
+
 fn to_model_info_owned(provider: &ProviderCatalog, key: Option<&str>, mut raw: RawModel) -> Option<ModelInfo> {
-    let id = value_into_string(raw.id.take())
-        .or_else(|| key.filter(|s| !s.is_empty()).map(str::to_owned))?;
+    let id = value_into_string(raw.id.take()).or_else(|| key.filter(|s| !s.is_empty()).map(str::to_owned))?;
     let name = value_into_string(raw.name.take()).unwrap_or_else(|| id.clone());
-    let variants = variants_for_owned(&mut raw);
+    let variants = variants_for_owned(&mut raw, provider.package);
     let capabilities = capabilities_for_owned(&mut raw);
     let cost = raw.cost.take().filter(|v| !v.is_null()).map(Arc::from);
     let limit = raw.limit.take().filter(|v| !v.is_null()).map(Arc::from);
     let model_type = value_into_string(raw.model_type.take()).unwrap_or_else(|| "chat".to_owned());
     let family = value_into_string(raw.family.take());
+    let settings = raw_model_settings(raw.compatibility.take().as_ref(), provider.base_url);
     Some(ModelInfo {
         id: id.clone(),
         model_id: id,
@@ -494,7 +536,7 @@ fn to_model_info_owned(provider: &ProviderCatalog, key: Option<&str>, mut raw: R
         family,
         name,
         package: Some(provider.package.to_owned()),
-        settings: json!({"baseURL": provider.base_url}).into(),
+        settings: settings.into(),
         headers: provider.headers.clone().into(),
         capabilities: capabilities.into(),
         variants,
@@ -537,10 +579,10 @@ fn to_model_info(provider: &ProviderCatalog, key: Option<&str>, raw: &impl RawFi
             .map(|s| s.to_owned()),
         name,
         package: Some(provider.package.to_owned()),
-        settings: json!({"baseURL": provider.base_url}).into(),
+        settings: raw_model_settings(raw.field("compatibility"), provider.base_url).into(),
         headers: provider.headers.clone().into(),
         capabilities: capabilities_for(raw).into(),
-        variants: variants_for(raw),
+        variants: variants_for(raw, provider.package),
         cost: raw.field("cost").filter(|v| !v.is_null()).cloned().map(Arc::from),
         limit: raw.field("limit").filter(|v| !v.is_null()).cloned().map(Arc::from),
         enabled: true,
@@ -1342,6 +1384,7 @@ impl<'de> serde::de::Visitor<'de> for ModelsVisitor<'_> {
 #[derive(Default)]
 struct RawModel {
     id: Option<Value>,
+    compatibility: Option<Value>,
     name: Option<Value>,
     model_type: Option<Value>,
     family: Option<Value>,
@@ -1364,6 +1407,7 @@ impl RawFields for RawModel {
     fn field(&self, key: &str) -> Option<&Value> {
         match key {
             "id" => self.id.as_ref(),
+            "compatibility" => self.compatibility.as_ref(),
             "name" => self.name.as_ref(),
             "type" => self.model_type.as_ref(),
             "family" => self.family.as_ref(),
@@ -1428,6 +1472,7 @@ impl<'de> serde::de::Visitor<'de> for ModelVisitor<'_> {
         while let Some(field) = map.next_key::<String>()? {
             match field.as_str() {
                 "id" => raw.id = Some(map.next_value()?),
+                "compatibility" => raw.compatibility = Some(map.next_value()?),
                 "name" => raw.name = Some(map.next_value()?),
                 "type" => raw.model_type = Some(map.next_value()?),
                 "family" => raw.family = Some(map.next_value()?),
@@ -1491,18 +1536,208 @@ impl<'de> serde::de::Visitor<'de> for ModelVisitor<'_> {
     }
 }
 
-fn config_settings(provider: &Value, model: &Value) -> Value {
-    for source in [model, provider] {
-        if let Some(settings) = source.get("settings").filter(|v| v.as_object().is_some_and(|o| !o.is_empty())) {
-            return settings.clone();
+const BEDROCK_INHERITED_KEYS: &[&str] = &[
+    "profile",
+    "credentials",
+    "auth",
+    "accessKeyId",
+    "secretAccessKey",
+    "sessionToken",
+    "credentialProvider",
+    "bearerToken",
+    "endpoint",
+];
+const AZURE_CONNECTION_KEYS: &[&str] = &["resourceName", "apiVersion", "useDeploymentBasedUrls"];
+const VERTEX_CONNECTION_KEYS: &[&str] = &["project", "location"];
+const CLOUDFLARE_CONNECTION_KEYS: &[&str] = &["accountId"];
+
+fn package_provider_target(package: &str) -> Option<&'static str> {
+    let package = package.trim().to_ascii_lowercase();
+    if package.is_empty() {
+        return None;
+    }
+    if package == "@opencode/ai/protocols/openai-transcription" || package == "@opencode/ai/providers/openai-compatible/transcriptions" {
+        return Some("openai-compatible");
+    }
+    if package.contains("amazon-bedrock") || package.contains("bedrock") {
+        return Some("amazon-bedrock");
+    }
+    if package.contains("alibaba") {
+        return Some("alibaba");
+    }
+    if package.contains("google-vertex") {
+        return Some("google-vertex");
+    }
+    if package.contains("azure") {
+        return Some("azure");
+    }
+    if package.contains("cloudflare-workers-ai") {
+        return Some("cloudflare-workers-ai");
+    }
+    if package.contains("anthropic") {
+        return Some("anthropic");
+    }
+    if package.contains("openrouter") {
+        return Some("openrouter");
+    }
+    if package.contains("openai-compatible") {
+        return Some("openai-compatible");
+    }
+    if package.contains("openai") {
+        return Some("openai");
+    }
+    if package.contains("google") || package.contains("gemini") {
+        return Some("google");
+    }
+    if package.starts_with("@opencode/ai/") {
+        return Some("other");
+    }
+    None
+}
+
+fn filter_inherited_provider_settings(provider_id: &str, provider: &Value, model_package: Option<&str>, settings: &mut Map<String, Value>) {
+    let canonical = provider
+        .get("canonical")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty());
+    let provider_package = provider.get("package").and_then(Value::as_str);
+    let provider_target = provider_package.and_then(package_provider_target);
+    let bedrock_provider = canonical.is_some_and(|id| id.eq_ignore_ascii_case("amazon-bedrock"))
+        || provider_id.eq_ignore_ascii_case("amazon-bedrock")
+        || provider_target == Some("amazon-bedrock");
+    if bedrock_provider {
+        // A foreign package keeps its own settings; Alibaba still reads region.
+        if let Some(target) = model_package.and_then(package_provider_target)
+            && target != "amazon-bedrock"
+        {
+            let mut keys: Vec<&str> = BEDROCK_INHERITED_KEYS.to_vec();
+            if target != "alibaba" {
+                keys.push("region");
+            }
+            for key in keys {
+                settings.remove(key);
+            }
+        }
+        return;
+    }
+    let scope = canonical.unwrap_or(provider_id);
+    let connection_keys = if scope.eq_ignore_ascii_case("google-vertex") || provider_target == Some("google-vertex") {
+        Some(("@opencode/ai/providers/google-vertex", VERTEX_CONNECTION_KEYS))
+    } else if scope.eq_ignore_ascii_case("azure") {
+        Some(("@opencode/ai/providers/azure", AZURE_CONNECTION_KEYS))
+    } else if scope.eq_ignore_ascii_case("cloudflare-workers-ai") || provider_target == Some("cloudflare-workers-ai") {
+        Some(("@opencode/ai/providers/cloudflare-workers-ai", CLOUDFLARE_CONNECTION_KEYS))
+    } else {
+        None
+    };
+    if let Some((package_prefix, keys)) = connection_keys {
+        let specifier = model_package.or(provider_package).unwrap_or("");
+        if !specifier.starts_with(package_prefix) {
+            for key in keys {
+                settings.remove(*key);
+            }
         }
     }
-    for source in [model, provider] {
+}
+
+fn config_settings(provider_id: &str, provider: &Value, model: &Value) -> Value {
+    let model_package = model
+        .get("package")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            provider
+                .get("package")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+        });
+    let provider_region = provider
+        .get("settings")
+        .and_then(|settings| settings.get("region"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned);
+    let mut settings = Map::new();
+    if let Some(provider_settings) = provider.get("settings").and_then(Value::as_object).filter(|o| !o.is_empty()) {
+        settings = provider_settings.clone();
+        filter_inherited_provider_settings(provider_id, provider, model_package, &mut settings);
+    }
+    for source in [provider, model] {
         if let Some(base_url) = source.get("baseURL").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            return json!({"baseURL": base_url});
+            settings
+                .entry("baseURL".to_owned())
+                .or_insert_with(|| Value::String(base_url.to_owned()));
         }
     }
-    json!({})
+    if let Some(model_settings) = model.get("settings").and_then(Value::as_object) {
+        for (key, value) in model_settings {
+            settings.insert(key.clone(), value.clone());
+        }
+    }
+    // Catalog Bedrock URLs are model settings while `region` is a provider setting.
+    let region = settings
+        .get("region")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .or(provider_region);
+    if let (Some(region), Some(base_url)) = (
+        region.as_deref(),
+        settings
+            .get("baseURL")
+            .and_then(Value::as_str)
+            .filter(|value| value.contains("${AWS_REGION}")),
+    ) {
+        let prepared = base_url.replace("${AWS_REGION}", region.trim());
+        settings.insert("baseURL".to_owned(), Value::String(prepared));
+    }
+    Value::Object(settings)
+}
+
+/// Merge config/provider `compatibility` objects and embed them in model settings
+/// (the existing internal settings surface) so protocol adapters can read them
+/// without adding a top-level `ModelInfo` field. `compatibility` is a reserved
+/// request-body key, so it never leaks into provider request bodies.
+fn config_compatibility(provider: &Value, model: &Value) -> Option<Value> {
+    let mut out = Map::new();
+    for source in [
+        provider.get("compatibility"),
+        provider.get("settings").and_then(|value| value.get("compatibility")),
+        model.get("compatibility"),
+        model.get("settings").and_then(|value| value.get("compatibility")),
+    ] {
+        if let Some(object) = source.and_then(Value::as_object) {
+            for (key, value) in object {
+                out.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+fn config_model_settings(provider_id: &str, provider: &Value, model: &Value) -> Value {
+    let mut settings = config_settings(provider_id, provider, model);
+    if let Some(compatibility) = config_compatibility(provider, model) {
+        match settings.as_object_mut() {
+            Some(object) => {
+                let merged = match object.get("compatibility").and_then(Value::as_object) {
+                    Some(existing) => {
+                        let mut map = existing.clone();
+                        if let Some(overlay) = compatibility.as_object() {
+                            for (key, value) in overlay {
+                                map.insert(key.clone(), value.clone());
+                            }
+                        }
+                        Value::Object(map)
+                    }
+                    None => compatibility,
+                };
+                object.insert("compatibility".to_string(), merged);
+            }
+            None => settings = json!({"compatibility": compatibility}),
+        }
+    }
+    settings
 }
 
 fn config_headers(provider: &Value, model: &Value) -> BTreeMap<String, String> {
@@ -1600,7 +1835,7 @@ pub fn config_models(cfg: &Value) -> Vec<ModelInfo> {
                         .filter(|s| !s.is_empty())
                         .or_else(|| provider.get("package").and_then(Value::as_str).filter(|s| !s.is_empty()))
                         .map(|s| s.to_owned()),
-                    settings: config_settings(provider, raw).into(),
+                    settings: config_model_settings(provider_id, provider, raw).into(),
                     headers: config_headers(provider, raw).into(),
                     capabilities: capabilities_for(raw).into(),
                     variants: config_variants(raw),
@@ -1724,11 +1959,7 @@ impl InternPool {
 async fn fetch_live_catalog() -> anyhow::Result<(Vec<ModelInfo>, VoiceCatalog)> {
     use futures_util::StreamExt as _;
 
-    let response = crate::http_client()
-        .get(MODELS_DEV_URL)
-        .send()
-        .await?
-        .error_for_status()?;
+    let response = crate::http_client().get(MODELS_DEV_URL).send().await?.error_for_status()?;
     // Stream the body into a parked parser thread instead of buffering the
     // whole models.dev document (~7 MiB) in memory first. Four chunks in
     // flight is enough to keep the socket busy without retaining the body.
@@ -1760,23 +1991,31 @@ async fn fetch_live_catalog() -> anyhow::Result<(Vec<ModelInfo>, VoiceCatalog)> 
     Ok((parsed.models, parsed.voices))
 }
 
-async fn refresh_with_voices() -> (Vec<ModelInfo>, Option<VoiceCatalog>) {
+async fn refresh_with_voices() -> Option<(Vec<ModelInfo>, Option<VoiceCatalog>)> {
     match fetch_live_catalog().await {
-        Ok((models, voices)) if !models.is_empty() => (models, (!voices.is_empty()).then_some(voices)),
-        Ok(_) => (fallback_models(), None),
+        Ok((models, voices)) if !models.is_empty() => Some((models, (!voices.is_empty()).then_some(voices))),
+        Ok(_) => {
+            tracing::warn!("models.dev refresh returned no usable models; keeping existing catalog");
+            None
+        }
         Err(err) => {
-            tracing::warn!("models.dev refresh failed ({err}); using fallback catalog");
-            (fallback_models(), None)
+            tracing::warn!("models.dev refresh failed ({err}); keeping existing catalog");
+            None
         }
     }
 }
 
+fn refresh_with_existing(existing: &[ModelInfo], refreshed: Option<Vec<ModelInfo>>) -> Vec<ModelInfo> {
+    refreshed.filter(|models| !models.is_empty()).unwrap_or_else(|| existing.to_vec())
+}
+
 /// Fetch the live catalog from models.dev, filtered to `opencode-go` and
 /// `openrouter`. On any failure (request error, error status, malformed
-/// JSON, or no supported models) returns the curated fallback catalog.
+/// JSON, or no supported models) returns `existing` unchanged instead of
+/// replacing it with the fallback catalog.
 #[allow(dead_code)]
-pub async fn refresh(_existing: &[ModelInfo]) -> Vec<ModelInfo> {
-    refresh_with_voices().await.0
+pub async fn refresh(existing: &[ModelInfo]) -> Vec<ModelInfo> {
+    refresh_with_existing(existing, refresh_with_voices().await.map(|(models, _)| models))
 }
 
 /// Catalog activation mode for `provider_id`, as reported by
@@ -2546,9 +2785,8 @@ pub(crate) fn models_body(models: &[ModelInfo], location_dir: &str) -> String {
 /// later config edit can re-enable refresh. Timeouts and empty
 /// results keep the existing registry/cache untouched and back off
 /// exponentially (see `next_refresh_delay`); success resets the
-/// failure count. Note `refresh` itself is infallible — it returns
-/// the fallback catalog on fetch errors — so today only a timeout
-/// or an empty result counts as a failure here.
+/// failure count. Fetch errors and unusable/empty catalogs return
+/// `None` so the existing registry/cache stay untouched.
 ///
 /// Never returns; spawn it (e.g. with `tokio::spawn`, owning the
 /// registry/cache borrows' sources in the spawned task).
@@ -2576,11 +2814,8 @@ pub async fn refresh_loop(
             tokio::time::sleep(next_refresh_delay(0, REFRESH_FAILURE_BASE_SECS)).await;
             continue;
         }
-        let existing_len = registry.models.read().map(|g| g.len()).unwrap_or(0);
         match tokio::time::timeout(REFRESH_TIMEOUT, refresh_with_voices()).await {
-            // refresh falls back to the 3-model curated set on fetch error;
-            // never let that clobber a larger live/disk catalog.
-            Ok((models, voices)) if models.len() > 3 || existing_len <= 3 => {
+            Ok(Some((models, voices))) => {
                 consecutive_failures = 0;
                 let cfg = crate::config::load(&directory).raw;
                 let extra = config_models(&cfg);
@@ -2613,9 +2848,9 @@ pub async fn refresh_loop(
                     save_cached_voices(&voices);
                 }
             }
-            Ok(_) => {
+            Ok(None) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
-                tracing::warn!("catalog refresh returned no models; keeping existing catalog");
+                tracing::warn!("catalog refresh returned no usable models; keeping existing catalog");
             }
             Err(_) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
@@ -2623,6 +2858,22 @@ pub async fn refresh_loop(
             }
         }
         tokio::time::sleep(next_refresh_delay(consecutive_failures, REFRESH_FAILURE_BASE_SECS)).await;
+    }
+}
+
+#[cfg(test)]
+mod refresh_existing_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_failure_or_empty_keeps_existing_catalog() {
+        let existing = fallback_models();
+        assert_eq!(refresh_with_existing(&existing, None).len(), existing.len());
+        assert_eq!(refresh_with_existing(&existing, Some(Vec::new())).len(), existing.len());
+        let one = vec![existing[0].clone()];
+        let replacement = refresh_with_existing(&existing, Some(one.clone()));
+        assert_eq!(replacement.len(), 1);
+        assert_eq!(replacement[0].id, one[0].id);
     }
 }
 
@@ -3793,5 +4044,145 @@ mod voice_catalog_tests {
         assert_eq!(loaded["openai"].len(), 1);
         assert_eq!(loaded["openai"][0].id, "keep");
         cleanup(&dir);
+    }
+    #[test]
+    fn config_settings_filter_foreign_bedrock_and_vertex_connection_settings() {
+        let cfg = json!({
+            "providers": {
+                "proxy": {
+                    "canonical": "amazon-bedrock",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "settings": {
+                        "region": "us-east-1",
+                        "profile": "work",
+                        "auth": "sigv4",
+                        "credentials": {"accessKeyId": "fixture", "secretAccessKey": "fixture"},
+                        "custom_option": "keep"
+                    },
+                    "models": {
+                        "chat": {"settings": {"baseURL": "https://proxy.${AWS_REGION}.example.com/v1"}},
+                        "audio": {
+                            "type": "transcription",
+                            "package": "@opencode/ai/protocols/openai-transcription",
+                            "settings": {"baseURL": "https://proxy.${AWS_REGION}.example.com/v1"}
+                        },
+                        "override": {
+                            "settings": {"baseURL": "https://proxy.example.com/v1", "region": "model-region"},
+                            "variants": [{"id": "local", "settings": {"region": "variant-region"}}]
+                        },
+                        "custom": {"package": "custom-provider"},
+                        "alibaba": {"package": "@opencode/ai/providers/alibaba/chat"}
+                    }
+                },
+                "model-garden": {
+                    "canonical": "google-vertex",
+                    "package": "@opencode/ai/providers/anthropic",
+                    "settings": {
+                        "baseURL": "https://proxy.example.com/v1",
+                        "project": "my-project",
+                        "location": "global",
+                        "custom_option": "keep"
+                    },
+                    "models": {"claude": {}}
+                }
+            }
+        });
+        let models = config_models(&cfg);
+        let find = |provider: &str, id: &str| {
+            models
+                .iter()
+                .find(|model| model.provider_id == provider && model.id == id)
+                .unwrap_or_else(|| panic!("missing {provider}/{id}: {models:?}"))
+        };
+        let chat = find("proxy", "chat");
+        assert_eq!(chat.settings["custom_option"], json!("keep"));
+        assert_eq!(chat.settings["baseURL"], json!("https://proxy.us-east-1.example.com/v1"));
+        for removed in ["region", "profile", "auth", "credentials"] {
+            assert!(
+                chat.settings.get(removed).is_none(),
+                "{removed} leaked into chat settings: {chat:?}"
+            );
+        }
+        let audio = find("proxy", "audio");
+        assert_eq!(audio.settings["baseURL"], json!("https://proxy.us-east-1.example.com/v1"));
+        assert_eq!(audio.settings["custom_option"], json!("keep"));
+        assert!(audio.settings.get("region").is_none());
+        let custom = find("proxy", "custom");
+        assert_eq!(custom.settings["region"], json!("us-east-1"));
+        assert_eq!(custom.settings["profile"], json!("work"));
+        let alibaba = find("proxy", "alibaba");
+        assert_eq!(alibaba.settings["region"], json!("us-east-1"));
+        assert!(alibaba.settings.get("profile").is_none());
+        let overridden = find("proxy", "override");
+        assert_eq!(overridden.settings["region"], json!("model-region"));
+        let with_variant = crate::providers::openrouter::with_variant(overridden, Some("local"));
+        assert_eq!(with_variant.settings["region"], json!("variant-region"));
+        let garden = find("model-garden", "claude");
+        assert_eq!(garden.settings["baseURL"], json!("https://proxy.example.com/v1"));
+        assert_eq!(garden.settings["custom_option"], json!("keep"));
+        assert!(garden.settings.get("project").is_none());
+        assert!(garden.settings.get("location").is_none());
+    }
+
+    #[test]
+    fn config_models_preserve_provider_and_model_compatibility() {
+        let cfg = json!({
+            "providers": {
+                "custom": {
+                    "compatibility": {"requireAssistantAfterTool": true, "supportsPromptCacheKey": false},
+                    "models": {
+                        "m": {
+                            "compatibility": {"supportsSystemUpdates": true, "supportsPromptCacheKey": true}
+                        }
+                    }
+                }
+            }
+        });
+        let models = config_models(&cfg);
+        let compatibility = &models[0].settings["compatibility"];
+        assert_eq!(compatibility["requireAssistantAfterTool"], json!(true));
+        assert_eq!(compatibility["supportsSystemUpdates"], json!(true));
+        assert_eq!(compatibility["supportsPromptCacheKey"], json!(true));
+    }
+
+    #[test]
+    fn responses_models_declaring_disabled_effort_get_persistent_variant() {
+        let payload = json!({
+            "opencode-go": {"models": {
+                "gpt-6.3-astra": {
+                    "id": "gpt-6.3-astra",
+                    "reasoning": true,
+                    "reasoning_options": [{"type": "effort", "values": ["disabled", "low", "high"]}]
+                }
+            }},
+            "openrouter": {"models": {
+                "anthropic/claude-test": {
+                    "id": "anthropic/claude-test",
+                    "reasoning": true,
+                    "reasoning_options": [{"type": "effort", "values": ["disabled", "low", "high"]}]
+                }
+            }}
+        });
+        let models = parse_models_dev(&payload);
+        let go = models.iter().find(|model| model.id == "gpt-6.3-astra").expect("go model");
+        let ids: Vec<&str> = go.variants.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, ["persistent", "low", "high"]);
+        assert_eq!(
+            go.variants[0],
+            json!({
+                "id": "persistent",
+                "settings": {
+                    "reasoningEffort": "disabled",
+                    "reasoningSummary": "auto",
+                    "include": ["reasoning.encrypted_content"]
+                }
+            })
+        );
+        let non_responses = models
+            .iter()
+            .find(|model| model.id == "anthropic/claude-test")
+            .expect("openrouter model");
+        let ids: Vec<&str> = non_responses.variants.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, ["disabled", "low", "high"]);
     }
 }

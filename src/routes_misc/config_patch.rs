@@ -455,7 +455,7 @@ pub(crate) fn apply_config_patch(text: &str, patch: &Value) -> Result<String, St
         let Some(exp_obj) = experimental.as_object() else {
             return Err("experimental must be an object".to_string());
         };
-        for key in ["mcp_apps", "env_secrets"] {
+        for key in ["mcp_apps"] {
             if let Some(v) = exp_obj.get(key) {
                 let value = match v {
                     Value::Null => None,
@@ -509,12 +509,6 @@ pub(crate) async fn config_patch(body: axum::body::Bytes) -> impl IntoResponse {
             return err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(&message)).into_response();
         }
     };
-    // env_secrets gate overlay: PATCH false/null must re-lock the endpoints
-    // (the previous `!is_null` mapping turned an explicit false into enabled).
-    if let Some(enabled) = parsed.pointer("/experimental/env_secrets") {
-        let value = enabled.as_bool().unwrap_or(false);
-        *ENV_SECRETS_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
-    }
     if let Some(parent) = filepath.parent() {
         if std::fs::create_dir_all(parent).is_err() {
             let message = format!("Failed to write config: {}", filepath.display());
@@ -535,34 +529,4 @@ pub(crate) async fn config_patch(body: axum::body::Bytes) -> impl IntoResponse {
         .into_response();
     }
     StatusCode::NO_CONTENT.into_response()
-}
-
-pub(crate) fn env_secrets_enabled(directory: &str) -> bool {
-    // Explicit key in the served directory's config chain (written directly
-    // to <directory>/opencode.json{,c} or an ancestor) wins.
-    if let Some(v) = dir_config_raw(directory)
-        .pointer("/experimental/env_secrets")
-        .and_then(|v| v.as_bool())
-    {
-        return v;
-    }
-    // PATCH /api/experimental/config overlay for this process.
-    if let Some(v) = *ENV_SECRETS_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) {
-        return v;
-    }
-    if let Ok(flags) = std::env::var("OPENCODE_FLAGS") {
-        if flags.split(|c: char| c == ',' || c.is_whitespace()).any(|t| t == "env_secrets") {
-            return true;
-        }
-    }
-    // Global config file (pick_global_config_file also resolves the shim's
-    // per-test global dir, where config_patch persisted the PATCHed value).
-    let path = pick_global_config_file();
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        let parsed = parse_jsonc_value(&text);
-        if let Some(v) = parsed.pointer("/experimental/env_secrets").and_then(|v| v.as_bool()) {
-            return v;
-        }
-    }
-    false
 }

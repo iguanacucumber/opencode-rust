@@ -8,6 +8,10 @@ use std::thread;
 use std::time::Duration;
 
 const MAX_OUTPUT_BYTES: usize = 100_000;
+/// Upstream `ShellTool.CODEMODE_MAX_BYTES`: nested Code Mode shell results keep at least this much.
+pub const CODEMODE_MAX_BYTES: usize = 1024 * 1024;
+/// Upstream `ShellCapture.MAX_RESULT_BYTES`: upper bound for configured/Code Mode shell captures.
+pub const SHELL_MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GREP_LINES: usize = 200;
 /// Upstream `FileSystem.DEFAULT_SEARCH_LIMIT` for `glob`.
 const MAX_GLOB_RESULTS: usize = 100;
@@ -40,7 +44,7 @@ fn build_tool_defs() -> Vec<ToolDef> {
         ToolDef {
             name: "read".into(),
             description: "Read the contents of a file or directory. Supports text files, images, and PDFs. Each text line is prefixed by its 1-based line number as `<line>: <content>`. The prefix is for reference and is not part of the file content. Directory entries are returned one per line. Use offset and limit to read large files or directories in sections.".into(),
-            parameters: serde_json::json!({"type":"object","properties":{"filePath":{"type":"string"},"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["filePath"]}),
+            parameters: serde_json::json!({"type":"object","properties":{"filePath":{"type":"string"},"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer","exclusiveMinimum":0}},"required":["filePath"]}),
             freeform: None,
         },
         ToolDef {
@@ -342,7 +346,7 @@ It is important to remember:
             }),
             freeform: None,
         },
-        crate::codemode::execute_tool_def(false, false, true),
+        crate::codemode::execute_tool_def(false, false),
         ToolDef {
             name: "cancel".into(),
             description: "Cancel background work by the id from its <background-result> tag or the call that started it. A cancelled job sends no <background-result>; this call's result is the last word on it.".into(),
@@ -2549,8 +2553,7 @@ pub fn visible_tool_defs(directory: &str) -> Vec<ToolDef> {
 }
 
 pub(crate) fn visible_tool_defs_shared(directory: &str) -> Arc<Vec<ToolDef>> {
-    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, (u64, Arc<Vec<ToolDef>>)>>> =
-        std::sync::Mutex::new(None);
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, (u64, Arc<Vec<ToolDef>>)>>> = std::sync::Mutex::new(None);
     let signature = crate::config::tools_config_signature(directory);
     let key = directory.to_string();
     {
@@ -2576,8 +2579,7 @@ pub(crate) fn visible_tool_defs_shared(directory: &str) -> Arc<Vec<ToolDef>> {
     let todo_on = flag("todo");
     let full_codemode = flag("full_codemode");
     let codemode_repl = flag("codemode_repl");
-    let codemode_wait = flag("codemode_wait");
-    let mut defs: Vec<ToolDef> = tool_defs_shared()
+    let defs: Vec<ToolDef> = tool_defs_shared()
         .iter()
         .cloned()
         .filter(|def| machines_on || !is_machine_tool(&def.name))
@@ -2586,24 +2588,12 @@ pub(crate) fn visible_tool_defs_shared(directory: &str) -> Arc<Vec<ToolDef>> {
         .filter(|def| full_codemode || def.name != "cancel")
         .map(|def| {
             if def.name == crate::codemode::TOOL_NAME {
-                crate::codemode::execute_tool_def(full_codemode, codemode_repl, codemode_wait)
+                crate::codemode::execute_tool_def(full_codemode, codemode_repl)
             } else {
                 def
             }
         })
         .collect();
-    if full_codemode && codemode_wait && !flag("subagent_join") {
-        defs.push(ToolDef {
-            name: "wait".into(),
-            description: "Pause until a background job you started finishes. Call it only when you have no other work. It returns as soon as a job finishes, with that job's result, when a user message or automation arrives, or right away if nothing is running. After about 4.5 minutes it returns with the jobs still running and how long each has run; call it again to keep waiting. A result returned here isn't sent again as a <background-result>.".into(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            freeform: None,
-        });
-    }
     let docs = crate::config::policy_documents_shared(directory);
     let defs = filter_denied_tool_defs_with(defs, |action, resource| {
         crate::routes_misc::policy_match_effect_in_documents(&docs, action, resource)
@@ -2616,13 +2606,6 @@ pub(crate) fn visible_tool_defs_shared(directory: &str) -> Arc<Vec<ToolDef>> {
     }
     map.insert(key, (signature, Arc::clone(&defs)));
     defs
-}
-
-/// Whether the top-level `wait` tool is offered (upstream `waitOffered`).
-pub(crate) fn wait_offered(directory: &str) -> bool {
-    let flags = crate::config::resolved_feature_flags(directory);
-    let flag = |key: &str| flags.get(key).and_then(Value::as_bool).unwrap_or(false);
-    flag("full_codemode") && flag("codemode_wait") && !flag("subagent_join")
 }
 
 // --- Machine tools (round46 P3, upstream `tool/plugin/machine.ts`) ---
@@ -3475,26 +3458,22 @@ pub fn execute_with_metadata(name: &str, args: &Value, cwd: &Path) -> (String, O
 /// `Tool.Content[]` parts for persistence and event publication.
 pub fn execute_with_content(name: &str, args: &Value, cwd: &Path) -> (String, Option<Value>, Option<Vec<Value>>) {
     if name == "bash" || name == "shell" {
-        let Some(cmd) = shell_command_string(args) else {
-            return ("Error: command is required".to_string(), None, None);
-        };
-        let workdir = shell_workdir_string(args);
-        let effective_cwd = match validate_workdir(cwd, workdir.as_deref().unwrap_or("")) {
-            Ok(p) => p,
-            Err(e) => return (e, None, None),
-        };
-        let timeout_ms = timeout_number_arg(args, "timeout")
-            .filter(|ms| *ms > 0)
-            .unwrap_or(DEFAULT_BASH_TIMEOUT_MS);
-        let raw = run_bash(&cmd, &effective_cwd, timeout_ms);
-        let (body, suffix) = match raw.rfind('\n') {
-            Some(pos) if raw[pos + 1..].starts_with("(exit ") && raw.ends_with(')') => (&raw[..pos], &raw[pos..]),
-            _ => (raw.as_str(), ""),
-        };
-        let truncated = crate::tool_output::truncate(body, &cwd.display().to_string());
-        let metadata = truncated.metadata();
-        return (format!("{}{}", truncated.text, suffix), Some(metadata), None);
+        return execute_shell_with_content(args, cwd, false);
     }
+    execute_non_shell_with_content(name, args, cwd)
+}
+
+/// Nested Code Mode tool execution: shell output is re-read with a 1 MiB floor
+/// (or larger configured `tool_output.max_bytes`, capped at 64 MiB), no line
+/// cap, and the direct model-facing result stays default-limited elsewhere.
+pub fn execute_with_content_codemode(name: &str, args: &Value, cwd: &Path) -> (String, Option<Value>, Option<Vec<Value>>) {
+    if name == "bash" || name == "shell" {
+        return execute_shell_with_content(args, cwd, true);
+    }
+    execute_non_shell_with_content(name, args, cwd)
+}
+
+fn execute_non_shell_with_content(name: &str, args: &Value, cwd: &Path) -> (String, Option<Value>, Option<Vec<Value>>) {
     let mut content: Option<Vec<Value>> = None;
     let text = execute_text(name, args, cwd, &mut content);
     let (text, metadata) = crate::tool_output::apply_to_metadata(text, &cwd.display().to_string(), None);
@@ -3507,6 +3486,34 @@ pub fn execute_with_content(name: &str, args: &Value, cwd: &Path) -> (String, Op
         }
     }
     (text, metadata, content)
+}
+
+fn execute_shell_with_content(args: &Value, cwd: &Path, codemode: bool) -> (String, Option<Value>, Option<Vec<Value>>) {
+    let Some(cmd) = shell_command_string(args) else {
+        return ("Error: command is required".to_string(), None, None);
+    };
+    let workdir = shell_workdir_string(args);
+    let effective_cwd = match validate_workdir(cwd, workdir.as_deref().unwrap_or("")) {
+        Ok(p) => p,
+        Err(e) => return (e, None, None),
+    };
+    let timeout_ms = timeout_number_arg(args, "timeout")
+        .filter(|ms| *ms > 0)
+        .unwrap_or(DEFAULT_BASH_TIMEOUT_MS);
+    let raw = run_bash(&cmd, &effective_cwd, timeout_ms);
+    let (body, suffix) = match raw.rfind('\n') {
+        Some(pos) if raw[pos + 1..].starts_with("(exit ") && raw.ends_with(')') => (&raw[..pos], &raw[pos..]),
+        _ => (raw.as_str(), ""),
+    };
+    let truncated = if codemode {
+        let configured = crate::tool_output::limits_for(&cwd.display().to_string()).max_bytes;
+        let max_bytes = configured.max(CODEMODE_MAX_BYTES).min(SHELL_MAX_RESULT_BYTES);
+        crate::tool_output::truncate_to_options(body, None, max_bytes, &crate::session::global_data_root())
+    } else {
+        crate::tool_output::truncate(body, &cwd.display().to_string())
+    };
+    let metadata = truncated.metadata();
+    (format!("{}{}", truncated.text, suffix), Some(metadata), None)
 }
 
 fn execute_text(name: &str, args: &Value, cwd: &Path, content: &mut Option<Vec<Value>>) -> String {
