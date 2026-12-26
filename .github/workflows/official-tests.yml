@@ -1,9 +1,7 @@
 name: Official test suite
 
 # Runs the upstream-derived official suites (tests/official_*.rs) and keeps
-# the pass-rate section of README.md up to date. (The release benchmark
-# lives in bench.yml: as a `needs:` job here it kept getting cancelled by
-# rapid pushes under this workflow's cancel-in-progress concurrency.)
+# the pass-rate section of README.md up to date.
 
 on:
   push:
