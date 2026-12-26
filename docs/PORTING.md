@@ -494,8 +494,9 @@ What these numbers do **not** mean:
    rewrites empty 500s to generic `UnknownError` with redacted-route
    logging + malformed-JSON → `InvalidRequestError{kind:"Payload"}`,
    `src/main.rs::defect_response_middleware`, `docs/r33-defect.md`,
-   `docs/r37-defect-legs.md`): since r43 the release profile is
-   `panic = "unwind"` so panic catching is live in release (redacted),
+   `docs/r37-defect-legs.md`): the release profile is `panic = "abort"`
+   (dev/test uses unwind), so panic catching is active in dev/test and
+   inert in release (redacted),
    permanent storage codes (13/8/11/26/14) propagate typed messages at
    sync sites (transient 5/6/10 swallow+log), and upstream
    `defect-response.test.ts` remains NOT-RUN (connection-affine). Machine

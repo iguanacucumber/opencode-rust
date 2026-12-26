@@ -1496,7 +1496,7 @@ pub fn normalize_token_response(
 }
 
 fn oauth_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::client_builder()
         .timeout(Duration::from_secs(DEFAULT_TOKEN_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("opencode-rust/{}", env!("CARGO_PKG_VERSION")))

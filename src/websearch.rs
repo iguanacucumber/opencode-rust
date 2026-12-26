@@ -757,12 +757,12 @@ async fn execute_provider(spec: &ProviderSpec, query: &str) -> Result<Vec<Value>
 fn http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+        crate::client_builder()
             .user_agent(format!("opencode-rust/{}", env!("CARGO_PKG_VERSION")))
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(Duration::from_secs(10))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            .unwrap_or_else(|_| crate::http_client())
     })
 }
 

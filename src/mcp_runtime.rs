@@ -1141,7 +1141,7 @@ async fn remote_event_stream_loop(
     let fail = |message: String| {
         let _ = tx.send(McpEventStreamUpdate::StreamError(message));
     };
-    let client = match reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(10)).build() {
+    let client = match crate::client_builder().redirect(reqwest::redirect::Policy::limited(10)).build() {
         Ok(client) => client,
         Err(error) => {
             fail(format!(
@@ -1370,7 +1370,7 @@ async fn remote_listen_stream_loop(
     let fail = |message: String| {
         queue.push(ListListenEvent::Failed(message));
     };
-    let client = match reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(10)).build() {
+    let client = match crate::client_builder().redirect(reqwest::redirect::Policy::limited(10)).build() {
         Ok(client) => client,
         Err(error) => {
             fail(format!(
@@ -2495,7 +2495,7 @@ impl ServerHandle {
         let spawned = thread::Builder::new().name(format!("mcp-http-{server_name}")).spawn(move || {
             let outcome = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(runtime) => runtime.block_on(async {
-                    let client = match reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(10)).build() {
+                    let client = match crate::client_builder().redirect(reqwest::redirect::Policy::limited(10)).build() {
                         Ok(client) => client,
                         Err(error) => {
                             return RemoteExchange {

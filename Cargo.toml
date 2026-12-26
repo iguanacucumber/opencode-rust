@@ -21,7 +21,10 @@ tokio-tungstenite = { version = "0.29", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "fs", "signal"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+# LLM/provider HTTP client. rustls-no-provider reuses the ring provider and
+# platform verifier already in the Iroh dependency graph (src/main.rs installs
+# the ring provider before constructing any client).
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls-no-provider"] }
 futures-util = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -47,16 +50,17 @@ aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
 # runtime-detected AVX2/NEON Simd engine used by src/simd.rs.
 base64 = "0.23"
 ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # Machine-link Noise XX + Ed25519 home identity (src/machine_noise.rs;
 # MSRV/size measured in a scratch crate under /tmp, 2026-12-13). Exact pins keep
 # the measured MSRV/size stack: snow 0.10.0 (rust 1.85) on the
 # sha2 0.10 / curve25519-dalek 4 stack already in tree, ed25519-dalek
-# 2.2.0 (rust 1.81). "use-chacha20poly1305" is only a workaround for a
-# snow 0.10.0 bug (its AES-GCM resolver needs the KeyInit trait that
-# 0.10.0 imports solely under the ChaCha features); the
+# 3.0.0 (already in the Iroh graph). "use-chacha20poly1305" is only a
+# workaround for a snow 0.10.0 bug (its AES-GCM resolver needs the KeyInit trait
+# that 0.10.0 imports solely under the ChaCha features); the
 # Noise_XX_25519_AESGCM_SHA256 pattern never selects ChaChaPoly.
 snow = { version = "=0.10.0", default-features = false, features = ["use-aes-gcm", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom", "risky-raw-split"] }
-ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["alloc"] }
 # VT emulator for segment-equivalent PTY checkpoints (src/pty_ws.rs VtFeed;
 # docs/r42-vt-checkpoint.md §6). Exact pin: 0.26.0 declares MSRV 1.85
 # (repo floor 1.91) and Apache-2.0. default-features=false per probe.
@@ -95,7 +99,7 @@ allocator-trim = { path = "crates/allocator-trim" }
 # directly as an independent Link initiator, never via src/machine_noise.
 # Same exact pins/features as the main deps above.
 snow = { version = "=0.10.0", default-features = false, features = ["use-aes-gcm", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom", "risky-raw-split"] }
-ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["alloc"] }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -108,7 +112,7 @@ pedantic = "warn"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "unwind"
+panic = "abort"
 strip = true
 
 [profile.dev]

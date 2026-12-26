@@ -5832,7 +5832,7 @@ mod generate_usage_wire_tests {
 
     #[tokio::test]
     async fn fetch_usage_limits_http_unavailable_without_base_or_token() {
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let expected = Err(UsageLimitsFetchError::Unavailable {
             message: USAGE_UNAVAILABLE_MESSAGE.to_owned(),
         });

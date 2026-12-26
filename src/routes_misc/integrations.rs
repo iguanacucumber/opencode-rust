@@ -453,7 +453,7 @@ pub(crate) async fn oauth_bind_with_retry(
 }
 
 pub(crate) async fn cancel_stale_oauth_listener(port: u16) {
-    if let Ok(client) = reqwest::Client::builder()
+    if let Ok(client) = crate::client_builder()
         .timeout(std::time::Duration::from_secs(2))
         .redirect(reqwest::redirect::Policy::none())
         .build()

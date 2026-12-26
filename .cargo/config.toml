@@ -1,0 +1,6 @@
+[env]
+# The bundled SQLite enables FTS3/FTS5, RTREE, STAT4, DBSTAT, SOUNDEX, and
+# load-extension support by default. The server only uses core SQL, JSON,
+# window functions, views, triggers, and WAL; undefine extensions it never
+# queries to keep them out of the release binary.
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_STAT4 -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_SOUNDEX -USQLITE_ENABLE_LOAD_EXTENSION"

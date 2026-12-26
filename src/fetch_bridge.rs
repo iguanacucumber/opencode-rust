@@ -51,7 +51,7 @@ async fn fetch_via_bridge(
         "headers": headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
         "bodyBase64": crate::routes_misc::base64_encode(body),
     });
-    let client = reqwest::Client::builder()
+    let client = crate::client_builder()
         .timeout(timeout)
         .build()
         .map_err(|e| format!("fetch bridge client: {e}"))?;

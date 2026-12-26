@@ -66,8 +66,17 @@ use serde_json::{Value, json};
 use session::Engine;
 use std::sync::Arc;
 
-pub fn http_client() -> reqwest::Client {
+pub fn ensure_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+pub fn client_builder() -> reqwest::ClientBuilder {
+    ensure_tls_provider();
     reqwest::Client::builder()
+}
+
+pub fn http_client() -> reqwest::Client {
+    client_builder()
         .user_agent(format!("opencode-rust/{}", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(600))
         .build()
@@ -3832,11 +3841,10 @@ fn defect_unknown_error_response(ref_id: &str) -> axum::response::Response {
 /// panic. The panic payload is deliberately dropped unlogged: it can
 /// embed request data, and upstream's contract is a redacted cause.
 /// Deliberately *ungated* (r43): this compiles under both
-/// `panic = "abort"` and `panic = "unwind"`. Under abort the catch
-/// simply never fires (the first panic aborts the process); under
-/// unwind — dev/test today, release when the profile flips — it
-/// becomes the generic `500 UnknownError` defect. See
-/// `docs/r33-defect.md`.
+/// `panic = "abort"` and `panic = "unwind"`. Under release abort the
+/// catch simply never fires (the first panic aborts the process);
+/// under unwind — dev/test — it becomes the generic `500 UnknownError`
+/// defect. See `docs/r33-defect.md`.
 async fn catch_defect<F>(fut: F) -> Result<axum::response::Response, String>
 where
     F: std::future::Future<Output = axum::response::Response>,
@@ -4020,8 +4028,7 @@ mod defect_middleware_tests {
     /// UnknownError` — never the panic payload — and the composed
     /// log line carries only the redacted route + the body's `ref`.
     /// The `catch_unwind` is ungated: it pins identically under
-    /// dev/test (unwind) and compiles inert under release `abort`,
-    /// becoming active when the release profile flips to unwind.
+    /// dev/test unwind and compiles inert under release abort.
     #[tokio::test]
     async fn handler_panic_behind_middleware_becomes_generic_unknown_error() {
         async fn boom() -> axum::response::Response {
@@ -4201,6 +4208,7 @@ fn main() -> anyhow::Result<()> {
     // Must run before the tokio runtime spawns worker threads so glibc uses
     // one arena and returns freed media/request buffers promptly.
     allocator_trim::configure();
+    ensure_tls_provider();
     // One runtime worker keeps async I/O concurrency (subagents, provider
     // streams, blocking-pool work) while avoiding multi-worker wake/steal
     // overhead on short request chains. Override for throughput-heavy hosts.

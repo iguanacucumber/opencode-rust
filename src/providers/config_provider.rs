@@ -6557,7 +6557,7 @@ mod tests {
             }
         });
 
-        let discovered = discover_config_models(&cfg, &reqwest::Client::new()).await;
+        let discovered = discover_config_models(&cfg, &crate::http_client()).await;
         let ids: Vec<&str> = discovered.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(ids, ["alpha", "beta"]);
 
@@ -6595,7 +6595,7 @@ mod tests {
             }
         });
 
-        let discovered = discover_config_models(&cfg, &reqwest::Client::new()).await;
+        let discovered = discover_config_models(&cfg, &crate::http_client()).await;
         let ids: Vec<&str> = discovered.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(ids, ["gemini-2.5-flash", "gemini-3"]);
         assert_eq!(discovered[0].name, "Gemini 2.5 Flash");
@@ -6653,7 +6653,7 @@ mod tests {
             }
         });
 
-        let discovered = discover_config_models(&cfg, &reqwest::Client::new()).await;
+        let discovered = discover_config_models(&cfg, &crate::http_client()).await;
         assert!(discovered.is_empty());
         assert!(server.captured().is_empty(), "disabled provider must not be queried");
     }
@@ -9571,7 +9571,7 @@ mod tests {
                 }
             }
         });
-        let discovered = discover_config_models(&cfg, &reqwest::Client::new()).await;
+        let discovered = discover_config_models(&cfg, &crate::http_client()).await;
         let ids: Vec<&str> = discovered.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(ids, ["gemini-2.5-flash", "meta/llama-3.1-405b"]);
         assert_eq!(discovered[0].name, "Gemini 2.5 Flash");
@@ -9973,7 +9973,7 @@ mod tests {
                 .as_deref(),
             Some("Configured GPT OSS")
         );
-        let discovered = discover_config_models(&cfg, &reqwest::Client::new()).await;
+        let discovered = discover_config_models(&cfg, &crate::http_client()).await;
         let ids: Vec<&str> = discovered.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(ids, ["openai.gpt-oss-120b-1:0", "anthropic.claude-x"]);
         let captured = server.captured();

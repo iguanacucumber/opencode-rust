@@ -629,7 +629,7 @@ struct Client {
 
 impl Client {
     fn new(base: String, password: Option<String>) -> Result<Self, CliError> {
-        let http = reqwest::Client::builder()
+        let http = crate::client_builder()
             .user_agent(format!("opencode-rust-cli/{}", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(600))
             .build()

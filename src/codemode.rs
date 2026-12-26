@@ -3557,7 +3557,7 @@ async fn handle_host_request(
             {
                 return json!({"ok": false, "error": error});
             }
-            let client = reqwest::Client::builder()
+            let client = crate::client_builder()
                 .timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
