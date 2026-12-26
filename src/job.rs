@@ -285,14 +285,12 @@ impl JobStore {
         let now = crate::types::now_ms();
         let kind = input.spec.kind();
         let mut inner = self.lock();
-        if let Some(existing) = inner
-            .entries
-            .iter()
-            .find(|entry| entry.info.id == input.id && entry.info.status == JobStatus::Running)
-        {
-            return existing.info.clone();
+        if let Some(index) = inner.entries.iter().position(|entry| entry.info.id == input.id) {
+            if inner.entries[index].info.status == JobStatus::Running {
+                return inner.entries[index].info.clone();
+            }
+            inner.entries.remove(index);
         }
-        inner.entries.retain(|entry| entry.info.id != input.id);
         let info = JobInfo {
             id: input.id,
             session_id: input.session_id,
@@ -344,11 +342,23 @@ impl JobStore {
 
     /// Finish a running job only if it has the expected kind and is visible.
     pub fn finish_kind(&self, id: &str, kind: JobKind, status: JobStatus) -> Option<JobInfo> {
-        if self.get(id).is_some_and(|info| info.kind == kind) {
-            self.finish(id, status)
-        } else {
-            None
+        if !status.is_terminal() {
+            return None;
         }
+        let mut inner = self.lock();
+        let now = crate::types::now_ms();
+        let updated = {
+            let entry = inner.entries.iter_mut().find(|entry| entry.info.id == id && entry.info.kind == kind)?;
+            if entry.info.status != JobStatus::Running {
+                return None;
+            }
+            entry.info.status = status;
+            entry.info.completed = Some(now);
+            entry.cancel = None;
+            entry.info.clone()
+        };
+        trim_locked(&mut inner);
+        Some(updated)
     }
 
     /// Cancel a running job, invoking its cancel hook outside the lock.
@@ -520,23 +530,18 @@ fn descends(from: &str, ancestor: &str, parent_of: &impl Fn(&str) -> Option<Stri
 }
 
 fn trim_locked(inner: &mut StoreInner) {
-    let terminal: Vec<usize> = inner
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| entry.info.status.is_terminal())
-        .map(|(index, _)| index)
-        .collect();
-    let excess = terminal.len().saturating_sub(inner.completed_retention);
+    let terminal = inner.entries.iter().filter(|entry| entry.info.status.is_terminal()).count();
+    let mut excess = terminal.saturating_sub(inner.completed_retention);
     if excess == 0 {
         return;
     }
-    let remove: std::collections::HashSet<usize> = terminal.into_iter().take(excess).collect();
-    let mut index = 0;
-    inner.entries.retain(|_| {
-        let keep = !remove.contains(&index);
-        index += 1;
-        keep
+    inner.entries.retain(|entry| {
+        if excess > 0 && entry.info.status.is_terminal() {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
     });
 }
 

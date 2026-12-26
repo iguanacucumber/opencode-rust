@@ -1709,8 +1709,7 @@ fn err_message(ctx: &Ctx<'_>, error: &JsError) -> String {
 /// as a JS string literal (probe boundary pattern).
 fn json_to_js<'js>(ctx: &Ctx<'js>, value: &JsonValue) -> Result<Value<'js>, String> {
     let text = serde_json::to_string(value).map_err(|error| error.to_string())?;
-    let literal = serde_json::to_string(&text).map_err(|error| error.to_string())?;
-    ctx.eval(format!("JSON.parse({literal})")).map_err(|error| err_message(ctx, &error))
+    ctx.json_parse(text).map_err(|error| err_message(ctx, &error))
 }
 
 /// Settle a JS call result: resolve Promises by pumping jobs to
@@ -2056,16 +2055,13 @@ fn execute_call(ctx: &Ctx<'_>, id: &str, method: &str, input: &JsonValue) -> Plu
     // Outcome crosses back as JSON text (probe boundary). A non-JSON
     // handler output (circular, BigInt) fails stringify here and maps
     // to invalid_output, per §6.5.
-    if ctx.globals().set("__opencode_last_outcome", settled.clone()).is_err() {
-        return PluginOutcome::InvalidOutput("Invalid RPC output".to_string());
-    }
-    let text: String = match ctx.eval("JSON.stringify(globalThis.__opencode_last_outcome)") {
-        Ok(text) => text,
-        Err(_) => return PluginOutcome::InvalidOutput("Invalid RPC output".to_string()),
+    let text: String = match ctx.json_stringify(settled) {
+        Ok(Some(text)) => match text.to_string() {
+            Ok(text) => text,
+            Err(_) => return PluginOutcome::InvalidOutput("Invalid RPC output".to_string()),
+        },
+        _ => return PluginOutcome::InvalidOutput("Invalid RPC output".to_string()),
     };
-    if text == "undefined" {
-        return PluginOutcome::InvalidOutput("Invalid RPC output".to_string());
-    }
     let value: JsonValue = match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(_) => return PluginOutcome::InvalidOutput("Invalid RPC output".to_string()),

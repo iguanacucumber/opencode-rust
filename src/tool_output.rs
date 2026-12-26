@@ -402,7 +402,17 @@ pub fn truncate_with_limits(text: &str, limits: &Limits) -> Truncated {
 /// Apply truncation to a tool result text and merge its metadata into
 /// `existing` (when present).
 pub fn apply_to_metadata(text: String, directory: &str, existing: Option<Value>) -> (String, Option<Value>) {
-    let result = truncate(&text, directory);
+    let limits = limits_for(directory);
+    let result = if count_lines(&text) <= limits.max_lines && text.len() <= limits.max_bytes {
+        Truncated {
+            text,
+            truncated: false,
+            output_path: None,
+            failure: None,
+        }
+    } else {
+        truncate_to(&text, &limits, &crate::session::global_data_root())
+    };
     let mut metadata = match existing {
         Some(Value::Object(map)) => map,
         _ => serde_json::Map::new(),

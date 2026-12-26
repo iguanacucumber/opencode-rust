@@ -2016,20 +2016,20 @@ impl OpenAiChatSseParser {
                 continue;
             };
             for ch in choices {
-                let delta = ch.get("delta").cloned().unwrap_or(Value::Null);
-                if let Some(t) = delta.get("content").and_then(|c| c.as_str()) {
+                let delta = ch.get("delta");
+                if let Some(t) = delta.and_then(|delta| delta.get("content")).and_then(|c| c.as_str()) {
                     if !t.is_empty() {
                         events.push(Ok(StreamEvent::TextDelta(t.into())));
                     }
                 }
                 for key in ["reasoning_content", "reasoning"] {
-                    if let Some(t) = delta.get(key).and_then(|c| c.as_str()) {
+                    if let Some(t) = delta.and_then(|delta| delta.get(key)).and_then(|c| c.as_str()) {
                         if !t.is_empty() {
                             events.push(Ok(StreamEvent::ReasoningDelta(t.into())));
                         }
                     }
                 }
-                if let Some(tcs) = delta.get("tool_calls").and_then(|c| c.as_array()) {
+                if let Some(tcs) = delta.and_then(|delta| delta.get("tool_calls")).and_then(|c| c.as_array()) {
                     for (i, tc) in tcs.iter().enumerate() {
                         let explicit_index = tc.get("index").and_then(Value::as_u64);
                         let wire_index = explicit_index.unwrap_or(i as u64) as usize;

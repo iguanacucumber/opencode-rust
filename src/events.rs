@@ -21,7 +21,7 @@
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
 
@@ -500,7 +500,7 @@ struct FilteredEntry {
 /// [`EventBus::subscribe_filtered`]). Shared across [`EventBus`]
 /// clones via `Arc`, like the broadcast senders.
 struct FilteredRegistry {
-    subs: Mutex<HashMap<u64, FilteredEntry>>,
+    subs: RwLock<HashMap<u64, FilteredEntry>>,
     next_id: AtomicU64,
     /// Number of live entries, mirrored outside the mutex so zero-subscriber
     /// publishes skip locking and snapshot allocation.
@@ -515,7 +515,7 @@ struct FilteredRegistry {
 impl FilteredRegistry {
     fn new() -> Self {
         Self {
-            subs: Mutex::new(HashMap::new()),
+            subs: RwLock::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             live: AtomicUsize::new(0),
             encode_count: AtomicU64::new(0),
@@ -523,8 +523,12 @@ impl FilteredRegistry {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<u64, FilteredEntry>> {
-        self.subs.lock().unwrap_or_else(|e| e.into_inner())
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<u64, FilteredEntry>> {
+        self.subs.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<u64, FilteredEntry>> {
+        self.subs.read().unwrap_or_else(|e| e.into_inner())
     }
 
     fn register(&self, types: Option<Vec<String>>) -> (u64, mpsc::Receiver<Arc<str>>, Arc<AtomicBool>) {
@@ -539,20 +543,20 @@ impl FilteredRegistry {
             tx,
             lagged: Arc::clone(&lagged),
         };
-        let mut subs = self.lock();
+        let mut subs = self.write();
         subs.insert(id, entry);
         self.live.store(subs.len(), Ordering::Release);
         (id, rx, lagged)
     }
 
     fn remove(&self, id: u64) {
-        let mut subs = self.lock();
+        let mut subs = self.write();
         subs.remove(&id);
         self.live.store(subs.len(), Ordering::Release);
     }
 
     fn clear(&self) {
-        let mut subs = self.lock();
+        let mut subs = self.write();
         subs.clear();
         self.live.store(0, Ordering::Release);
     }
@@ -568,7 +572,7 @@ impl FilteredRegistry {
         if self.live.load(Ordering::Acquire) == 0 {
             return Vec::new();
         }
-        self.lock()
+        self.read()
             .iter()
             .map(|(id, e)| (*id, e.types.clone(), e.tx.clone(), Arc::clone(&e.lagged)))
             .collect()
@@ -668,8 +672,11 @@ impl DurableState {
             match db.next_durable_seq(aggregate_id) {
                 Ok(seq) => {
                     let mut memory = self.memory.lock().unwrap_or_else(|e| e.into_inner());
-                    let slot = memory.entry(aggregate_id.to_string()).or_insert(0);
-                    *slot = (*slot).max(seq);
+                    if let Some(slot) = memory.get_mut(aggregate_id) {
+                        *slot = (*slot).max(seq);
+                    } else {
+                        memory.insert(aggregate_id.to_string(), seq);
+                    }
                     return seq;
                 }
                 Err(error) => {
@@ -678,9 +685,12 @@ impl DurableState {
             }
         }
         let mut memory = self.memory.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = memory.entry(aggregate_id.to_string()).or_insert(0);
-        *slot += 1;
-        *slot
+        if let Some(slot) = memory.get_mut(aggregate_id) {
+            *slot += 1;
+            return *slot;
+        }
+        memory.insert(aggregate_id.to_string(), 1);
+        1
     }
 }
 
@@ -928,7 +938,9 @@ impl EventBus {
                 map
             }
         };
-        if let Some(session_id) = session_id {
+        if let Some(session_id) = session_id
+            && inner.get("sessionID").and_then(Value::as_str) != Some(session_id)
+        {
             inner.insert("sessionID".to_string(), Value::String(session_id.to_string()));
         }
         let data_value = Value::Object(inner);

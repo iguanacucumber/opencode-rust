@@ -245,7 +245,10 @@ fn nuls(bytes: &[u8]) -> Vec<String> {
 
 /// Resolve the current location to its worktree, scope and snapshot store.
 fn snapshot_context(directory: &str) -> Option<(PathBuf, String, PathBuf)> {
-    if !snapshots_configured(directory) {
+    let root = Path::new(directory);
+    // Cheap negative path for non-git worktrees: avoid config/global file reads
+    // on every step snapshot before discovering there is no repository.
+    if !root.is_dir() || !has_git_ancestor(root) || !snapshots_configured(directory) {
         return None;
     }
     let worktree = worktree_for(directory)?;

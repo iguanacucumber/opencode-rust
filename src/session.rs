@@ -36,7 +36,7 @@ pub struct SessionState {
     /// request; Arc reuse keeps step/wake requests allocation-free while the
     /// stored transcript stays owner of the canonical JSON. Cleared whenever
     /// stored messages can be replaced/truncated.
-    pub chat_cache: HashMap<u64, Vec<Arc<ChatMessage>>>,
+    pub chat_cache: HashMap<u64, Arc<Vec<Arc<ChatMessage>>>>,
     /// Per-message `message_char_estimate` cache keyed like `chat_cache`,
     /// cleared alongside it whenever stored messages are replaced/truncated.
     pub char_cache: HashMap<u64, u64>,
@@ -544,6 +544,8 @@ pub struct Engine {
     /// Pending inbox items per session id, oldest first (insertion
     /// order). In-memory only; see [`InboxItem`].
     pub inbox: Mutex<HashMap<String, Vec<InboxItem>>>,
+    /// Session ids whose pending inbox has already been hydrated from DB.
+    inbox_loaded: Mutex<HashSet<String>>,
     /// Sessions a client has listed through the session asset route; only
     /// these are reconciled by event hooks (upstream `followed` map).
     pub session_asset_followed: Mutex<HashSet<String>>,
@@ -1089,6 +1091,7 @@ impl Engine {
             running: Mutex::new(HashSet::new()),
             running_changed: tokio::sync::Notify::new(),
             inbox: Mutex::new(HashMap::new()),
+            inbox_loaded: Mutex::new(HashSet::new()),
             session_asset_followed: Mutex::new(HashSet::new()),
             jobs: std::sync::OnceLock::new(),
             self_weak: std::sync::OnceLock::new(),
@@ -1408,7 +1411,10 @@ impl Engine {
     /// Whether the session exists in memory or in the DB (`find_info`).
     /// Unlike `get`, DB-only sessions count as existing.
     pub fn exists(&self, id: &str) -> bool {
-        self.find_info(id).is_some()
+        if lock_unpoisoned(&self.sessions).contains_key(id) {
+            return true;
+        }
+        self.db.get_session(id).ok().flatten().is_some()
     }
 
     pub fn list(&self) -> Vec<Value> {
@@ -1481,6 +1487,7 @@ impl Engine {
         self.clear_cancelled(id);
         self.finish_running(id);
         lock_unpoisoned(&self.inbox).remove(id);
+        lock_unpoisoned(&self.inbox_loaded).remove(id);
         lock_unpoisoned(&self.session_asset_followed).remove(id);
         crate::codemode::repl_release_session(&self.db, id);
         crate::goal::on_session_deleted(self, id);
@@ -1748,15 +1755,18 @@ impl Engine {
     }
 
     fn db_messages_with_rowids(&self, session_id: &str) -> Vec<(i64, Value)> {
-        let result = (|| -> rusqlite::Result<Vec<(i64, Value)>> {
+        let result = (|| -> rusqlite::Result<Vec<(i64, String, String)>> {
             let conn = self.db.conn.lock_unpoisoned();
-            let mut stmt = conn.prepare("SELECT rowid, id, data_json FROM messages WHERE session_id = ?1 ORDER BY rowid ASC")?;
+            let mut stmt = conn.prepare_cached("SELECT rowid, id, data_json FROM messages WHERE session_id = ?1 ORDER BY rowid ASC")?;
             let rows = stmt.query_map([session_id], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
             })?;
-            Ok(rows
-                .map(|r| {
-                    r.map(|(rowid, message_id, s)| {
+            rows.collect()
+        })();
+        match result {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|(rowid, message_id, s)| {
                         // Stored-message decode failure: upstream
                         // `failedMessageDecode` logs + surfaces
                         // `UnknownError{ref}` via
@@ -1777,11 +1787,7 @@ impl Engine {
                         };
                         (rowid, v)
                     })
-                })
-                .collect::<rusqlite::Result<Vec<_>>>()?)
-        })();
-        match result {
-            Ok(v) => v,
+                .collect(),
             Err(_) => self
                 .db
                 .list_messages(session_id)
@@ -2141,9 +2147,9 @@ impl Engine {
             }));
         }
         let mut tool_parts: Vec<Value> = Vec::new();
-        for tool in tools::tool_defs() {
+        for tool in tools::tool_defs_shared() {
             let body = serde_json::json!({
-                "name": tool.name, "description": tool.description, "parameters": tool.parameters
+                "name": &tool.name, "description": &tool.description, "parameters": &tool.parameters
             })
             .to_string();
             let chars = body.len() as u64;
@@ -3218,6 +3224,7 @@ impl Engine {
         // path, so their stores drain too. A failed move never reaches
         // here, so its pending items survive.
         lock_unpoisoned(&self.inbox).remove(id);
+        lock_unpoisoned(&self.inbox_loaded).remove(id);
         // Auxiliary cleanup after the move itself persisted: logged
         // only (incl. SQLITE_FULL), like the other post-commit blob /
         // ref releases — the move has already taken effect in DB+RAM.
@@ -3489,6 +3496,9 @@ impl Engine {
     /// every inbox operation, so a fresh engine over an existing DB
     /// sees the pending items without any other load first.
     fn ensure_inbox_loaded(&self, id: &str) {
+        if lock_unpoisoned(&self.inbox_loaded).contains(id) {
+            return;
+        }
         let rows = match self.db.list_inbox_with_seq(id) {
             Ok(rows) => rows,
             Err(e) => {
@@ -3496,9 +3506,7 @@ impl Engine {
                 return;
             }
         };
-        if rows.is_empty() {
-            return;
-        }
+        if !rows.is_empty() {
         let mut guard = lock_unpoisoned(&self.inbox);
         let items = guard.entry(id.to_string()).or_default();
         for (row, enqueued_seq) in &rows {
@@ -3510,6 +3518,8 @@ impl Engine {
             }
         }
         items.sort_by_key(|i| i.time_created);
+    }
+        lock_unpoisoned(&self.inbox_loaded).insert(id.to_string());
     }
 
     /// Enqueue a pending inbox item for session `id` and return it.
@@ -3802,11 +3812,7 @@ impl Engine {
             Some(items.remove(pos))
         };
         if let Some(item) = &popped {
-            let exists = self
-                .db
-                .message_ids(id)
-                .map(|ids| ids.iter().any(|existing| existing == &item.id))
-                .unwrap_or(false);
+            let exists = self.db.message_exists(id, &item.id).unwrap_or(false);
             if !exists {
                 let text = item.payload.get("text").and_then(Value::as_str).unwrap_or("").to_string();
                 let description = item.payload.get("description").and_then(Value::as_str);
@@ -4364,7 +4370,7 @@ impl Engine {
             return;
         };
         let created = now_ms();
-        if let Err(error) = self.db.insert_event_json_with_durable_seq(
+        if let Err(error) = self.db.insert_event_json_with_durable_seq_preallocated(
             Some(session_id),
             "session.tool.success",
             data_json,
@@ -4384,6 +4390,20 @@ impl Engine {
         envelope
     }
 
+    /// Emit a streaming event. With no live SSE/plugin subscriber only the
+    /// event log needs it, so skip envelope construction and persist the
+    /// payload directly (durable types still allocate sequence via Db).
+    fn emit_stream_event(&self, session_id: &str, ty: &str, data: Value) {
+        if self.bus.has_subscribers() || crate::plugin_rpc::has_bus_subscribers() {
+            self.emit_session_event(session_id, ty, data);
+            return;
+        }
+        if let Err(error) = self.db.insert_event(Some(session_id), ty, &data) {
+            let code = crate::storage::primary_storage_code(&error);
+            tracing::error!("{}", format_record_event_failure(ty, session_id, code));
+        }
+    }
+
     /// Publish a pre-built envelope on the live bus and persist it in the
     /// durable event log. Split out from [`Engine::emit_session_event`] so
     /// execution projection can observe the allocated event id/created
@@ -4394,15 +4414,14 @@ impl Engine {
         let durable_agg = durable
             .and_then(|d| d.get("aggregateID"))
             .and_then(Value::as_str)
-            .unwrap_or(session_id)
-            .to_string();
+            .unwrap_or(session_id);
         let data = envelope.get("data").unwrap_or(&Value::Null);
         {
             self.bus.publish_ref(envelope);
         }
         let result = {
             match durable_seq {
-                Some(seq) => self.db.insert_event_with_durable_seq(Some(session_id), ty, data, &durable_agg, seq),
+                Some(seq) => self.db.insert_event_with_durable_seq_preallocated(Some(session_id), ty, data, durable_agg, seq),
                 None => self.db.insert_event(Some(session_id), ty, data),
             }
         };
@@ -5201,7 +5220,7 @@ impl Engine {
     /// cloning large strings/media each provider request.
     fn to_chat_shared_with_keys(&self, session_id: &str) -> (Vec<Arc<ChatMessage>>, Vec<u64>, u64) {
         enum Slot {
-            Cached(u64, Vec<Arc<ChatMessage>>),
+            Cached(u64, Arc<Vec<Arc<ChatMessage>>>),
             Missing(u64, usize, Value),
         }
         let plan: Option<(u64, Vec<Slot>)> = {
@@ -5226,7 +5245,7 @@ impl Engine {
         if let Some((epoch, plan)) = plan {
             let mut out: Vec<Arc<ChatMessage>> = Vec::new();
             let mut keys: Vec<u64> = Vec::new();
-            let mut missing_converted: Vec<(u64, Vec<Arc<ChatMessage>>)> = Vec::new();
+            let mut missing_converted: Vec<(u64, Arc<Vec<Arc<ChatMessage>>>)> = Vec::new();
             for slot in plan {
                 match slot {
                     Slot::Cached(key, cached) => {
@@ -5234,7 +5253,7 @@ impl Engine {
                         for sub in 0..produced {
                             keys.push(key.wrapping_add((sub as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
                         }
-                        out.extend(cached);
+                        out.extend(cached.iter().cloned());
                     }
                     Slot::Missing(key, index, value) => {
                         let converted: Vec<Arc<ChatMessage>> = self
@@ -5247,7 +5266,7 @@ impl Engine {
                             keys.push(key.wrapping_add((sub as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
                         }
                         out.extend(converted.iter().cloned());
-                        missing_converted.push((key, converted));
+                        missing_converted.push((key, Arc::new(converted)));
                     }
                 }
             }
@@ -6616,7 +6635,7 @@ impl Engine {
                         }
                         if !first_token_emitted {
                             first_token_emitted = true;
-                            self.emit_session_event(
+                            self.emit_stream_event(
                                 session_id,
                                 "session.step.first-token",
                                 serde_json::json!({"sessionID": session_id, "assistantMessageID": assistant_id}),
@@ -6624,7 +6643,7 @@ impl Engine {
                         }
                         if !text_started {
                             text_started = true;
-                            self.emit_session_event(
+                            self.emit_stream_event(
                                 session_id,
                                 "session.text.started",
                                 serde_json::json!({"sessionID": session_id, "assistantMessageID": assistant_id, "ordinal": 0}),
@@ -6637,7 +6656,7 @@ impl Engine {
                             "ordinal": 0,
                             "delta": t
                         });
-                        self.emit_session_event(session_id, "session.text.delta", data);
+                        self.emit_stream_event(session_id, "session.text.delta", data);
                     }
                     Ok(StreamEvent::ReasoningDelta(t)) => {
                         if !block_order.contains(&"reasoning") {
@@ -6648,7 +6667,7 @@ impl Engine {
                         }
                         if !first_token_emitted {
                             first_token_emitted = true;
-                            self.emit_session_event(
+                            self.emit_stream_event(
                                 session_id,
                                 "session.step.first-token",
                                 serde_json::json!({"sessionID": session_id, "assistantMessageID": assistant_id}),
@@ -6656,7 +6675,7 @@ impl Engine {
                         }
                         if !reasoning_started {
                             reasoning_started = true;
-                            self.emit_session_event(
+                            self.emit_stream_event(
                                 session_id,
                                 "session.reasoning.started",
                                 serde_json::json!({"sessionID": session_id, "assistantMessageID": assistant_id, "ordinal": 0}),
@@ -6669,7 +6688,7 @@ impl Engine {
                             "ordinal": 0,
                             "delta": t
                         });
-                        self.emit_session_event(session_id, "session.reasoning.delta", data);
+                        self.emit_stream_event(session_id, "session.reasoning.delta", data);
                     }
                     Ok(StreamEvent::ToolCallDelta {
                         index,
@@ -6685,7 +6704,7 @@ impl Engine {
                         }
                         if !first_token_emitted {
                             first_token_emitted = true;
-                            self.emit_session_event(
+                            self.emit_stream_event(
                                 session_id,
                                 "session.step.first-token",
                                 serde_json::json!({"sessionID": session_id, "assistantMessageID": assistant_id}),
@@ -6697,7 +6716,7 @@ impl Engine {
                             && !call_name.is_empty()
                         {
                             if started_tool_inputs.insert(index) {
-                                self.emit_session_event(
+                                self.emit_stream_event(
                                     session_id,
                                     "session.tool.input.started",
                                     serde_json::json!({
@@ -6708,7 +6727,7 @@ impl Engine {
                                     }),
                                 );
                                 if !args.is_empty() {
-                                    self.emit_session_event(
+                                    self.emit_stream_event(
                                         session_id,
                                         "session.tool.input.delta",
                                         serde_json::json!({
@@ -6720,7 +6739,7 @@ impl Engine {
                                     );
                                 }
                             } else if !args_delta.is_empty() {
-                                self.emit_session_event(
+                                self.emit_stream_event(
                                     session_id,
                                     "session.tool.input.delta",
                                     serde_json::json!({
@@ -8255,18 +8274,9 @@ fn mcp_tool_from_raw(server: &str, tool: &Value, source: McpToolSource) -> Optio
 /// action (upstream `isActionDenied`). Shared by configured local and
 /// attached MCP defs.
 fn mcp_tool_action_denied_in_documents(docs: &[Value], mapped_name: &str) -> bool {
-    let probe = tools::ToolPermissionRequest {
-        metadata: serde_json::json!({}),
-        action: tools::tool_permission_action(mapped_name).to_string(),
-        resources: vec!["*".to_string()],
-        save: Vec::new(),
-    };
-    matches!(
-        tools::decide_tool_policy_with(&probe, |action, resource| {
-            crate::routes_misc::policy_match_effect_in_documents(docs, action, resource)
-        }),
-        tools::ToolPolicyDecision::Deny { .. }
-    )
+    let action = tools::tool_permission_action(mapped_name);
+    let resource = format!("{action}:*");
+    crate::routes_misc::policy_match_effect_in_documents(docs, "tool.use", &resource).as_deref() == Some("deny")
 }
 
 fn mcp_tool_action_denied(directory: &str, mapped_name: &str) -> bool {
@@ -8281,9 +8291,9 @@ fn mcp_tool_action_denied(directory: &str, mapped_name: &str) -> bool {
 fn configured_mcp_tool_defs(directory: &str, docs: &[Value]) -> Vec<(McpToolRoute, ToolDef)> {
     let mut out: Vec<(McpToolRoute, ToolDef)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for (server, tools) in crate::mcp_runtime::local_mcp_tools(directory) {
-        for tool in tools {
-            let Some((route, def)) = mcp_tool_from_raw(&server, &tool, McpToolSource::Local) else {
+    for (server, tools) in crate::mcp_runtime::local_mcp_tools_shared(directory) {
+        for tool in tools.iter() {
+            let Some((route, def)) = mcp_tool_from_raw(&server, tool, McpToolSource::Local) else {
                 continue;
             };
             if !seen.insert(route.mapped_name.clone()) {
@@ -11301,6 +11311,9 @@ impl Engine {
         let mut parts: Vec<Value> = Vec::new();
         let mut index: u64 = 0;
         let mut offset: u64 = 0;
+        let all = self.loaded_durable_messages(id).unwrap_or_else(|| self.durable_messages(id));
+        let through_seq = all.len() as u64;
+        let epoch_start = all.iter().rposition(is_completed_compaction).unwrap_or(0);
 
         let info = self.find_info(id);
         let session_dir = info
@@ -11328,9 +11341,9 @@ impl Engine {
         }
 
         let mut tool_chars: u64 = 0;
-        for tool in tools::tool_defs() {
+        for tool in tools::tool_defs_shared() {
             let body = serde_json::json!({
-                "name": tool.name, "description": tool.description, "parameters": tool.parameters
+                "name": &tool.name, "description": &tool.description, "parameters": &tool.parameters
             })
             .to_string();
             tool_chars += body.len() as u64;
@@ -11353,7 +11366,7 @@ impl Engine {
             offset += tokens;
         }
 
-        for m in &self.context_messages(id) {
+        for m in &all[epoch_start..] {
             let role = raw_context_role(m);
             let chars = message_char_estimate(m);
             let tokens = estimate_tokens(chars);
@@ -11382,7 +11395,6 @@ impl Engine {
             offset += tokens;
         }
 
-        let through_seq = self.durable_messages(id).len() as u64;
         let mut out = serde_json::json!({
             "sessionID": id,
             "throughSeq": through_seq,
@@ -11412,7 +11424,7 @@ impl Engine {
         let mut out: Vec<Value> = Vec::new();
         let mut since: i64 = 0;
         loop {
-            let batch = match self.db.list_events_log(since, 512) {
+            let batch = match self.db.list_events_log_for_session(id, since, 512) {
                 Ok(batch) => batch,
                 Err(_) => break,
             };
@@ -11422,7 +11434,6 @@ impl Engine {
             let page_len = batch.len();
             let last_seq = batch.last().and_then(|e| e.get("seq").and_then(|v| v.as_i64()));
             for event in &batch {
-                if event.get("sessionID").and_then(|v| v.as_str()) == Some(id) {
                     out.push(serde_json::json!({
                         "seq": event.get("logSeq").cloned().or_else(|| event.get("seq").cloned()).unwrap_or(Value::Null),
                         "type": event.get("type").cloned().unwrap_or(Value::Null),
@@ -11433,7 +11444,6 @@ impl Engine {
                         break;
                     }
                 }
-            }
             if out.len() >= limit {
                 break;
             }
@@ -12497,21 +12507,23 @@ impl Engine {
     /// Descendant session ids of `root` (including `root`) from the loaded
     /// session snapshots.
     fn subtree_session_ids(&self, root: &str) -> Vec<String> {
-        let all = self.list();
         let mut out = vec![root.to_string()];
         let mut index = 0usize;
         while index < out.len() {
             let parent = out[index].clone();
             index += 1;
-            for info in &all {
-                if info.get("parentID").and_then(Value::as_str) != Some(parent.as_str()) {
-                    continue;
-                }
-                let Some(id) = info.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                if !out.iter().any(|seen| seen == id) {
-                    out.push(id.to_string());
+            let ram_children: Vec<String> = lock_unpoisoned(&self.sessions)
+                .values()
+                .filter_map(|state| {
+                    (state.info.get("parentID").and_then(Value::as_str) == Some(parent.as_str()))
+                        .then(|| state.info.get("id").and_then(Value::as_str).map(str::to_owned))
+                        .flatten()
+                })
+                .collect();
+            let db_children = self.db.child_session_ids(&parent).unwrap_or_default();
+            for id in ram_children.into_iter().chain(db_children) {
+                if !out.iter().any(|seen| seen == &id) {
+                    out.push(id);
                 }
             }
         }

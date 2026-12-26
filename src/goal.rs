@@ -11,7 +11,7 @@ use crate::events::EventBus;
 use crate::job::{JobFilter, JobKind, JobStatus};
 use crate::session::Engine;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -139,6 +139,27 @@ fn goal_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|err| err.into_inner())
 }
 
+/// Sessions currently known to have a persisted goal row. Goal-less sessions
+/// (the common case, including subagent steps) skip the goal mutex + SQLite
+/// lookup on every model step and completion.
+static GOAL_SESSIONS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn goal_session_known(session_id: &str) -> bool {
+    GOAL_SESSIONS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .contains(session_id)
+}
+
+fn set_goal_session_known(session_id: &str, known: bool) {
+    let mut sessions = GOAL_SESSIONS.lock().unwrap_or_else(|err| err.into_inner());
+    if known {
+        sessions.insert(session_id.to_string());
+    } else {
+        sessions.remove(session_id);
+    }
+}
+
 static COMPACTED: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn compacted() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
@@ -232,6 +253,10 @@ pub(crate) fn on_execution_interrupted(engine: &Engine, session_id: &str, reason
 }
 
 pub(crate) fn on_execution_succeeded(engine: &std::sync::Arc<Engine>, session_id: &str) {
+    if !goal_session_known(session_id) {
+        watches().remove(session_id);
+        return;
+    }
     let Some(goal) = read_goal(engine, session_id) else {
         return;
     };
@@ -247,7 +272,10 @@ pub(crate) fn on_execution_succeeded(engine: &std::sync::Arc<Engine>, session_id
 // ---------------------------------------------------------------------------
 
 pub(crate) fn read_goal(engine: &Engine, session_id: &str) -> Option<Value> {
-    let value = engine.db.get_kv(&goal_key(session_id)).ok().flatten()?;
+    let Some(value) = engine.db.get_kv(&goal_key(session_id)).ok().flatten() else {
+        set_goal_session_known(session_id, false);
+        return None;
+    };
     let valid = value.is_object()
         && value.get("id").and_then(Value::as_str).is_some()
         && value.get("objective").and_then(Value::as_str).is_some()
@@ -256,6 +284,7 @@ pub(crate) fn read_goal(engine: &Engine, session_id: &str) -> Option<Value> {
         && value.get("maxRounds").and_then(Value::as_f64).is_some()
         && value.get("boot").and_then(Value::as_str).is_some()
         && value.get("updatedAt").and_then(Value::as_f64).is_some();
+    set_goal_session_known(session_id, valid);
     valid.then_some(value)
 }
 
@@ -296,6 +325,7 @@ fn write_goal_locked(engine: &Engine, bus: &EventBus, session_id: &str, goal: Op
     if let Err(error) = result {
         tracing::error!(%error, session = session_id, "failed to persist goal state");
     }
+    set_goal_session_known(session_id, goal.is_some());
     let directory = engine
         .find_info_public(session_id)
         .and_then(|info| {
@@ -344,6 +374,9 @@ fn settle_locked(engine: &Engine, bus: &EventBus, session_id: &str, expected: &V
 }
 
 fn pause_active_inner(engine: &Engine, bus: &EventBus, session_id: &str, reason: &str) {
+    if !goal_session_known(session_id) {
+        return;
+    }
     let Some(goal) = read_goal(engine, session_id) else {
         return;
     };
@@ -414,6 +447,7 @@ pub(crate) fn boot_recover(state: &crate::AppState) {
 pub(crate) fn on_session_deleted(engine: &Engine, session_id: &str) {
     watches().remove(session_id);
     compacted().remove(session_id);
+    set_goal_session_known(session_id, false);
     let _ = engine.db.delete_kv(&goal_key(session_id));
 }
 
@@ -777,6 +811,9 @@ fn background_jobs(engine: &Engine, session_id: &str) -> Vec<crate::job::JobInfo
 /// true when a continuation synthetic was admitted and the runner should
 /// keep stepping in the same execution.
 pub(crate) async fn on_idle(engine: &std::sync::Arc<Engine>, session_id: &str) -> bool {
+    if !goal_session_known(session_id) {
+        return false;
+    }
     loop {
         let goal = {
             let _guard = goal_lock();
@@ -985,9 +1022,11 @@ fn objective_visible(engine: &Engine, session_id: &str, objective: &str) -> bool
 /// context begins at a completed compaction. Returns the reminder text when
 /// one was persisted so the caller can keep it at the shared request prefix.
 pub(crate) fn maybe_step_reminder(engine: &Engine, session_id: &str) -> Option<String> {
-    // Most sessions have no active goal; check that cheap KV row first so we
-    // do not scan the durable transcript on every step just to discover there
-    // is no goal reminder to place.
+    // Most sessions have no active goal; skip the goal lock + SQLite lookup
+    // entirely so goal-less subagent steps do not scan/store per step.
+    if !goal_session_known(session_id) {
+        return None;
+    }
     let goal = {
         let _guard = goal_lock();
         let goal = read_goal(engine, session_id)?;

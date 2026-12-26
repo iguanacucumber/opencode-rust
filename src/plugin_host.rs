@@ -1892,12 +1892,10 @@ pub(crate) fn handle_host_request(ctx: &Ctx<'_>, op: &str, payload: &JsonValue) 
     } else {
         raw
     };
-    ctx.globals()
-        .set("__opencode_host_result", settled)
-        .map_err(|error| js_error_text(ctx, &error))?;
-    let text: String = ctx
-        .eval("String(globalThis.__opencode_host_result)")
-        .map_err(|error| js_error_text(ctx, &error))?;
+    let text: String = match settled.into_string() {
+        Some(text) => text.to_string().map_err(|error| js_error_text(ctx, &error))?,
+        None => return Err("plugin host dispatch returned non-string result".to_string()),
+    };
     let parsed: JsonValue = serde_json::from_str(&text).map_err(|error| error.to_string())?;
     if let Some(error) = parsed.get("err").and_then(JsonValue::as_str) {
         return Err(error.to_string());

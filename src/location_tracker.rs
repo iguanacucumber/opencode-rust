@@ -17,7 +17,9 @@
 //! a new one arrives at capacity.
 
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 /// Maximum number of directories retained; oldest evicted first.
@@ -28,6 +30,14 @@ static GLOBAL: LocationTracker = LocationTracker::new();
 /// Process-wide tracker of loaded location directories.
 pub struct LocationTracker {
     inner: Mutex<Vec<String>>,
+    /// Bumped whenever membership changes; invalidates the thread-local
+    /// last-registered cache so repeated requests for the same directory
+    /// avoid taking the mutex and scanning the tracked list.
+    generation: AtomicU64,
+}
+
+thread_local! {
+    static LAST_REGISTERED: RefCell<Option<(usize, u64, String)>> = const { RefCell::new(None) };
 }
 
 impl LocationTracker {
@@ -35,6 +45,7 @@ impl LocationTracker {
     pub const fn new() -> Self {
         Self {
             inner: Mutex::new(Vec::new()),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -51,14 +62,25 @@ impl LocationTracker {
         if dir.is_empty() {
             return;
         }
-        let mut dirs = self.lock_inner();
-        if dirs.iter().any(|d| d == dir) {
+        let ptr = self as *const Self as usize;
+        let generation = self.generation.load(Ordering::Acquire);
+        if LAST_REGISTERED.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|(p, g, d)| *p == ptr && *g == generation && d == dir)
+        }) {
             return;
         }
+        let mut dirs = self.lock_inner();
+        let mut current_generation = generation;
+        if !dirs.iter().any(|d| d == dir) {
         if dirs.len() >= MAX_TRACKED {
             dirs.remove(0);
         }
         dirs.push(dir.to_string());
+            current_generation = self.generation.fetch_add(1, Ordering::Release).wrapping_add(1);
+        }
+        LAST_REGISTERED.with(|cell| *cell.borrow_mut() = Some((ptr, current_generation, dir.to_string())));
     }
 
     /// Drop `dir` from the tracker (upstream `debug.location.evict`).
@@ -70,7 +92,11 @@ impl LocationTracker {
         let mut dirs = self.lock_inner();
         let before = dirs.len();
         dirs.retain(|d| d != dir);
-        dirs.len() != before
+        if dirs.len() != before {
+            self.generation.fetch_add(1, Ordering::Release);
+            return true;
+        }
+        false
     }
 
     /// Snapshot for `GET /api/debug/location`: bare array of
@@ -87,16 +113,27 @@ impl LocationTracker {
     /// than `&mut self` so the process-wide `static` tracker in
     /// [`global`] can be pruned without exclusive access.
     pub fn prune_missing(&self) -> Vec<String> {
+        let snapshot = self.lock_inner().clone();
+        let missing: Vec<String> = snapshot
+            .into_iter()
+            .filter(|dir| !location_exists_on_disk(Path::new(dir)))
+            .collect();
+        if missing.is_empty() {
+            return Vec::new();
+        }
         let mut dirs = self.lock_inner();
         let mut removed = Vec::new();
         dirs.retain(|dir| {
-            if location_exists_on_disk(Path::new(dir)) {
-                true
-            } else {
+            if missing.iter().any(|gone| gone == dir) {
                 removed.push(dir.clone());
                 false
+            } else {
+                true
             }
         });
+        if !removed.is_empty() {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
         removed
     }
 }

@@ -827,7 +827,37 @@ fn sanitize_export(data: &mut Value) {
     }
 }
 
+#[derive(Default)]
+struct PreparedSessionJson {
+    model: Option<String>,
+    tokens: Option<String>,
+    location: Option<String>,
+    metadata: Option<String>,
+    permissions: Option<String>,
+    revert: Option<String>,
+    fork_boundary: Option<String>,
+    summary_diffs: Option<String>,
+}
+
+fn prepare_session_json(s: &Value) -> PreparedSessionJson {
+    PreparedSessionJson {
+        model: s.get("model").map(|v| v.to_string()),
+        tokens: s.get("tokens").map(|v| v.to_string()),
+        location: s.get("location").map(|v| v.to_string()),
+        metadata: s.get("metadata").map(|v| v.to_string()),
+        permissions: s.get("permissions").map(|v| v.to_string()),
+        revert: s.get("revert").filter(|v| !v.is_null()).map(|v| v.to_string()),
+        fork_boundary: s.pointer("/fork/boundary").map(|v| v.to_string()),
+        summary_diffs: s.get("summary").and_then(|v| v.get("diffs")).map(|v| v.to_string()),
+    }
+}
+
 fn session_upsert_on(conn: &Connection, s: &Value) -> rusqlite::Result<usize> {
+    let prepared = prepare_session_json(s);
+    session_upsert_prepared_on(conn, s, &prepared)
+}
+
+fn session_upsert_prepared_on(conn: &Connection, s: &Value, prepared: &PreparedSessionJson) -> rusqlite::Result<usize> {
     let mut stmt = conn.prepare_cached(
         "INSERT INTO sessions(id,project_id,directory,agent,model_json,title,cost,tokens_json,time_created,time_updated,parent_id,location_json,metadata_json,permissions_json,time_archived,revert_json,workspace_id,idle_outcome,time_busy,time_idle,time_viewed,fork_session_id,fork_boundary,path,time_compacting,time_suspended,resume_attempts,slug,version,share_url,summary_additions,summary_deletions,summary_files,summary_diffs)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)
@@ -836,29 +866,31 @@ fn session_upsert_on(conn: &Connection, s: &Value) -> rusqlite::Result<usize> {
     stmt.execute(rusqlite::params![
             s.get("id").and_then(|v| v.as_str()),
             s.get("projectID").and_then(|v| v.as_str()),
-            s.get("directory").and_then(|v| v.as_str()).or_else(|| s.pointer("/location/directory").and_then(|v| v.as_str())),
+        s.get("directory")
+            .and_then(|v| v.as_str())
+            .or_else(|| s.pointer("/location/directory").and_then(|v| v.as_str())),
             s.get("agent").and_then(|v| v.as_str()),
-            s.get("model").map(|v| v.to_string()),
+        prepared.model.as_deref(),
             s.get("title").and_then(|v| v.as_str()),
             s.get("cost").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            s.get("tokens").map(|v| v.to_string()),
+        prepared.tokens.as_deref(),
             s.pointer("/time/created").and_then(|v| v.as_i64()).unwrap_or(0),
             s.pointer("/time/updated").and_then(|v| v.as_i64()).unwrap_or(0),
             s.get("parentID").and_then(|v| v.as_str()),
-            s.get("location").map(|v| v.to_string()),
-            s.get("metadata").map(|v| v.to_string()),
-            s.get("permissions").map(|v| v.to_string()),
+        prepared.location.as_deref(),
+        prepared.metadata.as_deref(),
+        prepared.permissions.as_deref(),
             s.pointer("/time/archived").and_then(|v| v.as_i64()),
             // Absent/null `revert` leaves any stored revert state intact
             // (COALESCE above); clearing is `Db::set_revert(None)`.
-            s.get("revert").filter(|v| !v.is_null()).map(|v| v.to_string()),
+        prepared.revert.as_deref(),
             s.pointer("/location/workspaceID").and_then(|v| v.as_str()),
             s.get("outcome").and_then(|v| v.as_str()),
             s.pointer("/time/busy").and_then(|v| v.as_i64()),
             s.pointer("/time/idle").and_then(|v| v.as_i64()),
             s.pointer("/time/viewed").and_then(|v| v.as_i64()),
             s.pointer("/fork/sessionID").and_then(|v| v.as_str()),
-            s.pointer("/fork/boundary").map(|v| v.to_string()),
+        prepared.fork_boundary.as_deref(),
             s.get("subpath").and_then(|v| v.as_str()),
             s.pointer("/time/compacting").and_then(|v| v.as_i64()),
             s.get("time_suspended").and_then(|v| v.as_i64()),
@@ -869,9 +901,8 @@ fn session_upsert_on(conn: &Connection, s: &Value) -> rusqlite::Result<usize> {
             s.get("summary").and_then(|v| v.pointer("/additions")).and_then(|v| v.as_i64()),
             s.get("summary").and_then(|v| v.pointer("/deletions")).and_then(|v| v.as_i64()),
             s.get("summary").and_then(|v| v.pointer("/files")).and_then(|v| v.as_i64()),
-            s.get("summary").and_then(|v| v.get("diffs")).map(|v| v.to_string()),
-        ],
-    )
+        prepared.summary_diffs.as_deref(),
+    ])
 }
 
 fn message_insert_on(conn: &Connection, session_id: &str, msg: &Value) -> rusqlite::Result<usize> {
@@ -1478,6 +1509,7 @@ fn create_indexes(conn: &Connection) -> anyhow::Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_messages_session_time_id ON messages(session_id, time_created, id);
          CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
          CREATE INDEX IF NOT EXISTS idx_events_session_time ON events(session_id, time_created);
+         CREATE INDEX IF NOT EXISTS idx_events_aggregate_seq ON events(aggregate_id, aggregate_seq);
          CREATE INDEX IF NOT EXISTS idx_blob_catalog_hash ON blob_catalog(hash);
          CREATE INDEX IF NOT EXISTS idx_session_asset_session_seq ON session_asset(session_id, seq, position);
          CREATE INDEX IF NOT EXISTS idx_session_asset_session_key ON session_asset(session_id, key);
@@ -2187,8 +2219,9 @@ impl Db {
     }
 
     pub fn upsert_session(&self, s: &Value) -> anyhow::Result<()> {
+        let prepared = prepare_session_json(s);
         let c = self.conn.lock().unwrap();
-        session_upsert_on(&c, s)?;
+        session_upsert_prepared_on(&c, s, &prepared)?;
         Ok(())
     }
 
@@ -2564,31 +2597,40 @@ impl Db {
     /// [`Db::list_inbox`] paired with each stored `enqueued_seq` so `Engine`
     /// can hydrate pending items with their revert-truncation position.
     pub fn list_inbox_with_seq(&self, session_id: &str) -> anyhow::Result<Vec<(Value, i64)>> {
+        let raw = {
         let c = self.conn.lock().unwrap();
-        let mut stmt = c.prepare(
+            let mut stmt = c.prepare_cached(
             "SELECT id, session_id, kind, payload_json, delivery, time_created, enqueued_seq FROM inbox_items \
              WHERE session_id = ?1 AND COALESCE(consumed, 0) = 0 ORDER BY time_created ASC, rowid ASC",
         )?;
         let rows = stmt.query_map([session_id], |r| {
-            let id: Option<String> = r.get(0)?;
-            let session_id: Option<String> = r.get(1)?;
-            let kind: Option<String> = r.get(2)?;
-            let payload: Value = r
-                .get::<_, Option<String>>(3)?
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                    r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(raw
+            .into_iter()
+            .map(|(id, session_id, kind, payload_json, delivery, created, enqueued_seq)| {
+                let payload: Value = payload_json
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .unwrap_or(Value::Null);
-            let delivery: Option<String> = r.get(4)?;
-            let created: i64 = r.get::<_, Option<i64>>(5)?.unwrap_or(0);
-            let enqueued_seq: i64 = r.get::<_, Option<i64>>(6)?.unwrap_or(0);
-            Ok((
+                (
                 serde_json::json!({
                     "id": id, "sessionID": session_id, "type": kind, "payload": payload,
                     "delivery": delivery, "time": {"created": created}
                 }),
                 enqueued_seq,
-            ))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                )
+            })
+            .collect())
     }
 
     /// Whether a pending (unconsumed) inbox item with `id` exists in any session.
@@ -2628,12 +2670,11 @@ impl Db {
 
     /// One persisted message row by id, with its session id.
     pub fn message_by_id(&self, id: &str) -> anyhow::Result<Option<(String, Value)>> {
+        let row: Option<(String, String)> = {
         let c = self.conn.lock().unwrap();
-        let row: Option<(String, String)> = c
-            .query_row("SELECT session_id, data_json FROM messages WHERE id = ?1 LIMIT 1", [id], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .optional()?;
+            let mut stmt = c.prepare_cached("SELECT session_id, data_json FROM messages WHERE id = ?1 LIMIT 1")?;
+            stmt.query_row([id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?
+        };
         let Some((session_id, text)) = row else {
             return Ok(None);
         };
@@ -2785,12 +2826,15 @@ impl Db {
     }
 
     pub fn list_messages(&self, session_id: &str) -> anyhow::Result<Vec<Value>> {
+        let rows = {
         let c = self.conn.lock().unwrap();
-        let mut stmt = c.prepare("SELECT id, data_json FROM messages WHERE session_id=?1 ORDER BY time_created, id")?;
+            let mut stmt = c.prepare_cached("SELECT id, data_json FROM messages WHERE session_id=?1 ORDER BY time_created, id")?;
         let rows = stmt.query_map([session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
         Ok(rows
-            .map(|r| {
-                r.map(|(id, s)| {
+            .into_iter()
+            .map(|(id, s)| {
                     let mut v: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
                     if v.get("id").is_none() {
                         if let Some(o) = v.as_object_mut() {
@@ -2799,8 +2843,7 @@ impl Db {
                     }
                     v
                 })
-            })
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+            .collect())
     }
 
     /// Messages in durable order (`seq`), regardless of `time_created`.
@@ -2866,12 +2909,16 @@ impl Db {
     }
 
     pub fn list_messages_durable(&self, session_id: &str) -> anyhow::Result<Vec<Value>> {
+        let raw = {
         let c = self.conn.lock().unwrap();
-        let mut stmt = c.prepare("SELECT data_json FROM messages WHERE session_id=?1 ORDER BY seq NULLS LAST, rowid")?;
+            let mut stmt = c.prepare_cached("SELECT data_json FROM messages WHERE session_id=?1 ORDER BY seq NULLS LAST, rowid")?;
         let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
-        Ok(rows
-            .map(|r| r.map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)))
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(raw
+            .into_iter()
+            .map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null))
+            .collect())
     }
 
     /// Fresh session placement/revert inputs for the session asset index:
@@ -3107,12 +3154,9 @@ impl Db {
     /// the cursor currency of [`Db::list_messages_durable_page`].
     pub fn message_seq(&self, session_id: &str, message_id: &str) -> anyhow::Result<Option<i64>> {
         let c = self.conn.lock().unwrap();
-        let seq: Option<i64> = c
-            .query_row(
-                "SELECT COALESCE(seq, rowid) FROM messages WHERE session_id = ?1 AND id = ?2",
-                rusqlite::params![session_id, message_id],
-                |r| r.get(0),
-            )
+        let mut stmt = c.prepare_cached("SELECT COALESCE(seq, rowid) FROM messages WHERE session_id = ?1 AND id = ?2")?;
+        let seq: Option<i64> = stmt
+            .query_row(rusqlite::params![session_id, message_id], |r| r.get(0))
             .optional()?;
         Ok(seq)
     }
@@ -3152,25 +3196,34 @@ impl Db {
         before_seq: Option<i64>,
         after_seq: Option<i64>,
     ) -> anyhow::Result<Vec<Value>> {
-        let c = self.conn.lock().unwrap();
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let (raw, reverse) = {
+            let c = self.conn.lock().unwrap();
         // Backward page: fetch the `limit` rows nearest the cursor in DESC
         // seq order, then flip back to ASC presentation (as
         // `list_messages_page` does for its `before` cursor).
         if after_seq.is_none() {
             if let Some(before) = before_seq {
-                let mut stmt = c.prepare(
+                    let mut stmt = c.prepare_cached(
                     "SELECT data_json FROM messages WHERE session_id = ?1 AND seq < ?2 ORDER BY seq DESC NULLS LAST, rowid DESC LIMIT ?3",
                 )?;
                 let rows = stmt.query_map(rusqlite::params![session_id, before, limit], |r| r.get::<_, String>(0))?;
-                let mut out: Vec<Value> = rows
-                    .map(|r| r.map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)))
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                out.reverse();
-                return Ok(out);
-            }
+                    (rows.collect::<rusqlite::Result<Vec<_>>>()?, true)
+                } else {
+                    let mut stmt = c.prepare_cached(
+                        "SELECT data_json FROM messages \
+                         WHERE session_id = ?1 \
+                         AND (?2 IS NULL OR seq > ?2) \
+                         AND (?3 IS NULL OR seq < ?3) \
+                         ORDER BY seq ASC NULLS LAST, rowid LIMIT ?4",
+                    )?;
+                    let rows = stmt.query_map(rusqlite::params![session_id, after_seq, before_seq, limit], |r| {
+                        r.get::<_, String>(0)
+                    })?;
+                    (rows.collect::<rusqlite::Result<Vec<_>>>()?, false)
         }
-        let mut stmt = c.prepare(
+            } else {
+                let mut stmt = c.prepare_cached(
             "SELECT data_json FROM messages \
              WHERE session_id = ?1 \
              AND (?2 IS NULL OR seq > ?2) \
@@ -3180,16 +3233,25 @@ impl Db {
         let rows = stmt.query_map(rusqlite::params![session_id, after_seq, before_seq, limit], |r| {
             r.get::<_, String>(0)
         })?;
-        Ok(rows
-            .map(|r| r.map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)))
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+                (rows.collect::<rusqlite::Result<Vec<_>>>()?, false)
+            }
+        };
+        let mut out: Vec<Value> = raw
+            .into_iter()
+            .map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null))
+            .collect();
+        if reverse {
+            out.reverse();
+        }
+        Ok(out)
     }
 
     /// Number of stored messages in `session_id` (0 for an unknown session),
     /// via SQL `COUNT(*)` — no transcript load.
     pub fn count_messages(&self, session_id: &str) -> anyhow::Result<i64> {
         let c = self.conn.lock().unwrap();
-        Ok(c.query_row("SELECT COUNT(*) FROM messages WHERE session_id = ?1", [session_id], |r| r.get(0))?)
+        let mut stmt = c.prepare_cached("SELECT COUNT(*) FROM messages WHERE session_id = ?1")?;
+        Ok(stmt.query_row([session_id], |r| r.get(0))?)
     }
 
     /// Ordered message ids only (`(time_created, id)`, the [`Db::list_messages`]
@@ -3201,6 +3263,23 @@ impl Db {
         let mut stmt = c.prepare("SELECT id FROM messages WHERE session_id = ?1 ORDER BY time_created, id")?;
         let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Whether one message id exists in `session_id` (targeted EXISTS probe).
+    pub fn message_exists(&self, session_id: &str, id: &str) -> anyhow::Result<bool> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare_cached("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?1 AND id = ?2)")?;
+        let found: i64 = stmt.query_row(rusqlite::params![session_id, id], |r| r.get(0))?;
+        Ok(found != 0)
+    }
+
+    /// Direct child session ids of `parent_id` without loading/parsing full
+    /// session projections.
+    pub fn child_session_ids(&self, parent_id: &str) -> anyhow::Result<Vec<String>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare_cached("SELECT id FROM sessions WHERE parent_id = ?1 ORDER BY rowid ASC")?;
+        let rows = stmt.query_map([parent_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
     /// Ordered message ids in durable insertion (`rowid`) order without
@@ -3219,13 +3298,8 @@ impl Db {
     /// NULL-`seq` rows stay ordered exactly as before.
     pub fn has_null_message_seq(&self, session_id: &str) -> anyhow::Result<bool> {
         let c = self.conn.lock().unwrap();
-        let found: Option<i64> = c
-            .query_row(
-                "SELECT 1 FROM messages WHERE session_id = ?1 AND seq IS NULL LIMIT 1",
-                [session_id],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let mut stmt = c.prepare_cached("SELECT 1 FROM messages WHERE session_id = ?1 AND seq IS NULL LIMIT 1")?;
+        let found: Option<i64> = stmt.query_row([session_id], |r| r.get(0)).optional()?;
         Ok(found.is_some())
     }
 
@@ -3259,7 +3333,7 @@ impl Db {
              AND (?3 IS NULL OR seq > ?3) \
              ORDER BY seq ASC, rowid ASC LIMIT ?4"
         };
-        let mut stmt = c.prepare(sql)?;
+        let mut stmt = c.prepare_cached(sql)?;
         let rows = stmt.query_map(rusqlite::params![session_id, type_filter, anchor_seq, limit], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
@@ -3313,7 +3387,8 @@ impl Db {
         }
         let max_seq: i64 = {
             let c = self.conn.lock().unwrap();
-            c.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |row| row.get(0))?
+            let mut stmt = c.prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM events")?;
+            stmt.query_row([], |row| row.get(0))?
         };
         let next = max_seq + 1;
         buffer.next_seq = Some(next + 1);
@@ -3341,9 +3416,13 @@ impl Db {
                 "INSERT INTO events(seq, session_id, type, data_json, time_created, aggregate_id, aggregate_seq) \
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
+            let mut aggregate_seqs: BTreeMap<&str, i64> = BTreeMap::new();
             for row in &rows {
                 if let (Some(aggregate_id), Some(aggregate_seq)) = (&row.aggregate_id, row.aggregate_seq) {
-                    seq_stmt.execute(rusqlite::params![aggregate_id, aggregate_seq])?;
+                    aggregate_seqs
+                        .entry(aggregate_id.as_str())
+                        .and_modify(|max| *max = (*max).max(aggregate_seq))
+                        .or_insert(aggregate_seq);
                 }
                 event_stmt.execute(rusqlite::params![
                     row.seq,
@@ -3354,6 +3433,9 @@ impl Db {
                     row.aggregate_id,
                     row.aggregate_seq
                 ])?;
+            }
+            for (aggregate_id, aggregate_seq) in aggregate_seqs {
+                seq_stmt.execute(rusqlite::params![aggregate_id, aggregate_seq])?;
             }
         }
         tx.commit()?;
@@ -3405,22 +3487,14 @@ impl Db {
         }
         let mut base: i64 = {
             let c = self.conn.lock().unwrap();
-            let stored: i64 = c
-                .query_row(
-                    "SELECT COALESCE(MAX(seq), 0) FROM event_sequences WHERE aggregate_id = ?1",
-                    [aggregate_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .unwrap_or(0);
-            let emitted: i64 = c
-                .query_row(
-                    "SELECT COALESCE(MAX(aggregate_seq), 0) FROM events WHERE aggregate_id = ?1",
-                    [aggregate_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .unwrap_or(0);
+            let stored: i64 = {
+                let mut stmt = c.prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM event_sequences WHERE aggregate_id = ?1")?;
+                stmt.query_row([aggregate_id], |row| row.get(0)).optional()?.unwrap_or(0)
+            };
+            let emitted: i64 = {
+                let mut stmt = c.prepare_cached("SELECT COALESCE(MAX(aggregate_seq), 0) FROM events WHERE aggregate_id = ?1")?;
+                stmt.query_row([aggregate_id], |row| row.get(0)).optional()?.unwrap_or(0)
+            };
             stored.max(emitted)
         };
         // Any queued event rows for this aggregate may carry a higher seq that
@@ -3459,6 +3533,25 @@ impl Db {
         self.insert_event_json_with_durable_seq(session_id, ty, data_json, created, aggregate_id, aggregate_seq)
     }
 
+    /// Preallocated-sequence variant of [`Self::insert_event_with_durable_seq`]
+    /// for callers whose sequence came from [`Self::next_durable_seq`].
+    pub fn insert_event_with_durable_seq_preallocated(
+        &self,
+        session_id: Option<&str>,
+        ty: &str,
+        data: &Value,
+        aggregate_id: &str,
+        aggregate_seq: i64,
+    ) -> anyhow::Result<i64> {
+        let created = data
+            .pointer("/time/created")
+            .and_then(|v| v.as_i64())
+            .or_else(|| data.get("time_created").and_then(|v| v.as_i64()))
+            .unwrap_or_else(now_ms);
+        let data_json = data.to_string();
+        self.insert_event_json_with_durable_seq_preallocated(session_id, ty, data_json, created, aggregate_id, aggregate_seq)
+    }
+
     /// Persist an already-serialized event data object with a preallocated
     /// durable aggregate sequence. Lets borrowed-field event serializers write
     /// the buffered log row without materializing a throwaway Value tree.
@@ -3479,6 +3572,21 @@ impl Db {
                 cache.insert(aggregate_id.to_owned(), aggregate_seq);
             }
         }
+        self.insert_event_json_with_durable_seq_preallocated(session_id, ty, data_json, created, aggregate_id, aggregate_seq)
+    }
+
+    /// Same as [`Self::insert_event_json_with_durable_seq`] when the caller
+    /// allocated `aggregate_seq` through [`Self::next_durable_seq`] (which
+    /// already updated the sequence cache), avoiding a second cache lock.
+    pub fn insert_event_json_with_durable_seq_preallocated(
+        &self,
+        session_id: Option<&str>,
+        ty: &str,
+        data_json: String,
+        created: i64,
+        aggregate_id: &str,
+        aggregate_seq: i64,
+    ) -> anyhow::Result<i64> {
         let (seq, should_flush) = {
             let mut buffer = self.event_buffer.lock().unwrap_or_else(|err| err.into_inner());
             let seq = self.allocate_event_seq(&mut buffer)?;
@@ -3504,56 +3612,113 @@ impl Db {
     /// when present (fallback: global seq for legacy/non-durable rows).
     pub fn list_events_log(&self, since_seq: i64, limit: usize) -> anyhow::Result<Vec<Value>> {
         self.flush_events()?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let raw = {
         let c = self.conn.lock().unwrap();
-        let mut stmt = c.prepare(
+            let mut stmt = c.prepare_cached(
             "SELECT seq, session_id, type, data_json, time_created, aggregate_seq FROM events \
              WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
         )?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows = stmt.query_map(rusqlite::params![since_seq, limit], |r| {
-            let seq: i64 = r.get(0)?;
-            let session_id: Option<String> = r.get(1)?;
-            let ty: Option<String> = r.get(2)?;
-            let data: Value = r
-                .get::<_, Option<String>>(3)?
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    r.get::<_, Option<i64>>(5)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(raw
+            .into_iter()
+            .map(|(seq, session_id, ty, data_json, created, aggregate_seq)| {
+                let data: Value = data_json
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .unwrap_or(Value::Null);
-            let created: i64 = r.get::<_, Option<i64>>(4)?.unwrap_or(0);
-            let aggregate_seq: Option<i64> = r.get(5)?;
-            Ok(serde_json::json!({
+                serde_json::json!({
                 "seq": seq, "logSeq": aggregate_seq.unwrap_or(seq),
                 "sessionID": session_id, "type": ty, "data": data,
                 "time": {"created": created}
-            }))
+                })
+            })
+            .collect())
+    }
+
+    /// Session-filtered variant of [`Db::list_events_log`] used by the
+    /// `/log` route so polling one session never scans/decodes other sessions'
+    /// events. Same row shape and ordering, with `seq > since_seq`.
+    pub fn list_events_log_for_session(&self, session_id: &str, since_seq: i64, limit: usize) -> anyhow::Result<Vec<Value>> {
+        self.flush_events()?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let raw = {
+            let c = self.conn.lock().unwrap();
+            let mut stmt = c.prepare_cached(
+                "SELECT seq, session_id, type, data_json, time_created, aggregate_seq FROM events \
+                 WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![session_id, since_seq, limit], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    r.get::<_, Option<i64>>(5)?,
+                ))
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(raw
+            .into_iter()
+            .map(|(seq, session_id, ty, data_json, created, aggregate_seq)| {
+                let data: Value = data_json
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .unwrap_or(Value::Null);
+                serde_json::json!({
+                    "seq": seq, "logSeq": aggregate_seq.unwrap_or(seq),
+                    "sessionID": session_id, "type": ty, "data": data,
+                    "time": {"created": created}
+                })
+            })
+            .collect())
     }
 
     /// Events with `seq > since_seq`, ASC by `seq`, at most `limit` of them.
     /// Shape: `{"seq", "sessionID", "type", "data", "time": {"created"}}`.
     pub fn list_events(&self, since_seq: i64, limit: usize) -> anyhow::Result<Vec<Value>> {
         self.flush_events()?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let raw = {
         let c = self.conn.lock().unwrap();
-        let mut stmt = c.prepare(
+            let mut stmt = c.prepare_cached(
             "SELECT seq, session_id, type, data_json, time_created FROM events \
              WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
         )?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows = stmt.query_map(rusqlite::params![since_seq, limit], |r| {
-            let seq: i64 = r.get(0)?;
-            let session_id: Option<String> = r.get(1)?;
-            let ty: Option<String> = r.get(2)?;
-            let data: Value = r
-                .get::<_, Option<String>>(3)?
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(raw
+            .into_iter()
+            .map(|(seq, session_id, ty, data_json, created)| {
+                let data: Value = data_json
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .unwrap_or(Value::Null);
-            let created: i64 = r.get::<_, Option<i64>>(4)?.unwrap_or(0);
-            Ok(serde_json::json!({
+                serde_json::json!({
                 "seq": seq, "sessionID": session_id, "type": ty, "data": data,
                 "time": {"created": created}
-            }))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                })
+            })
+            .collect())
     }
 
     /// Events for `session_id` only (SQL `WHERE session_id = ?1`), ASC by
@@ -3562,27 +3727,36 @@ impl Db {
     /// empty vec.
     pub fn list_events_for_session(&self, session_id: &str, limit: usize) -> anyhow::Result<Vec<Value>> {
         self.flush_events()?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let raw = {
         let c = self.conn.lock().unwrap();
-        let mut stmt = c.prepare(
+            let mut stmt = c.prepare_cached(
             "SELECT seq, session_id, type, data_json, time_created FROM events \
              WHERE session_id = ?1 ORDER BY seq ASC LIMIT ?2",
         )?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows = stmt.query_map(rusqlite::params![session_id, limit], |r| {
-            let seq: i64 = r.get(0)?;
-            let session_id: Option<String> = r.get(1)?;
-            let ty: Option<String> = r.get(2)?;
-            let data: Value = r
-                .get::<_, Option<String>>(3)?
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(raw
+            .into_iter()
+            .map(|(seq, session_id, ty, data_json, created)| {
+                let data: Value = data_json
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .unwrap_or(Value::Null);
-            let created: i64 = r.get::<_, Option<i64>>(4)?.unwrap_or(0);
-            Ok(serde_json::json!({
+                serde_json::json!({
                 "seq": seq, "sessionID": session_id, "type": ty, "data": data,
                 "time": {"created": created}
-            }))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                })
+            })
+            .collect())
     }
 
     /// Aggregate stats for one session from its durable messages
@@ -3685,12 +3859,8 @@ impl Db {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
-            let mut blob_stmt = tx.prepare_cached(
-                "INSERT OR IGNORE INTO blobs(hash, mime, data, created) VALUES(?1, ?2, ?3, ?4)",
-            )?;
-            let mut ref_stmt = tx.prepare_cached(
-                "INSERT OR IGNORE INTO blob_refs(blob_id, session_id, message_id) VALUES(?1, ?2, ?3)",
-            )?;
+            let mut blob_stmt = tx.prepare_cached("INSERT OR IGNORE INTO blobs(hash, mime, data, created) VALUES(?1, ?2, ?3, ?4)")?;
+            let mut ref_stmt = tx.prepare_cached("INSERT OR IGNORE INTO blob_refs(blob_id, session_id, message_id) VALUES(?1, ?2, ?3)")?;
             let created = now_ms();
             for (hash, bytes, mime) in entries {
                 blob_stmt.execute(rusqlite::params![*hash, *mime, *bytes, created])?;
