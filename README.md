@@ -1,6 +1,10 @@
-# opencode-rust
+# opencode
 
 Unofficial Rust rewrite of the [OpenCode](https://github.com/anomalyco/opencode) server (v2.6.7): one native binary, OpenCode V2 HTTP API, no Bun/Node. Not affiliated with Anomaly/OpenCode.
+
+> **Back up your official OpenCode TypeScript sessions first.** This server can read, migrate, remove, or otherwise alter your OpenCode session database. Keep a backup of your existing OpenCode data before running it, especially if you point it at the same data directory or database file.
+
+It is designed as a drop-in replacement for the official TypeScript server: use the same `opencode` command name, the same `opencode.json` / `opencode.jsonc` / `.opencode/` config files, and the same `OPENCODE_*` environment variables without editing them.
 
 [![Official test suite](https://github.com/iguanacucumber/opencode-rust/actions/workflows/official-tests.yml/badge.svg)](https://github.com/iguanacucumber/opencode-rust/actions/workflows/official-tests.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) ![Rust 1.91+](https://img.shields.io/badge/Rust-1.91%2B-orange)
 
@@ -10,13 +14,16 @@ Requires Rust 1.91+.
 
 ```sh
 cargo build --release
-./target/release/opencode-rust --port 4096
+install -m 755 target/release/opencode-rust ~/.local/bin/opencode
+opencode --port 4096
 curl -s localhost:4096/api/info
 ```
 
 Provider keys: `OPENCODE_API_KEY` (OpenCode Go), `OPENROUTER_API_KEY`.
 
-Config env (defaults): `OPENCODE_RUST_PORT=4096` (env wins over `--port`), `OPENCODE_RUST_HOST=127.0.0.1`, `OPENCODE_RUST_DIRECTORY`=cwd, `OPENCODE_RUST_DB=$XDG_DATA_HOME/opencode-rust/opencode-rust.db`, `OPENCODE_RUST_PASSWORD` (Basic `opencode:<pw>` on `/api/*`), `OPENCODE_RUST_MAX_STEPS=50`.
+Config env (defaults): `OPENCODE_PORT=4096` (env wins over `--port`), `OPENCODE_HOST=127.0.0.1`, `OPENCODE_DIRECTORY`=cwd, `OPENCODE_DB=$XDG_DATA_HOME/opencode/opencode.db`, `OPENCODE_PASSWORD` (Basic `opencode:<pw>` on `/api/*`; `OPENCODE_SERVER_PASSWORD` is also accepted), `OPENCODE_MAX_STEPS=50`. The legacy `OPENCODE_RUST_*` names remain accepted as fallbacks.
+
+Config files use the official layout and names (`opencode.json`, `opencode.jsonc`, `.opencode/opencode.json`) with no server-specific rewrites.
 
 ## Status
 

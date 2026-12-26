@@ -21,6 +21,31 @@ pub(crate) fn normalize_lexically(path: &std::path::Path) -> PathBuf {
     out
 }
 
+/// Canonicalize the nearest existing ancestor of `path` (using
+/// `symlink_metadata`, so dangling symlinks are detected instead of being
+/// mistaken for missing components) and append the not-yet-existing suffix.
+pub(crate) fn canonicalize_nearest(path: &std::path::Path, label: &str) -> Result<PathBuf, String> {
+    let mut ancestor = path.to_path_buf();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&ancestor) {
+            Ok(_) => break,
+            Err(_) => match ancestor.file_name().map(|n| n.to_os_string()) {
+                Some(name) => {
+                    suffix.push(name);
+                    ancestor.pop();
+                }
+                None => return Err(format!("path escapes directory: {label}")),
+            },
+        }
+    }
+    let mut resolved = ancestor.canonicalize().map_err(|_| format!("path escapes directory: {label}"))?;
+    for part in suffix.iter().rev() {
+        resolved.push(part);
+    }
+    Ok(normalize_lexically(&resolved))
+}
+
 /// Resolve `input` inside `directory`; reject `..`/absolute/symlink escapes.
 pub(crate) fn confine(directory: &str, input: &str) -> Result<PathBuf, String> {
     let base_raw = PathBuf::from(directory);
@@ -30,7 +55,7 @@ pub(crate) fn confine(directory: &str, input: &str) -> Result<PathBuf, String> {
         std::env::current_dir().unwrap_or_default().join(&base_raw)
     };
     let base = normalize_lexically(&base_abs);
-    let base_canon = base.canonicalize().unwrap_or_else(|_| base.clone());
+    let base_canon = canonicalize_nearest(&base, input)?;
 
     let input_path = std::path::Path::new(input.trim());
     let candidate_raw = if input_path.is_absolute() {
@@ -42,31 +67,11 @@ pub(crate) fn confine(directory: &str, input: &str) -> Result<PathBuf, String> {
     if !candidate.starts_with(&base) && !candidate.starts_with(&base_canon) {
         return Err(format!("path escapes directory: {input}"));
     }
-
-    // Symlink check via nearest existing ancestor.
-    let mut ancestor = candidate.clone();
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    while !ancestor.exists() {
-        match ancestor.file_name().map(|n| n.to_os_string()) {
-            Some(name) => {
-                suffix.push(name);
-                ancestor.pop();
-            }
-            None => break,
-        }
+    let resolved = canonicalize_nearest(&candidate, input)?;
+    if !resolved.starts_with(&base_canon) && !resolved.starts_with(&base) {
+        return Err(format!("path escapes directory: {input}"));
     }
-    if let Ok(canon_ancestor) = ancestor.canonicalize() {
-        let mut resolved = canon_ancestor;
-        for part in suffix.iter().rev() {
-            resolved.push(part);
-        }
-        let resolved = normalize_lexically(&resolved);
-        if !resolved.starts_with(&base_canon) && !resolved.starts_with(&base) {
-            return Err(format!("path escapes directory: {input}"));
-        }
-        return Ok(resolved);
-    }
-    Ok(candidate)
+    Ok(resolved)
 }
 
 pub(crate) fn base_path(directory: &str) -> PathBuf {
@@ -78,7 +83,11 @@ pub(crate) fn fs_entry(base: &std::path::Path, path: &std::path::Path) -> Value 
         .strip_prefix(base)
         .map(|r| r.display().to_string())
         .unwrap_or_else(|_| path.display().to_string());
-    let kind = if path.is_dir() { "directory" } else { "file" };
+    let kind = if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+        "directory"
+    } else {
+        "file"
+    };
     json!({"path": rel, "type": kind})
 }
 
@@ -160,7 +169,20 @@ pub(crate) fn walk_files(
     type_filter: Option<&str>,
     limit: usize,
 ) {
-    if out.len() >= limit {
+    walk_files_depth(dir, base, out, pattern, type_filter, limit, 0);
+}
+
+fn walk_files_depth(
+    dir: &std::path::Path,
+    base: &std::path::Path,
+    out: &mut Vec<Value>,
+    pattern: &str,
+    type_filter: Option<&str>,
+    limit: usize,
+    depth: usize,
+) {
+    const MAX_WALK_DEPTH: usize = 64;
+    if out.len() >= limit || depth > MAX_WALK_DEPTH {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -172,8 +194,16 @@ pub(crate) fn walk_files(
         if out.len() >= limit {
             break;
         }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // Never follow symlinks while walking: a workspace symlink can point
+        // outside the confined root (or form a cycle).
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_owned();
-        let is_dir = path.is_dir();
+        let is_dir = meta.is_dir();
         if is_dir && matches!(name.as_str(), ".git" | "target" | "node_modules") {
             continue;
         }
@@ -198,7 +228,7 @@ pub(crate) fn walk_files(
             out.push(json!({"path": rel, "type": kind}));
         }
         if is_dir {
-            walk_files(&path, base, out, pattern, type_filter, limit);
+            walk_files_depth(&path, base, out, pattern, type_filter, limit, depth + 1);
         }
     }
 }
@@ -801,7 +831,8 @@ pub(crate) async fn fs_write(
             let rewrite = (|| -> std::io::Result<()> {
                 let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(temp.path())?;
                 file.write_all(text.as_bytes())?;
-                file.flush()
+                file.flush()?;
+                file.sync_all()
             })();
             if let Err(error) = rewrite {
                 return fs_write_internal_error(error);

@@ -34,10 +34,10 @@ mod routes_misc;
 mod server_info;
 mod service_status;
 mod session;
-mod simd;
 mod session_asset;
 mod shell_parse;
 mod shell_scan;
+mod simd;
 mod snapshot;
 mod space;
 mod storage;
@@ -389,7 +389,7 @@ async fn info(State(s): State<AppState>) -> impl IntoResponse {
         .bound_port
         .get()
         .map(|port| port.to_string())
-        .unwrap_or_else(|| std::env::var("OPENCODE_RUST_PORT").unwrap_or_else(|_| "4096".into()));
+        .unwrap_or_else(|| crate::types::env_var_compat("OPENCODE_RUST_PORT").unwrap_or_else(|_| "4096".into()));
     let snap = s.service_status.snapshot();
     let status = service_status::info_status_for(snap.state);
     let host = &s.listen_host;
@@ -401,7 +401,7 @@ async fn info(State(s): State<AppState>) -> impl IntoResponse {
     let urls = server_info::connection_urls(&bound, Some(host));
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let version = VERSION.get_or_init(|| {
-        std::env::var("OPENCODE_RUST_VERSION")
+        crate::types::env_var_compat("OPENCODE_RUST_VERSION")
             .ok()
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
@@ -665,7 +665,7 @@ async fn default_model(
     if let Some(g) = loc_gate(&dir) {
         return g;
     }
-    let (pid, mid) = s.engine.default_model();
+    let (pid, mid) = s.engine.default_model_for(&dir);
     match s.registry.model(&pid, &mid) {
         Some(m) => located(&dir, m).into_response(),
         None => located(&dir, s.registry.first_model()).into_response(),
@@ -834,7 +834,18 @@ async fn get_agent(
         .iter()
         .find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
         .cloned();
-    Json(json!({"location":{"directory":dir},"data":found})).into_response()
+    match found {
+        Some(agent) => Json(json!({"location":{"directory":dir},"data":agent})).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(crate::types::err_body(
+                "AgentNotFoundError",
+                &format!("Agent not found: {id}"),
+                vec![("agentID", json!(id))],
+            )),
+        )
+            .into_response(),
+    }
 }
 
 async fn list_commands(
@@ -955,6 +966,95 @@ async fn skill_file_route(State(s): State<AppState>, Path((skill_id, rel)): Path
 
 async fn create_session(State(s): State<AppState>, body: Option<Json<Value>>) -> impl IntoResponse {
     let b = body.map(|j| j.0).unwrap_or(json!({}));
+    if !b.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(crate::types::err_body(
+                "InvalidRequestError",
+                "request body must be a JSON object",
+                vec![("kind", json!("Payload"))],
+            )),
+        )
+            .into_response();
+    }
+    let payload_error = |message: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(crate::types::err_body(
+                "InvalidRequestError",
+                message,
+                vec![("kind", json!("Payload"))],
+            )),
+        )
+            .into_response()
+    };
+    if let Some(object) = b.as_object() {
+        if let Some(unknown) = object.keys().find(|key| {
+            !matches!(
+                key.as_str(),
+                "id" | "parentID" | "title" | "agent" | "model" | "location" | "metadata" | "permissions"
+            )
+        }) {
+            return payload_error(&format!("unknown field: {unknown}"));
+        }
+        for key in ["id", "parentID", "title", "agent"] {
+            match object.get(key) {
+                None | Some(Value::Null) => {}
+                Some(Value::String(value)) if key == "id" || key == "parentID" => {
+                    if value.is_empty() || !value.starts_with("ses") {
+                        return payload_error(&format!("{key} must be a session id"));
+                    }
+                }
+                Some(Value::String(_)) => {}
+                Some(_) => return payload_error(&format!("{key} must be a string or null")),
+            }
+        }
+        match object.get("model") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(model)) => {
+                if let Some(unknown) = model.keys().find(|key| !matches!(key.as_str(), "id" | "providerID" | "variant")) {
+                    return payload_error(&format!("unknown field in model: {unknown}"));
+                }
+                if !model.get("id").is_some_and(|value| value.is_string())
+                    || !model.get("providerID").is_some_and(|value| value.is_string())
+                {
+                    return payload_error("model must include string id and providerID");
+                }
+                if model.get("variant").is_some_and(|value| !value.is_null() && !value.is_string()) {
+                    return payload_error("model.variant must be a string or null");
+                }
+            }
+            Some(_) => return payload_error("model must be an object or null"),
+        }
+        match object.get("location") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(location)) => {
+                if let Some(unknown) = location.keys().find(|key| !matches!(key.as_str(), "directory" | "workspaceID")) {
+                    return payload_error(&format!("unknown field in location: {unknown}"));
+                }
+                if let Some(directory) = location.get("directory")
+                    && !directory.as_str().is_some_and(|value| !value.trim().is_empty())
+                {
+                    return payload_error("location.directory must be a non-empty string");
+                }
+                if let Some(workspace_id) = location.get("workspaceID")
+                    && !workspace_id.is_null()
+                    && !workspace_id.as_str().is_some_and(|value| !value.is_empty())
+                {
+                    return payload_error("location.workspaceID must be a non-empty string or null");
+                }
+            }
+            Some(_) => return payload_error("location must be an object or null"),
+        }
+        match object.get("metadata") {
+            None | Some(Value::Null) | Some(Value::Object(_)) => {}
+            Some(_) => return payload_error("metadata must be an object or null"),
+        }
+        match object.get("permissions") {
+            None | Some(Value::Null) | Some(Value::Array(_)) => {}
+            Some(_) => return payload_error("permissions must be an array or null"),
+        }
+    }
     let input = session::CreateSessionInput {
         parent_id: b.get("parentID").and_then(|v| v.as_str()).map(|x| x.to_string()),
         location: b.get("location").cloned(),
@@ -964,9 +1064,18 @@ async fn create_session(State(s): State<AppState>, body: Option<Json<Value>>) ->
         metadata: b.get("metadata").cloned(),
         permissions: b.get("permissions").cloned(),
     };
-    // Upstream CreateInput.id is honored (session-instances.test.ts seeds
-    // deterministic ids); absent/empty keeps generated ids.
+    // Upstream CreateInput.id is honored (tests seed deterministic ids); an
+    // existing session with that id is returned unchanged with no side
+    // effects (idempotent create retries).
     let explicit_id = b.get("id").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(str::to_owned);
+    if let Some(existing_id) = explicit_id.as_deref()
+        && let Some(existing) = s
+            .engine
+            .get(existing_id)
+            .or_else(|| s.engine.db.get_session(existing_id).ok().flatten())
+    {
+        return Json(json!({"data": crate::types::session_info_wire(&existing)})).into_response();
+    }
     match s.engine.create_session_with_id(explicit_id, input) {
         Ok(info) => {
             if let Some(parent_id) = info.get("parentID").and_then(|v| v.as_str()).map(str::to_owned) {
@@ -977,7 +1086,7 @@ async fn create_session(State(s): State<AppState>, body: Option<Json<Value>>) ->
         }
         Err(session::SessionError::NotFound(id)) => (
             StatusCode::NOT_FOUND,
-            Json(json!({"_tag": "SessionNotFoundError", "sessionID": id})),
+            Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id)),
         )
             .into_response(),
         Err(session::SessionError::Storage(m)) => {
@@ -987,22 +1096,8 @@ async fn create_session(State(s): State<AppState>, body: Option<Json<Value>>) ->
     }
 }
 
-async fn list_sessions(State(s): State<AppState>, axum::extract::RawQuery(raw): axum::extract::RawQuery) -> Json<Value> {
-    let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
-    let parent_raw = query_one(&pairs, "parentID");
-    let parent = match parent_raw.as_deref() {
-        None => session::ParentFilter::Any,
-        Some("null") => session::ParentFilter::Root,
-        Some(id) => session::ParentFilter::ChildrenOf(id),
-    };
-    let archived = match query_one(&pairs, "archived").as_deref() {
-        Some("true") => Some(true),
-        Some("false") => Some(false),
-        _ => None,
-    };
-    Json(
-        json!({"data": s.engine.list_filtered(parent, archived).iter().map(crate::types::session_info_wire).collect::<Vec<_>>(), "cursor": {"previous": null, "next": null}}),
-    )
+async fn list_sessions(State(s): State<AppState>, axum::extract::RawQuery(raw): axum::extract::RawQuery) -> impl IntoResponse {
+    routes_misc::session_list_response(&s, raw.as_deref())
 }
 
 async fn get_session(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
@@ -1187,19 +1282,44 @@ async fn session_revert_commit(State(s): State<AppState>, Path(id): Path<String>
 }
 
 async fn session_move(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
-    let Some(directory) = body
+    let payload_error = |message: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(crate::types::err_body(
+                "InvalidRequestError",
+                message,
+                vec![("kind", json!("Payload"))],
+            )),
+        )
+            .into_response()
+    };
+    let Some(object) = body.as_object() else {
+        return payload_error("request body must be a JSON object");
+    };
+    if let Some(unknown) = object
+        .keys()
+        .find(|key| !matches!(key.as_str(), "directory" | "delivery" | "workspaceID"))
+    {
+        return payload_error(&format!("unknown field: {unknown}"));
+    }
+    match object.get("delivery") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(value)) if matches!(value.as_str(), "steer" | "queue") => {}
+        Some(_) => return payload_error("delivery must be steer or queue"),
+    }
+    let Some(directory) = object
         .get("directory")
         .and_then(|v| v.as_str())
         .map(|x| x.to_string())
         .filter(|x| !x.trim().is_empty())
     else {
-        return (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request("missing directory"))).into_response();
+        return payload_error("missing directory");
     };
-    let workspace_id = body
-        .get("workspaceID")
-        .and_then(|v| v.as_str())
-        .filter(|workspace_id| !workspace_id.is_empty())
-        .map(str::to_owned);
+    let workspace_id = match object.get("workspaceID") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
+        Some(_) => return payload_error("workspaceID must be a string or null"),
+    };
     match s.engine.move_session_with_workspace(&id, directory, workspace_id) {
         Ok(_) => {
             routes_misc::purge_session_interactions(&id);
@@ -1246,7 +1366,7 @@ async fn session_shell(State(s): State<AppState>, Path(id): Path<String>, Json(b
     // `unavailableSpawnerLayer` replaced at composition root in
     // session-shell.test.ts); the Rust server always executes locally, so
     // the no-host case is opt-in via env for black-box parity tests.
-    if std::env::var("OPENCODE_RUST_NO_EXECUTION_PLANE").is_ok_and(|v| v == "1") {
+    if crate::types::env_var_compat("OPENCODE_RUST_NO_EXECUTION_PLANE").is_ok_and(|v| v == "1") {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(crate::types::err_body(
@@ -1350,22 +1470,162 @@ async fn session_shell(State(s): State<AppState>, Path(id): Path<String>, Json(b
 }
 
 async fn session_synthetic(State(s): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
-    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let delivery = body.get("delivery").and_then(|v| v.as_str()).unwrap_or("steer").to_string();
-    let wake = body.get("resume").and_then(Value::as_bool) != Some(false);
-    match s.engine.add_synthetic(&id, text.clone()) {
-        Ok(msg) => {
-            let item_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let created = msg.pointer("/time/created").cloned().unwrap_or(json!(crate::types::now_ms()));
-            // deliver through inbox machinery so list/patch/cancel see it
-            let item = s.engine.enqueue_with_wake(&id, "synthetic", json!({"text": text}), &delivery, wake);
-            Json(json!({"data": {
-                "id": if item_id.is_empty() { item.id.clone() } else { item.id.clone() },
+    let payload_error = |message: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(crate::types::err_body(
+                "InvalidRequestError",
+                message,
+                vec![("kind", json!("Payload"))],
+            )),
+        )
+            .into_response()
+    };
+    let Some(object) = body.as_object() else {
+        return payload_error("request body must be a JSON object");
+    };
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "id" | "text" | "description" | "metadata" | "delivery" | "resume"))
+    {
+        return payload_error("unknown field in synthetic request");
+    }
+    let Some(text) = object.get("text").and_then(Value::as_str) else {
+        return payload_error("text is required and must be a string");
+    };
+    let delivery = match object.get("delivery") {
+        None | Some(Value::Null) => "steer",
+        Some(Value::String(value)) if matches!(value.as_str(), "steer" | "queue") => value.as_str(),
+        Some(_) => return payload_error("delivery must be steer or queue"),
+    };
+    if let Some(id_value) = object.get("id")
+        && !id_value.is_null()
+        && !id_value.as_str().is_some_and(|value| !value.is_empty())
+    {
+        return payload_error("id must be a non-empty string or null");
+    }
+    if let Some(description) = object.get("description")
+        && !description.is_null()
+        && !description.is_string()
+    {
+        return payload_error("description must be a string or null");
+    }
+    if let Some(metadata) = object.get("metadata")
+        && !metadata.is_null()
+        && !metadata.is_object()
+    {
+        return payload_error("metadata must be an object or null");
+    }
+    let wake = match object.get("resume") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return payload_error("resume must be a boolean"),
+    };
+    let explicit_id = body.get("id").and_then(Value::as_str).filter(|value| !value.is_empty());
+    if let Some(item_id) = explicit_id {
+        if let Some(existing) = s.engine.db.get_inbox_item(item_id).ok().flatten() {
+            if existing.get("sessionID").and_then(Value::as_str) == Some(id.as_str())
+                && existing.get("type").and_then(Value::as_str) == Some("synthetic")
+            {
+                return Json(json!({"data": existing})).into_response();
+            }
+            return (
+                StatusCode::CONFLICT,
+                Json(crate::types::err_body(
+                    "ConflictError",
+                    &format!("Input ID conflicts with an existing item: {item_id}"),
+                    vec![("resource", json!(item_id))],
+                )),
+            )
+                .into_response();
+        }
+        if let Some((existing_session, existing_message)) = s.engine.db.message_by_id(item_id).ok().flatten() {
+            let is_synthetic = existing_message.get("type").and_then(Value::as_str) == Some("synthetic")
+                || existing_message.get("role").and_then(Value::as_str) == Some("synthetic");
+            if existing_session != id || !is_synthetic {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(crate::types::err_body(
+                        "ConflictError",
+                        &format!("Input ID conflicts with an existing item: {item_id}"),
+                        vec![("resource", json!(item_id))],
+                    )),
+                )
+                    .into_response();
+            }
+            let created = existing_message
+                .pointer("/time/created")
+                .cloned()
+                .unwrap_or(json!(crate::types::now_ms()));
+            let existing_text = existing_message.get("text").and_then(Value::as_str).unwrap_or(text).to_string();
+            return Json(json!({"data": {
+                "id": item_id,
                 "sessionID": id,
                 "time": {"created": created},
                 "type": "synthetic",
-                "payload": {"text": text},
-                "delivery": delivery,
+                "payload": {"text": existing_text},
+                "delivery": "steer",
+            }}))
+            .into_response();
+        }
+    }
+    let description = body.get("description").and_then(Value::as_str);
+    let metadata = body.get("metadata").filter(|value| value.is_object()).cloned();
+    match s
+        .engine
+        .add_synthetic_full(explicit_id, &id, text.to_string(), description, metadata.clone())
+    {
+        Ok(msg) => {
+            let item_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let created = msg.pointer("/time/created").cloned().unwrap_or(json!(crate::types::now_ms()));
+            let mut inbox_payload = json!({"text": text});
+            if let Some(description) = description {
+                inbox_payload["description"] = json!(description);
+            }
+            if let Some(metadata) = metadata {
+                inbox_payload["metadata"] = metadata;
+            }
+            // deliver through inbox machinery so list/patch/cancel see it,
+            // reusing the durable message id so the wake path does not insert
+            // a duplicate synthetic message.
+            let item = match s
+                .engine
+                .enqueue_with_id_checked_wake(&id, &item_id, "synthetic", inbox_payload.clone(), delivery, wake)
+            {
+                Ok(item) => item,
+                Err(crate::session::SessionError::Storage(m)) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response();
+                }
+                Err(_) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(crate::types::db_error_body("failed to enqueue synthetic item")),
+                    )
+                        .into_response();
+                }
+            };
+            let reverted = s
+                .engine
+                .find_info_public(&id)
+                .and_then(|info| info.get("revert").cloned())
+                .is_some_and(|revert| !revert.is_null());
+            if wake && !reverted {
+                let engine = s.engine.clone();
+                let jobs = s.jobs.clone();
+                let bus = s.bus.clone();
+                let sid = id.clone();
+                tokio::spawn(async move {
+                    let result = engine.run_prompt_wake_supervised(&sid).await;
+                    crate::job::finish_subagent(&engine, &jobs, &bus, &sid, result.is_ok());
+                });
+            }
+            Json(json!({"data": {
+                "id": item.id.clone(),
+                "sessionID": id,
+                "time": {"created": created},
+                "type": "synthetic",
+                "payload": inbox_payload,
+                "delivery": item.delivery,
             }}))
             .into_response()
         }
@@ -1420,19 +1680,81 @@ async fn session_inbox_patch(
     Path((id, inbox_id)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    let delivery = body.get("delivery").and_then(|v| v.as_str()).unwrap_or("steer");
+    if !s.engine.exists(&id) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id)),
+        )
+            .into_response();
+    }
+    let Some(object) = body.as_object() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(crate::types::err_body(
+                "InvalidRequestError",
+                "request body must be a JSON object",
+                vec![("kind", json!("Payload"))],
+            )),
+        )
+            .into_response();
+    };
+    if object.keys().any(|key| key != "delivery") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(crate::types::err_body(
+                "InvalidRequestError",
+                "unknown field in inbox patch",
+                vec![("kind", json!("Payload"))],
+            )),
+        )
+            .into_response();
+    }
+    let Some(delivery) = object.get("delivery").and_then(Value::as_str) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(crate::types::err_body(
+                "InvalidRequestError",
+                "delivery is required",
+                vec![("kind", json!("Payload"))],
+            )),
+        )
+            .into_response();
+    };
+    if !matches!(delivery, "steer" | "queue") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(crate::types::err_body(
+                "InvalidRequestError",
+                "delivery must be steer or queue",
+                vec![("kind", json!("Payload"))],
+            )),
+        )
+            .into_response();
+    }
     match s.engine.patch_inbox_checked(&id, &inbox_id, delivery) {
         Ok(true) => {
-            let item = s
-                .engine
-                .list_inbox(&id)
-                .into_iter()
-                .find(|i| i.get("id").and_then(|v| v.as_str()) == Some(inbox_id.as_str()));
-            Json(json!({"data": item})).into_response()
+            if delivery == "steer" {
+                if let Err(error) = s.engine.db.set_doorbell(&id, true) {
+                    tracing::warn!("failed to ring doorbell after inbox steer for {id}: {error}");
+                }
+                let engine = s.engine.clone();
+                let jobs = s.jobs.clone();
+                let bus = s.bus.clone();
+                let sid = id.clone();
+                tokio::spawn(async move {
+                    let result = engine.run_pending_steer_supervised(&sid).await;
+                    crate::job::finish_subagent(&engine, &jobs, &bus, &sid, result.is_ok());
+                });
+            }
+            StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(crate::types::err_body("InvalidRequestError", "inbox item not found", vec![])),
+            StatusCode::CONFLICT,
+            Json(crate::types::err_body(
+                "ConflictError",
+                &format!("Pending input cannot change to {delivery}: {inbox_id}"),
+                vec![("resource", json!(inbox_id))],
+            )),
         )
             .into_response(),
         Err(session::SessionError::Storage(m)) => {
@@ -1443,13 +1765,15 @@ async fn session_inbox_patch(
 }
 
 async fn session_inbox_delete(State(s): State<AppState>, Path((id, inbox_id)): Path<(String, String)>) -> impl IntoResponse {
-    match s.engine.cancel_inbox_checked(&id, &inbox_id) {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => (
+    if !s.engine.exists(&id) {
+        return (
             StatusCode::NOT_FOUND,
-            Json(crate::types::err_body("InvalidRequestError", "inbox item not found", vec![])),
+            Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id)),
         )
-            .into_response(),
+            .into_response();
+    }
+    match s.engine.cancel_inbox_checked(&id, &inbox_id) {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(session::SessionError::Storage(m)) => {
             (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response()
         }
@@ -1480,8 +1804,91 @@ async fn session_prompt(
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
+    if !body.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(crate::types::err_body(
+                "InvalidRequestError",
+                "request body must be a JSON object",
+                vec![("kind", json!("Payload"))],
+            )),
+        )
+            .into_response();
+    }
+    if !body.get("text").is_some_and(Value::is_string) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(crate::types::err_body(
+                "InvalidRequestError",
+                "text is required and must be a string",
+                vec![("kind", json!("Payload"))],
+            )),
+        )
+            .into_response();
+    }
+    let payload_error = |message: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(crate::types::err_body(
+                "InvalidRequestError",
+                message,
+                vec![("kind", json!("Payload"))],
+            )),
+        )
+            .into_response()
+    };
+    if let Some(object) = body.as_object() {
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "id" | "text" | "files" | "agents" | "skills" | "metadata" | "delivery" | "resume" | "model"
+            ) {
+                return payload_error(&format!("unknown field: {key}"));
+            }
+        }
+        if let Some(id_value) = object.get("id")
+            && !id_value.is_null()
+            && !id_value.as_str().is_some_and(|value| !value.is_empty())
+        {
+            return payload_error("id must be a non-empty string or null");
+        }
+        for key in ["files", "agents", "skills"] {
+            if let Some(value) = object.get(key)
+                && !value.is_null()
+                && !value.is_array()
+            {
+                return payload_error(&format!("{key} must be an array"));
+            }
+        }
+        if let Some(metadata) = object.get("metadata")
+            && !metadata.is_null()
+            && !metadata.is_object()
+        {
+            return payload_error("metadata must be an object");
+        }
+        if let Some(model) = object.get("model")
+            && !model.is_null()
+            && !model.is_object()
+        {
+            return payload_error("model must be an object");
+        }
+        match object.get("delivery") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(value)) if matches!(value.as_str(), "steer" | "queue") => {}
+            Some(_) => return payload_error("delivery must be steer or queue"),
+        }
+        match object.get("resume") {
+            None | Some(Value::Null) => {}
+            Some(Value::Bool(_)) => {}
+            Some(_) => return payload_error("resume must be a boolean"),
+        }
+    }
     if s.engine.get(&id).is_none() && !s.engine.hydrate_session_info(&id) {
-        return (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError","sessionID":id}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id)),
+        )
+            .into_response();
     }
     if let Some(m) = body.get("model") {
         if let Some(sess) = crate::session::lock_unpoisoned(&s.engine.sessions).get_mut(&id) {
@@ -1492,13 +1899,60 @@ async fn session_prompt(
     // V2 semantics: enqueue inbox item first (its id becomes the stored
     // user message id), return it immediately; execution async.
     let delivery = body.get("delivery").and_then(|v| v.as_str()).unwrap_or("steer");
-    let resume = body.get("resume").and_then(|v| v.as_bool()).unwrap_or(true);
+    let resume = body.get("resume").and_then(Value::as_bool).unwrap_or(true);
     let item_id = body
         .get("id")
         .and_then(|v| v.as_str())
         .filter(|x| !x.is_empty())
         .map(|x| x.to_string())
         .unwrap_or_else(|| crate::types::gen_id("msg"));
+    if let Some(explicit_id) = body.get("id").and_then(Value::as_str).filter(|value| !value.is_empty()) {
+        if let Some(existing) = s.engine.db.get_inbox_item(explicit_id).ok().flatten() {
+            if existing.get("sessionID").and_then(Value::as_str) == Some(id.as_str())
+                && existing.get("type").and_then(Value::as_str) == Some("user")
+            {
+                return Json(json!({"data": existing})).into_response();
+            }
+            return (
+                StatusCode::CONFLICT,
+                Json(crate::types::err_body(
+                    "ConflictError",
+                    &format!("Input ID conflicts with an existing item: {explicit_id}"),
+                    vec![("resource", json!(explicit_id))],
+                )),
+            )
+                .into_response();
+        }
+        if let Some((existing_session, existing_message)) = s.engine.db.message_by_id(explicit_id).ok().flatten() {
+            let is_user = existing_message.get("type").and_then(Value::as_str) == Some("user")
+                || existing_message.get("role").and_then(Value::as_str) == Some("user");
+            if existing_session != id || !is_user {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(crate::types::err_body(
+                        "ConflictError",
+                        &format!("Input ID conflicts with an existing item: {explicit_id}"),
+                        vec![("resource", json!(explicit_id))],
+                    )),
+                )
+                    .into_response();
+            }
+            let created = existing_message
+                .pointer("/time/created")
+                .cloned()
+                .unwrap_or(json!(crate::types::now_ms()));
+            let existing_text = existing_message.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            return Json(json!({"data": {
+                "id": explicit_id,
+                "sessionID": id,
+                "time": {"created": created},
+                "type": "user",
+                "payload": {"text": existing_text},
+                "delivery": delivery,
+            }}))
+            .into_response();
+        }
+    }
     // Plugin `session.prompt` hooks may rewrite the admitted prompt text.
     let prompt_dir = crate::session::lock_unpoisoned(&s.engine.sessions)
         .get(&id)
@@ -1650,7 +2104,10 @@ async fn session_prompt(
     // Synchronous enqueue: SQLITE_FULL surfaces as the upstream
     // defect 500 (r27-defect leg 1) instead of a 200 inbox item; no
     // execution is spawned and nothing is queued in that case.
-    let item = match s.engine.enqueue_with_id_checked(&id, &item_id, "user", payload, delivery) {
+    let item = match s
+        .engine
+        .enqueue_with_id_checked_wake(&id, &item_id, "user", payload, delivery, resume)
+    {
         Ok(item) => item,
         Err(session::SessionError::Storage(m)) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response();
@@ -2084,18 +2541,34 @@ async fn session_compact(State(s): State<AppState>, Path(id): Path<String>, body
         )
             .into_response();
     }
-    let input_id = body
-        .as_ref()
-        .and_then(|b| b.get("id"))
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    let delivery = body
-        .as_ref()
-        .and_then(|b| b.get("delivery"))
-        .and_then(Value::as_str)
-        .filter(|value| *value == "queue")
-        .unwrap_or("steer");
+    let payload_error = |message: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(crate::types::err_body(
+                "InvalidRequestError",
+                message,
+                vec![("kind", json!("Payload"))],
+            )),
+        )
+            .into_response()
+    };
+    let empty_body = json!({});
+    let Some(object) = body.as_ref().map(|b| &b.0).unwrap_or(&empty_body).as_object() else {
+        return payload_error("request body must be a JSON object");
+    };
+    if let Some(unknown) = object.keys().find(|key| !matches!(key.as_str(), "id" | "delivery")) {
+        return payload_error(&format!("unknown field: {unknown}"));
+    }
+    let input_id = match object.get("id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if !id.is_empty() && id.starts_with("msg_") => Some(id.clone()),
+        Some(_) => return payload_error("id must be a message id or null"),
+    };
+    let delivery = match object.get("delivery") {
+        None | Some(Value::Null) => "steer",
+        Some(Value::String(value)) if matches!(value.as_str(), "steer" | "queue") => value.as_str(),
+        Some(_) => return payload_error("delivery must be steer or queue"),
+    };
     // `SessionInbox.admitCompaction`: an exact pending id returns that
     // item; an id that already names a durable message or different inbox
     // record conflicts; another pending compaction coalesces onto it.
@@ -2158,6 +2631,9 @@ async fn session_compact(State(s): State<AppState>, Path(id): Path<String>, body
         };
     }
     let result = s.engine.compact_async(&id, "manual", Some(&compaction_id), delivery, false).await;
+    if matches!(&result, Err(session::SessionError::Busy(_))) {
+        let _ = s.engine.cancel_inbox_checked(&id, &compaction_id);
+    }
     s.engine.release_loaded_transcript(&id);
     allocator_trim::trim();
     match result {
@@ -2179,6 +2655,7 @@ async fn session_compact(State(s): State<AppState>, Path(id): Path<String>, body
             Json(crate::types::not_found("SessionNotFoundError", "sessionID", &mid)),
         )
             .into_response(),
+        Err(session::SessionError::Busy(sid)) => session_busy_response(&sid),
         Err(session::SessionError::Storage(m)) => {
             (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response()
         }
@@ -2340,7 +2817,11 @@ async fn session_messages(
     }
 }
 
-async fn session_interrupt(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+async fn session_interrupt(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+) -> impl IntoResponse {
     if !s.engine.exists(&id) {
         return (
             StatusCode::NOT_FOUND,
@@ -2348,11 +2829,45 @@ async fn session_interrupt(State(s): State<AppState>, Path(id): Path<String>) ->
         )
             .into_response();
     }
-    crate::session::lock_unpoisoned(&s.engine.cancelled).insert(id.clone());
-    if let Err(error) = s.engine.db.set_doorbell(&id, false) {
-        tracing::warn!("failed to silence doorbell for session {id}: {error}");
+    let pairs = parse_raw_query(raw.as_deref().unwrap_or(""));
+    let resume = match query_one(&pairs, "resume").as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(crate::types::err_body(
+                    "InvalidRequestError",
+                    "resume must be true or false",
+                    vec![("kind", json!("Query")), ("field", json!("resume"))],
+                )),
+            )
+                .into_response();
+        }
+    };
+    let running = s.engine.is_running(&id);
+    let active = running || s.engine.run_gate_active(&id);
+    if active {
+        s.engine.mark_cancelled(&id);
+        if let Err(error) = s.engine.db.set_doorbell(&id, false) {
+            tracing::warn!("failed to silence doorbell for session {id}: {error}");
+        }
     }
-    Json(json!({"cancelled": true})).into_response()
+    if resume {
+        let engine = s.engine.clone();
+        let jobs = s.jobs.clone();
+        let bus = s.bus.clone();
+        let sid = id.clone();
+        tokio::spawn(async move {
+            engine.wait_until_idle(&sid).await;
+            if !engine.exists(&sid) {
+                return;
+            }
+            let result = engine.run_pending_steer_supervised(&sid).await;
+            crate::job::finish_subagent(&engine, &jobs, &bus, &sid, result.is_ok());
+        });
+    }
+    Json(json!({"interrupted": active})).into_response()
 }
 
 async fn active_sessions(State(_): State<AppState>) -> Json<Value> {
@@ -2414,7 +2929,7 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
     type PendingMain = Option<std::sync::Arc<str>>;
     let init: (
         events::FilteredSubscription,
-        tokio::sync::mpsc::UnboundedReceiver<Value>,
+        tokio::sync::mpsc::Receiver<Value>,
         StreamGuard,
         PendingMain,
         Option<Value>,
@@ -2438,7 +2953,12 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
                     match store_rx.try_recv() {
                         Ok(v) => pending_store = Some(v),
                         Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
-                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => store_closed = true,
+                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                            // Space-stream overflow/detach is terminal: close
+                            // the SSE so the client reconnects instead of
+                            // silently missing all future space updates.
+                            return None;
+                        }
                     }
                 }
                 if pending_main.is_none() {
@@ -2492,7 +3012,7 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
                         catchup = store_rx.recv() => {
                             match catchup {
                                 Some(v) => pending_store = Some(v),
-                                None => store_closed = true,
+                                None => return None,
                             }
                         }
                     }
@@ -2673,8 +3193,8 @@ fn is_websocket_upgrade(req: &axum::extract::Request) -> bool {
 /// `OPENCODE_RUST_TRUST_PEER_HEADER=1` (the harness sets it for that file).
 fn request_peer_remote(req: &axum::extract::Request) -> bool {
     static TRUST_PEER_HEADER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let trust_peer_header = *TRUST_PEER_HEADER
-        .get_or_init(|| std::env::var("OPENCODE_RUST_TRUST_PEER_HEADER").is_ok_and(|v| v == "1"));
+    let trust_peer_header =
+        *TRUST_PEER_HEADER.get_or_init(|| crate::types::env_var_compat("OPENCODE_RUST_TRUST_PEER_HEADER").is_ok_and(|v| v == "1"));
     // The trusted test header wins over ConnectInfo: the harness spoofs
     // `remoteAddress` while the real socket is loopback.
     if trust_peer_header {
@@ -2690,12 +3210,7 @@ fn request_peer_remote(req: &axum::extract::Request) -> bool {
 fn peer_ip_is_remote(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => !v4.is_loopback(),
-        std::net::IpAddr::V6(v6) => {
-            !v6.is_loopback()
-                && !v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_loopback())
-        }
+        std::net::IpAddr::V6(v6) => !v6.is_loopback() && !v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
     }
 }
 
@@ -2924,18 +3439,18 @@ fn query_auth_token(raw: &str) -> Option<String> {
         let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
         let key_matches = !key.contains(['%', '+']) && key == "auth_token" || (key.contains(['%', '+']) && qdecode(key) == "auth_token");
         if key_matches {
-            return Some(if value.contains(['%', '+']) { qdecode(value) } else { value.to_string() });
+            return Some(if value.contains(['%', '+']) {
+                qdecode(value)
+            } else {
+                value.to_string()
+            });
         }
     }
     None
 }
 
 fn request_credentials(req: &axum::extract::Request) -> Option<(String, String)> {
-    let query_token = req
-        .uri()
-        .query()
-        .and_then(query_auth_token)
-        .filter(|v| !v.is_empty());
+    let query_token = req.uri().query().and_then(query_auth_token).filter(|v| !v.is_empty());
     match query_token {
         Some(token) => b64_decode(token.trim())
             .and_then(|raw| String::from_utf8(raw).ok())
@@ -3051,10 +3566,11 @@ async fn cors_and_site_middleware(
     // from paired devices are refused. Password sign-in and loopback
     // requests are unaffected: clients on the same machine work normally.
     let credentials = s.password.as_ref().and_then(|_| request_credentials(&req));
-    let paired_session = s
-        .password
-        .as_ref()
-        .is_some_and(|pw| credentials.as_ref().is_some_and(|(u, p)| u == "opencode" && crate::pairing::verify_session(p, pw)));
+    let paired_session = s.password.as_ref().is_some_and(|pw| {
+        credentials
+            .as_ref()
+            .is_some_and(|(u, p)| u == "opencode" && crate::pairing::verify_session(p, pw))
+    });
     if (request_peer_remote(&req) || paired_session)
         && crate::routes_misc::policy_match_effect(&s.directory, "experimental.server.pair", "*").as_deref() == Some("deny")
     {
@@ -3688,7 +4204,7 @@ fn main() -> anyhow::Result<()> {
     // One runtime worker keeps async I/O concurrency (subagents, provider
     // streams, blocking-pool work) while avoiding multi-worker wake/steal
     // overhead on short request chains. Override for throughput-heavy hosts.
-    let workers = std::env::var("OPENCODE_RUST_WORKERS")
+    let workers = crate::types::env_var_compat("OPENCODE_RUST_WORKERS")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|value| *value > 0)
@@ -3733,7 +4249,7 @@ async fn server_main() -> anyhow::Result<()> {
     // supplied-but-invalid value in the selected source is fatal
     // (exit 2 before bind) instead of the old silent fallback to 4096;
     // see options::decode_options (upstream options.test.ts port range).
-    let env_port = std::env::var("OPENCODE_RUST_PORT").ok();
+    let env_port = crate::types::env_var_compat("OPENCODE_RUST_PORT").ok();
     let arg_port = args.iter().position(|a| a == "--port").map(|i| args.get(i + 1).map(String::as_str));
     let port_str = match (env_port.as_deref(), arg_port) {
         (Some(v), _) => Some(v),
@@ -3744,7 +4260,7 @@ async fn server_main() -> anyhow::Result<()> {
         }
         (None, None) => None,
     };
-    let env_host = std::env::var("OPENCODE_RUST_HOST").ok();
+    let env_host = crate::types::env_var_compat("OPENCODE_RUST_HOST").ok();
     let server_options = match options::decode_options(port_str, env_host.as_deref()) {
         Ok(opts) => opts,
         Err(e) => {
@@ -3754,7 +4270,7 @@ async fn server_main() -> anyhow::Result<()> {
     };
     let port = server_options.port;
     let host = server_options.host;
-    let directory = std::env::var("OPENCODE_RUST_DIRECTORY").unwrap_or_else(|_| {
+    let directory = crate::types::env_var_compat("OPENCODE_RUST_DIRECTORY").unwrap_or_else(|_| {
         std::env::current_dir()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| ".".into())
@@ -3776,7 +4292,7 @@ async fn server_main() -> anyhow::Result<()> {
     let workerd_profile = match workerd::profile_from_env() {
         Ok(workerd::ProfileSelection::Default) => None,
         Ok(workerd::ProfileSelection::Workerd) => {
-            let storage_path = std::env::var("OPENCODE_RUST_WORKERD_STATE")
+            let storage_path = crate::types::env_var_compat("OPENCODE_RUST_WORKERD_STATE")
                 .ok()
                 .filter(|v| !v.is_empty())
                 .map(std::path::PathBuf::from);
@@ -3829,15 +4345,18 @@ async fn server_main() -> anyhow::Result<()> {
             }
         }
     }
-    if std::env::var("OPENCODE_RUST_REGISTER_CWD").is_ok_and(|v| v == "1") {
+    if crate::types::env_var_compat("OPENCODE_RUST_REGISTER_CWD").is_ok_and(|v| v == "1") {
         if let Ok(cwd) = std::env::current_dir() {
             location_tracker::register(&cwd.display().to_string());
         }
     }
-    let db_path = std::env::var("OPENCODE_RUST_DB").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-        let base = std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| format!("{}/.local/share", std::env::var("HOME").unwrap_or_default()));
-        std::path::PathBuf::from(base).join("opencode-rust/opencode-rust.db")
-    });
+    let db_path = crate::types::env_var_compat("OPENCODE_RUST_DB")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            let base =
+                std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| format!("{}/.local/share", std::env::var("HOME").unwrap_or_default()));
+            std::path::PathBuf::from(base).join("opencode/opencode.db")
+        });
     let db = if let Some(profile) = &workerd_profile {
         // Workerd profile: SQLite runs in the Durable Object SQL adapter and
         // snapshots into DO storage (sessions, credentials, automations, spool).
@@ -3920,7 +4439,7 @@ async fn server_main() -> anyhow::Result<()> {
         pty_tickets: Arc::new(pty_ws::TicketStore::default()),
         pty_persistent: Arc::new(pty_ws::PersistentPtyHub::default()),
         space_store,
-        password: ["OPENCODE_RUST_PASSWORD", "OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"]
+        password: ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD", "OPENCODE_RUST_PASSWORD"]
             .iter()
             .find_map(|var| std::env::var(var).ok().filter(|v| !v.is_empty())),
         bound_port: Arc::new(std::sync::OnceLock::new()),

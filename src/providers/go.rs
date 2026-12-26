@@ -1724,7 +1724,7 @@ fn parse_responses_payload_value(event: &Value) -> Vec<anyhow::Result<StreamEven
             responses_error_message(event)
         ))];
     }
-    if event_type == Some("response.completed") {
+    if matches!(event_type, Some("response.completed" | "response.incomplete")) {
         let response = event.get("response");
         if response
             .and_then(|response| response.get("error"))
@@ -2081,7 +2081,7 @@ where
     use futures_util::StreamExt;
     let init = (
         stream.boxed(),
-        String::new(),
+        Vec::new(),
         std::collections::VecDeque::new(),
         GoResponsesCustomParser::new(custom_fields),
     );
@@ -2094,7 +2094,9 @@ where
                 }
                 match stream.next().await {
                     Some(Ok(chunk)) => {
-                        crate::providers::push_sse_chunk(&mut buf, &chunk);
+                        if !crate::providers::push_sse_chunk(&mut buf, &chunk) {
+                            return Some((Err(crate::providers::sse_line_overflow_error()), (stream, buf, pending, parser)));
+                        }
                         let complete = crate::providers::take_complete_sse_lines(&mut buf);
                         if complete.is_empty() {
                             continue;
@@ -2106,7 +2108,7 @@ where
                     Some(Err(error)) => return Some((Err(error.into()), (stream, buf, pending, parser))),
                     None => {
                         if !buf.is_empty() {
-                            let rest = std::mem::take(&mut buf);
+                            let rest = crate::providers::take_sse_tail(&mut buf);
                             for event in parser.push_chunk(&rest) {
                                 pending.push_back(event);
                             }
@@ -2137,7 +2139,7 @@ where
 {
     use futures_util::StreamExt;
     // Buffered unfold: holds partial line across chunk boundaries.
-    let init = (stream.boxed(), String::new(), std::collections::VecDeque::new(), parser, false);
+    let init = (stream.boxed(), Vec::new(), std::collections::VecDeque::new(), parser, false);
     Box::pin(futures_util::stream::unfold(
         init,
         |(mut stream, mut buf, mut pending, parser, mut halted)| async move {
@@ -2150,7 +2152,12 @@ where
                 }
                 match stream.next().await {
                     Some(Ok(chunk)) => {
-                        crate::providers::push_sse_chunk(&mut buf, &chunk);
+                        if !crate::providers::push_sse_chunk(&mut buf, &chunk) {
+                            return Some((
+                                Err(crate::providers::sse_line_overflow_error()),
+                                (stream, buf, pending, parser, true),
+                            ));
+                        }
                         // only process complete lines
                         let complete = crate::providers::take_complete_sse_lines(&mut buf);
                         if complete.is_empty() {
@@ -2168,7 +2175,7 @@ where
                         if buf.is_empty() {
                             return None;
                         }
-                        let rest = std::mem::take(&mut buf);
+                        let rest = crate::providers::take_sse_tail(&mut buf);
                         for ev in parser(&rest) {
                             if is_schema_enforcement_error(&ev) {
                                 halted = true;

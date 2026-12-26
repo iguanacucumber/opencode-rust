@@ -205,8 +205,8 @@ fn chat_body_with_messages(
 
 pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
     let customs = crate::providers::freeform::custom_tools(model, tools);
-    let messages = crate::providers::openai_compatible_messages_value(messages, &customs)
-        .context("serialize chat messages for openrouter request")?;
+    let messages =
+        crate::providers::openai_compatible_messages_value(messages, &customs).context("serialize chat messages for openrouter request")?;
     chat_body_with_messages(model, tools, &customs, messages)
 }
 
@@ -734,9 +734,7 @@ impl Provider for OpenRouterProvider {
             drop(messages);
             let request_body = crate::providers::serialize_json_chunks(body).context("serialize openrouter request body")?;
             let content_length = request_body.len();
-            let trace_sets_content_length = trace_headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+            let trace_sets_content_length = trace_headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-length"));
             let resp = crate::providers::with_retry(&self.retry, || {
                 let mut request = self
                     .client
@@ -1436,7 +1434,7 @@ mod tests {
         assert!(
             matches!(&events[2], StreamEvent::Usage(usage) if *usage == json!({"input_tokens": 1, "output_tokens": 2, "total_tokens": 3}))
         );
-        assert!(matches!(&events[3], StreamEvent::Done { finish_reason: Some(reason) } if reason == "completed"));
+        assert!(matches!(&events[3], StreamEvent::Done { finish_reason: Some(reason) } if reason == "stop"));
 
         let captured = server.captured();
         assert!(captured.starts_with("POST /responses"), "request: {captured}");
@@ -2158,6 +2156,44 @@ fn responses_status(event: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+/// Normalize a Responses terminal event to the chat-completions finish-reason
+/// vocabulary used by [`crate::session::canonical_finish_reason`]:
+/// `completed` becomes `tool_calls` when the output holds a call, else `stop`;
+/// `incomplete` maps its detail reason (`max_output_tokens` -> `length`).
+fn responses_finish_reason(event: &Value) -> String {
+    let container = event.get("response").unwrap_or(event);
+    let status = container
+        .get("status")
+        .or_else(|| event.get("status"))
+        .and_then(Value::as_str)
+        .or_else(|| match event.get("type").and_then(Value::as_str) {
+            Some("response.incomplete") => Some("incomplete"),
+            Some("response.completed") => Some("completed"),
+            _ => None,
+        });
+    match status {
+        Some("incomplete") => match container
+            .get("incomplete_details")
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str)
+        {
+            Some("max_output_tokens") => "length".to_owned(),
+            Some("content_filter") => "content_filter".to_owned(),
+            Some(other) => other.to_owned(),
+            None => "incomplete".to_owned(),
+        },
+        Some("completed") | None => {
+            let has_tool_call = container.get("output").and_then(Value::as_array).is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| matches!(item.get("type").and_then(Value::as_str), Some("function_call" | "custom_tool_call")))
+            });
+            if has_tool_call { "tool_calls" } else { "stop" }.to_owned()
+        }
+        Some(other) => other.to_owned(),
+    }
+}
+
 fn responses_error_text(container: &Value) -> Option<String> {
     let error = container.get("error").filter(|error| !error.is_null())?;
     error
@@ -2324,13 +2360,9 @@ impl ResponsesSseParser {
                 if let Some(usage) = responses_usage(&event) {
                     events.push(Ok(StreamEvent::Usage(usage)));
                 }
-                let fallback = if event_type.as_deref() == Some("response.completed") {
-                    "completed"
-                } else {
-                    "incomplete"
-                };
+                let finish_reason = responses_finish_reason(&event);
                 events.push(Ok(StreamEvent::Done {
-                    finish_reason: Some(responses_status(&event).unwrap_or_else(|| fallback.to_owned())),
+                    finish_reason: Some(finish_reason),
                 }));
             }
             Some("error" | "response.error") => {
@@ -2373,7 +2405,7 @@ where
     use futures_util::StreamExt;
     let mut parser = ResponsesSseParser::default();
     parser.calls.custom_fields = custom_fields;
-    let init = (stream.boxed(), String::new(), parser, std::collections::VecDeque::new());
+    let init = (stream.boxed(), Vec::new(), parser, std::collections::VecDeque::new());
     Box::pin(futures_util::stream::unfold(
         init,
         |(mut stream, mut buf, mut parser, mut pending)| async move {
@@ -2383,7 +2415,9 @@ where
                 }
                 match stream.next().await {
                     Some(Ok(chunk)) => {
-                        crate::providers::push_sse_chunk(&mut buf, &chunk);
+                        if !crate::providers::push_sse_chunk(&mut buf, &chunk) {
+                            return Some((Err(crate::providers::sse_line_overflow_error()), (stream, buf, parser, pending)));
+                        }
                         // Only process complete lines; hold any partial tail.
                         let complete = crate::providers::take_complete_sse_lines(&mut buf);
                         if complete.is_empty() {
@@ -2396,7 +2430,7 @@ where
                     Some(Err(e)) => return Some((Err(e.into()), (stream, buf, parser, pending))),
                     None => {
                         if !buf.is_empty() {
-                            let rest = std::mem::take(&mut buf);
+                            let rest = crate::providers::take_sse_tail(&mut buf);
                             for line in rest.lines() {
                                 pending.extend(parser.push_line(line));
                             }
@@ -2548,7 +2582,7 @@ mod responses_sse_tests {
 
         let events = unwrap_events(&payload);
 
-        assert_eq!(events.len(), 3, "usage, done(completed), done([DONE]): {events:?}");
+        assert_eq!(events.len(), 3, "usage, done(stop), done([DONE]): {events:?}");
         match &events[0] {
             StreamEvent::Usage(usage) => {
                 assert_eq!(*usage, json!({"input_tokens": 11, "output_tokens": 7, "total_tokens": 18}));
@@ -2556,7 +2590,7 @@ mod responses_sse_tests {
             other => panic!("expected Usage, got {other:?}"),
         }
         match &events[1] {
-            StreamEvent::Done { finish_reason } => assert_eq!(finish_reason.as_deref(), Some("completed")),
+            StreamEvent::Done { finish_reason } => assert_eq!(finish_reason.as_deref(), Some("stop")),
             other => panic!("expected Done, got {other:?}"),
         }
         match &events[2] {

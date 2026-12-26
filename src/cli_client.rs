@@ -35,7 +35,7 @@ Chat/run flags (may appear anywhere among their arguments):
 
 Global flags (before the subcommand):
   --server <url>    server base URL (env OPENCODE_RUST_URL, default http://127.0.0.1:4096)
-  --password <pw>   basic-auth password for user \"opencode\" (env OPENCODE_RUST_PASSWORD)
+  --password <pw>   basic-auth password for user \"opencode\" (env OPENCODE_PASSWORD)
 
 Environment:
   OPENCODE_RUST_CLIENT_TIMEOUT_SECS  max seconds chat/run wait for a reply (default 120)";
@@ -366,7 +366,7 @@ pub fn parse_client_timeout_secs(raw: Option<&str>) -> std::time::Duration {
 }
 
 fn client_timeout() -> std::time::Duration {
-    parse_client_timeout_secs(std::env::var("OPENCODE_RUST_CLIENT_TIMEOUT_SECS").ok().as_deref())
+    parse_client_timeout_secs(crate::types::env_var_compat("OPENCODE_RUST_CLIENT_TIMEOUT_SECS").ok().as_deref())
 }
 
 fn parse_flag_bool(value: &str) -> Option<bool> {
@@ -694,7 +694,7 @@ fn parse_json_text(text: &str) -> Value {
 }
 
 fn env_nonempty(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|v| !v.is_empty())
+    crate::types::env_var_compat(key).ok().filter(|v| !v.is_empty())
 }
 
 async fn fetch_messages(client: &Client, session_id: &str) -> Result<Value, CliError> {

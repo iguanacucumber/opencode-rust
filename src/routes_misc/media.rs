@@ -23,6 +23,19 @@ pub(crate) fn has_any_credential() -> bool {
     KEYS.iter().any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()))
 }
 
+/// Credential availability including DB-backed integration credentials, not
+/// just process environment variables.
+pub(crate) fn has_any_credential_for(s: &crate::AppState) -> bool {
+    if has_any_credential() {
+        return true;
+    }
+    s.engine
+        .db
+        .list_credentials()
+        .map(|credentials| !credentials.is_empty())
+        .unwrap_or(false)
+}
+
 pub(crate) fn model_ref(body: &Value) -> Result<(String, String), axum::response::Response> {
     model_ref_with_variant(body).map(|(provider, model, _)| (provider, model))
 }
@@ -207,7 +220,7 @@ pub(crate) async fn generate_text_handler(
             };
             match s.registry.model(&dp, &dm) {
                 Some(found) if found.model_type.eq_ignore_ascii_case("chat") => {
-                    if !has_any_credential() {
+                    if !has_any_credential_for(&s) {
                         return generate_unavailable("Generation credentials are unavailable").into_response();
                     }
                     found
@@ -242,7 +255,7 @@ pub(crate) async fn generate_image_handler(State(s): State<crate::AppState>, bod
         Ok(m) => m,
         Err(resp) => return resp.into_response(),
     };
-    if !has_any_credential() {
+    if !has_any_credential_for(&s) {
         return generate_unavailable("Generation credentials are unavailable").into_response();
     }
     err_status(
@@ -1034,71 +1047,131 @@ pub(crate) async fn generate_speech_handler(State(s): State<crate::AppState>, bo
 }
 
 pub(crate) async fn generate_decisions_handler(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
-    let parsed = body_json(&body);
-    // Schema-level presence, then duplicate-name check BEFORE model resolution (handlers/generate.ts).
-    if parsed.get("input").and_then(|v| v.as_array()).is_none() {
-        return err_status(
-            StatusCode::BAD_REQUEST,
-            crate::types::invalid_request("input is required and must be an array"),
-        )
-        .into_response();
-    }
-    let Some(questions) = parsed.get("questions").and_then(|v| v.as_array()) else {
-        return err_status(
-            StatusCode::BAD_REQUEST,
-            crate::types::invalid_request("questions is required and must be an array"),
-        )
-        .into_response();
-    };
-    if questions.is_empty() {
-        return err_status(
-            StatusCode::BAD_REQUEST,
-            crate::types::invalid_request("questions must have at least one question"),
-        )
-        .into_response();
-    }
-    let mut names: Vec<String> = Vec::new();
-    for q in questions {
-        let Some(n) = q.get("name").and_then(|v| v.as_str()) else {
-            return err_status(
-                StatusCode::BAD_REQUEST,
-                crate::types::invalid_request("each question requires a name"),
-            )
-            .into_response();
-        };
-        if names.iter().any(|x| x == n) {
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => {
             return err_status(
                 StatusCode::BAD_REQUEST,
                 crate::types::err_body(
                     "InvalidRequestError",
-                    "Decision question names must be unique",
-                    vec![("field", json!("questions"))],
+                    &format!("Invalid JSON body: {error}"),
+                    vec![("kind", json!("Payload"))],
                 ),
             )
             .into_response();
         }
-        names.push(n.to_owned());
+    };
+    if !parsed.get("model").is_some_and(|model| {
+        model.is_object()
+            && model.get("providerID").is_some_and(Value::is_string)
+            && model.get("id").or_else(|| model.get("modelID")).is_some_and(Value::is_string)
+    }) {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                "model is required and must include string providerID and id",
+                vec![("kind", json!("Payload")), ("field", json!("model"))],
+            ),
+        )
+        .into_response();
     }
+    // Schema validation and duplicate-name check happen before model
+    // resolution (upstream handlers/generate.ts).
+    let (questions, state) = match crate::providers::parse_decisions_request(&parsed) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            let field = if message == "Decision question names must be unique" || message.contains("question") {
+                Some("questions")
+            } else if message.contains("input") || message.contains("part") {
+                Some("input")
+            } else if message.contains("model") {
+                Some("model")
+            } else {
+                None
+            };
+            let mut extra = vec![("kind", json!("Payload"))];
+            if let Some(field) = field {
+                extra.push(("field", json!(field)));
+            }
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body("InvalidRequestError", &message, extra),
+            )
+            .into_response();
+        }
+    };
     let (p, mid) = match model_ref(&parsed) {
         Ok(v) => v,
         Err(resp) => return resp.into_response(),
     };
-    let _model = match resolve_generate_model(&s, &p, &mid, "decision") {
-        Ok(m) => m,
-        Err(resp) => return resp.into_response(),
+    let model = match s.registry.model(&p, &mid) {
+        Some(m) if m.model_type.eq_ignore_ascii_case("decision") || crate::providers::is_decision_model(&m) => m,
+        Some(other) => {
+            return err_status(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                crate::types::err_body(
+                    "UnsupportedModelError",
+                    &format!("{p}/{mid} is a {} model, not a decision model", other.model_type),
+                    vec![("providerID", json!(p)), ("modelID", json!(mid)), ("capability", json!("decision"))],
+                ),
+            )
+            .into_response();
+        }
+        None => {
+            return err_status(
+                StatusCode::NOT_FOUND,
+                crate::types::err_body(
+                    "ModelNotFoundError",
+                    &format!("Model not found: {p}/{mid}"),
+                    vec![("providerID", json!(p)), ("modelID", json!(mid))],
+                ),
+            )
+            .into_response();
+        }
     };
-    if !has_any_credential() {
+    if !has_any_credential_for(&s) {
         return generate_unavailable("Generation credentials are unavailable").into_response();
     }
-    err_status(
-        StatusCode::BAD_GATEWAY,
-        crate::types::err_body(
-            "ProviderRequestError",
-            "decision generation provider is unavailable in this server",
-            vec![("providerID", json!(p)), ("reason", json!("provider"))],
-        ),
+    let reference = format!("{}/{}", model.provider_id, model.model_id);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        crate::providers::generate_decisions_smart(&s.registry, &reference, &state, &questions),
     )
-    .into_response()
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(json!({"data": value})).into_response(),
+        Ok(Err(crate::providers::GenerateError::NoModel)) => {
+            generate_unavailable("No model specified and no supported model is available").into_response()
+        }
+        Ok(Err(crate::providers::GenerateError::ModelNotFound { providerID, modelID })) => err_status(
+            StatusCode::NOT_FOUND,
+            crate::types::err_body(
+                "ModelNotFoundError",
+                &format!("Model not found: {providerID}/{modelID}"),
+                vec![("providerID", json!(providerID)), ("modelID", json!(modelID))],
+            ),
+        )
+        .into_response(),
+        Ok(Err(crate::providers::GenerateError::Provider { providerID, message })) => err_status(
+            StatusCode::BAD_GATEWAY,
+            crate::types::err_body(
+                "ProviderRequestError",
+                &message,
+                vec![("providerID", json!(providerID)), ("reason", json!("provider"))],
+            ),
+        )
+        .into_response(),
+        Err(_) => err_status(
+            StatusCode::BAD_GATEWAY,
+            crate::types::err_body(
+                "ProviderRequestError",
+                "decision generation timed out",
+                vec![("providerID", json!(p)), ("reason", json!("provider"))],
+            ),
+        )
+        .into_response(),
+    }
 }
 
 pub(crate) fn valid_video_id(id: &str) -> bool {
@@ -1289,10 +1362,12 @@ fn blob_v2_wire(row: &Value) -> Value {
 fn blob_v2_content(state: &crate::AppState, id: &str) -> Option<(Value, Vec<u8>)> {
     let row = state.engine.db.get_blob_v2(id).ok().flatten()?;
     let hash = row.get("hash").and_then(Value::as_str)?;
-    let bytes = std::fs::read(upstream_blob_dir().join(hash)).ok()?;
-    if bytes.len() > VIDEO_MAX_BYTES {
+    let path = upstream_blob_dir().join(hash);
+    let metadata = std::fs::metadata(&path).ok()?;
+    if metadata.len() > VIDEO_MAX_BYTES as u64 {
         return None;
     }
+    let bytes = std::fs::read(&path).ok()?;
     Some((blob_v2_wire(&row), bytes))
 }
 
@@ -1337,12 +1412,44 @@ fn store_upstream_blob_v2(
 ) {
     let directory = upstream_blob_dir();
     let path = directory.join(hash);
-    if !path.exists() {
+    let needs_write = std::fs::metadata(&path).map_or(true, |meta| meta.len() != bytes.len() as u64);
+    if needs_write {
         if let Err(error) = std::fs::create_dir_all(&directory) {
             tracing::warn!(%error, "failed to create upstream blob directory");
             return;
         }
-        if let Err(error) = std::fs::write(&path, bytes) {
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = directory.join(format!(
+            ".{hash}.{}.{}.tmp",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let write_result = (|| -> std::io::Result<()> {
+            use std::io::Write as _;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(bytes)?;
+            file.flush()?;
+            file.sync_all()?;
+            match std::fs::rename(&tmp, &path) {
+                Ok(()) => {}
+                Err(error) => {
+                    // Another writer may have published the same hash first;
+                    // accept an existing complete target, otherwise fail.
+                    if std::fs::metadata(&path).map(|meta| meta.len()).ok() != Some(bytes.len() as u64) {
+                        return Err(error);
+                    }
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+            if let Err(error) = std::fs::File::open(&directory).and_then(|dir| dir.sync_all()) {
+                // The file content is durable; a directory fsync failure must
+                // not skip the blob_v2 mirror row.
+                tracing::warn!(%error, "failed to fsync upstream blob directory");
+            }
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&tmp);
             tracing::warn!(%error, "failed to write upstream blob file");
             return;
         }
@@ -1714,11 +1821,14 @@ pub(crate) async fn download_video_output(
         .filter(|value| !value.is_empty())
         .unwrap_or("video/mp4")
         .to_owned();
-    let bytes = resp.bytes().await.map_err(|e| format!("read video download failed: {e}"))?;
-    if bytes.len() > VIDEO_MAX_BYTES {
-        return Err("video output exceeds 512 MiB".into());
-    }
-    Ok((bytes.to_vec(), mime))
+    let bytes = tokio::time::timeout(
+        std::time::Duration::from_secs(300),
+        crate::upload::read_response_bounded(resp, VIDEO_MAX_BYTES),
+    )
+    .await
+    .map_err(|_| "video download timed out".to_string())?
+    .map_err(|e| format!("read video download failed: {e}"))?;
+    Ok((bytes, mime))
 }
 
 pub(crate) async fn poll_video_job(
@@ -2400,7 +2510,7 @@ pub(crate) fn complete_fake_video_job(s: &crate::AppState, job: &Value) -> Value
     let Some(bytes_b64) = job.get("bytesBase64").and_then(Value::as_str) else {
         return job.clone();
     };
-    let Some(bytes) = env_heap::base64_decode(bytes_b64) else {
+    let Some(bytes) = base64_decode(bytes_b64) else {
         return job.clone();
     };
     if bytes.is_empty() || bytes.len() > VIDEO_MAX_BYTES {
@@ -2941,7 +3051,31 @@ pub(crate) async fn blob_patch(State(s): State<crate::AppState>, Path(id): Path<
     if !valid_blob_id(&id) {
         return blob_malformed().into_response();
     }
-    let parsed = body_json(&body);
+    let parsed: Value = match serde_json::from_slice::<Value>(&body) {
+        Ok(value) if value.is_object() => value,
+        Ok(_) => {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body(
+                    "InvalidRequestError",
+                    "request body must be a JSON object",
+                    vec![("kind", json!("Payload"))],
+                ),
+            )
+            .into_response();
+        }
+        Err(_) => {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body(
+                    "InvalidRequestError",
+                    "request body must be valid JSON",
+                    vec![("kind", json!("Payload"))],
+                ),
+            )
+            .into_response();
+        }
+    };
     if let Some(metadata) = parsed.get("metadata") {
         if !metadata.is_null() {
             let rendered = serde_json::to_string(metadata).unwrap_or_default();
@@ -2990,34 +3124,27 @@ pub(crate) async fn blob_patch(State(s): State<crate::AppState>, Path(id): Path<
             .into_response();
         }
     };
-    let patched = s.engine.db.patch_catalog_full(
+    let (catalog_exists, v2_exists) = match s.engine.db.patch_blob_mirrors(
         &id,
         name_patch.as_ref().map(|name| name.as_deref()),
         metadata_patch.as_ref().map(|metadata| metadata.as_ref()),
         crate::types::now_ms(),
-    );
-    match patched {
-        Ok(false) => {
-            match s.engine.db.patch_blob_v2(
-                &id,
-                name_patch.as_ref().map(|name| name.as_deref()),
-                metadata_patch.as_ref().map(|metadata| metadata.as_ref()),
-            ) {
-                Ok(true) => {}
-                Ok(false) => return blob_not_found(&id).into_response(),
-                Err(e) => return blob_internal_error(e).into_response(),
-            }
-            return match s.engine.db.get_blob_v2(&id) {
-                Ok(Some(row)) => Json(json!({"data": blob_v2_wire(&row)})).into_response(),
-                Ok(None) => blob_not_found(&id).into_response(),
-                Err(e) => blob_internal_error(e).into_response(),
-            };
-        }
-        Ok(true) => {}
+    ) {
+        Ok(outcome) => outcome,
         Err(e) => return blob_internal_error(e).into_response(),
+    };
+    if !catalog_exists && !v2_exists {
+        return blob_not_found(&id).into_response();
     }
-    match s.engine.db.get_catalog_wire(&id) {
-        Ok(Some(wire)) => Json(json!({"data": blob_wire_from_db(wire)})).into_response(),
+    if catalog_exists {
+        return match s.engine.db.get_catalog_wire(&id) {
+            Ok(Some(wire)) => Json(json!({"data": blob_wire_from_db(wire)})).into_response(),
+            Ok(None) => blob_not_found(&id).into_response(),
+            Err(e) => blob_internal_error(e).into_response(),
+        };
+    }
+    match s.engine.db.get_blob_v2(&id) {
+        Ok(Some(row)) => Json(json!({"data": blob_v2_wire(&row)})).into_response(),
         Ok(None) => blob_not_found(&id).into_response(),
         Err(e) => blob_internal_error(e).into_response(),
     }
@@ -3033,10 +3160,7 @@ pub(crate) async fn blob_delete(State(s): State<crate::AppState>, Path(id): Path
     // Upstream `BlobStore.remove`: the reference check and delete are one
     // transaction. A session reference (catalog-id or media hash keying in
     // this store) returns 409 ConflictError and leaves row/refs/bytes intact.
-    let outcome = match s.engine.db.delete_catalog_if_unreferenced(&id) {
-        Ok(crate::storage::DeleteCatalogOutcome::NotFound) => s.engine.db.delete_blob_v2_if_unreferenced(&id),
-        other => other,
-    };
+    let outcome = s.engine.db.delete_blob_mirrors_if_unreferenced(&id);
     match outcome {
         Ok(crate::storage::DeleteCatalogOutcome::Deleted(hash)) => {
             if let Some(hash) = hash {
@@ -3086,15 +3210,51 @@ pub(crate) async fn blob_content(State(s): State<crate::AppState>, headers: Head
     if !valid_blob_id(&id) {
         return blob_malformed().into_response();
     }
-    let (wire, bytes) = match s.engine.db.get_catalog_content_wire(&id) {
-        Ok(Some(found)) => found,
-        Ok(None) => match blob_v2_content(&s, &id) {
-            Some(found) => found,
-            None => return blob_not_found(&id).into_response(),
-        },
+    let mut selected: Option<(Value, Option<String>, String, u64)> = None;
+    match s.engine.db.get_catalog_wire(&id) {
+        Ok(Some(wire)) => {
+            let raw_hash = wire
+                .get("hash")
+                .and_then(Value::as_str)
+                .filter(|hash| !hash.is_empty())
+                .map(str::to_owned);
+            if let Some(hash) = raw_hash {
+                match s.engine.db.get_blob_len(&hash) {
+                    Ok(Some(len)) => {
+                        let mut info = blob_wire_from_db(wire);
+                        info["bytes"] = json!(len);
+                        selected = Some((info, Some(hash.clone()), hash, len));
+                    }
+                    Ok(None) => {}
+                    Err(e) => return blob_internal_error(e).into_response(),
+                }
+            }
+        }
+        Ok(None) => {}
         Err(e) => return blob_internal_error(e).into_response(),
+    }
+    if selected.is_none()
+        && let Some(row) = s.engine.db.get_blob_v2(&id).ok().flatten()
+    {
+        let hash = row
+            .get("hash")
+            .and_then(Value::as_str)
+            .filter(|hash| !hash.is_empty())
+            .map(str::to_owned);
+        if let Some(hash) = hash {
+            let path = upstream_blob_dir().join(&hash);
+            let metadata = std::fs::metadata(&path).ok();
+            let len = metadata.as_ref().map(std::fs::Metadata::len);
+            if let Some(len) = len.filter(|len| *len <= VIDEO_MAX_BYTES as u64) {
+                let mut info = blob_v2_wire(&row);
+                info["bytes"] = json!(len);
+                selected = Some((info, None, hash, len));
+            }
+        }
+    }
+    let Some((info, catalog_hash, hash, size)) = selected else {
+        return blob_not_found(&id).into_response();
     };
-    let info = blob_wire_from_db(wire);
     let etag = format!("\"{id}\"");
     let mime = info.get("mime").and_then(|v| v.as_str()).unwrap_or("application/octet-stream");
     let mut hs: Vec<(String, String)> = vec![
@@ -3115,7 +3275,26 @@ pub(crate) async fn blob_content(State(s): State<crate::AppState>, headers: Head
             return bytes_response(StatusCode::NOT_MODIFIED, hs, Vec::new());
         }
     }
-    let size = bytes.len() as u64;
+    let read_range = |start: u64, length: u64| -> Result<Option<Vec<u8>>, anyhow::Error> {
+        if catalog_hash.is_some() {
+            return s.engine.db.get_blob_range(&hash, start, length);
+        }
+        let path = upstream_blob_dir().join(&hash);
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if let Err(error) = file.seek(SeekFrom::Start(start)) {
+            return Err(error.into());
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(length).unwrap_or(0).min(16 * 1024 * 1024));
+        if let Err(error) = file.take(length).read_to_end(&mut bytes) {
+            return Err(error.into());
+        }
+        Ok(Some(bytes))
+    };
     if let Some(range_header) = header_str(&headers, "range") {
         // If-Range takes only a strong exact match; anything else serves the
         // whole body (RFC 9110 13.1.5).
@@ -3126,7 +3305,11 @@ pub(crate) async fn blob_content(State(s): State<crate::AppState>, headers: Head
         if if_range_ok {
             match parse_byte_range(&range_header, size) {
                 ByteRange::Range { start, end } => {
-                    let slice = bytes[start as usize..=end as usize].to_vec();
+                    let slice = match read_range(start, end.saturating_sub(start).saturating_add(1)) {
+                        Ok(Some(slice)) => slice,
+                        Ok(None) => return blob_not_found(&id).into_response(),
+                        Err(error) => return blob_internal_error(error).into_response(),
+                    };
                     hs.push(("content-range".to_string(), format!("bytes {start}-{end}/{size}")));
                     hs.push(("content-length".to_string(), slice.len().to_string()));
                     return bytes_response(StatusCode::PARTIAL_CONTENT, hs, slice);
@@ -3140,7 +3323,12 @@ pub(crate) async fn blob_content(State(s): State<crate::AppState>, headers: Head
             }
         }
     }
-    hs.push(("content-length".to_string(), size.to_string()));
+    let bytes = match read_range(0, size) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return blob_not_found(&id).into_response(),
+        Err(error) => return blob_internal_error(error).into_response(),
+    };
+    hs.push(("content-length".to_string(), bytes.len().to_string()));
     bytes_response(StatusCode::OK, hs, bytes)
 }
 

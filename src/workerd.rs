@@ -2776,7 +2776,7 @@ pub enum ProfileSelection {
 /// Decode `OPENCODE_RUST_PROFILE`: absent/empty or `default` selects the
 /// regular server; `workerd` selects the Durable Object profile.
 pub fn profile_from_env() -> Result<ProfileSelection, String> {
-    match std::env::var("OPENCODE_RUST_PROFILE") {
+    match crate::types::env_var_compat("OPENCODE_RUST_PROFILE") {
         Err(_) => Ok(ProfileSelection::Default),
         Ok(value) => match value.trim() {
             "" | "default" => Ok(ProfileSelection::Default),
@@ -2846,7 +2846,7 @@ impl WorkerdProfile {
         let seed = std::env::var(crate::machine::MACHINE_HOME_SEED_ENV)
             .ok()
             .and_then(|value| crate::machine::parse_home_seed_value(&value))
-            .unwrap_or_else(random_seed_32);
+            .unwrap_or_else(crate::machine::random_seed_32);
         let encoded = crate::machine_noise::base64url_encode(&seed);
         self.storage.put("machine.home-key", encoded.as_bytes())?;
         Ok(seed)
@@ -2994,22 +2994,6 @@ impl WorkerdProfile {
             }
         })
     }
-}
-
-fn random_seed_32() -> [u8; 32] {
-    let mut seed = [0u8; 32];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read as _;
-        if file.read_exact(&mut seed).is_ok() {
-            return seed;
-        }
-    }
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let bytes = nanos.to_be_bytes();
-    for (index, slot) in seed.iter_mut().enumerate() {
-        *slot = bytes[index % bytes.len()] ^ (index as u8).wrapping_mul(31);
-    }
-    seed
 }
 
 #[cfg(test)]

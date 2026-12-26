@@ -169,7 +169,9 @@ pub(crate) async fn codemode_host_fetch(
             "Invalid opencode URI \"{raw_url}\": use opencode:///api/..., for example \"opencode:///api/session\"."
         ));
     }
-    let directory = engine.directory.clone();
+    let directory = session_id
+        .map(|id| engine.session_directory(id))
+        .unwrap_or_else(|| engine.directory.clone());
     if !crate::config::feature_flag_enabled(&directory, "opencode_api") {
         return Err(
             "opencode:// URLs are off. In a local or dev build, enable them with OPENCODE_FLAGS=opencode_api or \"experimental\": { \"opencode_api\": true }."

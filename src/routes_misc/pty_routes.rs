@@ -132,7 +132,7 @@ pub(crate) async fn pty_create(
     // No-execution-plane gate (see session_shell in main.rs): upstream this
     // is the composition-root `EnvironmentHost.unavailableLayer` swap, with
     // the spawner failure mapped to 503 service="pty" before any spawn.
-    if std::env::var("OPENCODE_RUST_NO_EXECUTION_PLANE").is_ok_and(|v| v == "1") {
+    if crate::types::env_var_compat("OPENCODE_RUST_NO_EXECUTION_PLANE").is_ok_and(|v| v == "1") {
         return err_status(
             StatusCode::SERVICE_UNAVAILABLE,
             crate::types::err_body(
@@ -2105,7 +2105,7 @@ pub(crate) async fn handoff_wait_flight(flight: &HandoffFlight) -> Result<Handof
 /// Simulated prepare latency (`OPENCODE_RUST_HANDOFF_PREPARE_DELAY_MS`,
 /// test injection only; default 0).
 pub(crate) fn handoff_prepare_delay_ms() -> u64 {
-    std::env::var("OPENCODE_RUST_HANDOFF_PREPARE_DELAY_MS")
+    crate::types::env_var_compat("OPENCODE_RUST_HANDOFF_PREPARE_DELAY_MS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(0)
@@ -2116,11 +2116,11 @@ pub(crate) fn handoff_prepare_delay_ms() -> u64 {
 /// (`OPENCODE_RUST_HANDOFF_PREPARED_SCRIPTS` > 0 selects the 1 s
 /// `HANDOFF_DEFAULT_CAP_MS`); no scripts means no cap (upstream `:50`).
 pub(crate) fn handoff_cap_ms() -> Option<u64> {
-    let prepared_scripts: usize = std::env::var("OPENCODE_RUST_HANDOFF_PREPARED_SCRIPTS")
+    let prepared_scripts: usize = crate::types::env_var_compat("OPENCODE_RUST_HANDOFF_PREPARED_SCRIPTS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(0);
-    std::env::var("OPENCODE_RUST_HANDOFF_TIMEOUT_MS")
+    crate::types::env_var_compat("OPENCODE_RUST_HANDOFF_TIMEOUT_MS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .or(if prepared_scripts > 0 { Some(HANDOFF_DEFAULT_CAP_MS) } else { None })

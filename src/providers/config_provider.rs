@@ -3290,7 +3290,9 @@ fn wire_cache_get_many(session_id: &str, keys: &[(u64, u64, u64)]) -> Vec<Option
     }
     let guard = WIRE_CACHE.lock().unwrap_or_else(|err| err.into_inner());
     let entries = guard.entries.get(session_id);
-    keys.iter().map(|key| entries.and_then(|entries| entries.get(key)).cloned()).collect()
+    keys.iter()
+        .map(|key| entries.and_then(|entries| entries.get(key)).cloned())
+        .collect()
 }
 
 fn wire_cache_insert(session_id: &str, key: (u64, u64, u64), entry: Arc<CachedWireMessage>) {
@@ -3484,16 +3486,9 @@ fn build_chat_body_cached(
     assembler.append_chunks(std::slice::from_ref(&template.prefix));
     let mut first_wire = true;
     let mut pending_parts: Vec<Vec<bytes::Bytes>> = Vec::new();
-    let cache_keys: Vec<(u64, u64, u64)> = message_keys
-        .iter()
-        .map(|message_key| (cache_epoch, scope, *message_key))
-        .collect();
+    let cache_keys: Vec<(u64, u64, u64)> = message_keys.iter().map(|message_key| (cache_epoch, scope, *message_key)).collect();
     let cached_entries = wire_cache_get_many(session_id, &cache_keys);
-    for ((message, cache_key), cached) in messages
-        .into_iter()
-        .zip(cache_keys)
-        .zip(cached_entries)
-    {
+    for ((message, cache_key), cached) in messages.into_iter().zip(cache_keys).zip(cached_entries) {
         if message.role != "tool" && message.role != "system" && !pending_parts.is_empty() {
             flush_wire_attachments(&mut assembler, &mut pending_parts, &mut first_wire);
         }
@@ -3524,7 +3519,7 @@ fn build_chat_body_cached(
             let entry = Arc::new(CachedWireMessage {
                 main: main_chunks,
                 attachments: attachment_chunks,
-                    weight,
+                weight,
             });
             wire_cache_insert(session_id, cache_key, Arc::clone(&entry));
             if let Some(main) = &entry.main {
@@ -5001,11 +4996,10 @@ fn google_events(value: &Value, tool_index: &mut usize, has_tool_calls: &mut boo
     events
 }
 
-/// Parse Gemini SSE text (`data: {...}` lines; `[DONE]` is tolerated).
-fn parse_google_sse_text(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
+/// Parse Gemini SSE text while carrying tool-call index / presence state
+/// across chunks of one streamed response.
+fn parse_google_sse_text_state(text: &str, tool_index: &mut usize, has_tool_calls: &mut bool) -> Vec<anyhow::Result<StreamEvent>> {
     let mut events = Vec::new();
-    let mut tool_index = 0;
-    let mut has_tool_calls = false;
     for line in text.lines() {
         let Some(data) = line.strip_prefix("data:") else {
             continue;
@@ -5018,9 +5012,16 @@ fn parse_google_sse_text(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
         let Ok(value) = serde_json::from_str::<Value>(data) else {
             continue;
         };
-        events.extend(google_events(&value, &mut tool_index, &mut has_tool_calls));
+        events.extend(google_events(&value, tool_index, has_tool_calls));
     }
     events
+}
+
+/// Parse Gemini SSE text (`data: {...}` lines; `[DONE]` is tolerated).
+fn parse_google_sse_text(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
+    let mut tool_index = 0;
+    let mut has_tool_calls = false;
+    parse_google_sse_text_state(text, &mut tool_index, &mut has_tool_calls)
 }
 
 /// Convert a buffered, non-streaming Gemini/Vertex reply into normalized
@@ -5539,36 +5540,43 @@ where
     S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
 {
     use futures_util::StreamExt;
-    let init = (stream.boxed(), String::new(), std::collections::VecDeque::new());
+    let init = (stream.boxed(), Vec::new(), std::collections::VecDeque::new(), 0usize, false);
     Box::pin(futures_util::stream::unfold(
         init,
-        |(mut stream, mut buf, mut pending)| async move {
+        |(mut stream, mut buf, mut pending, mut tool_index, mut has_tool_calls)| async move {
             loop {
                 if let Some(event) = pending.pop_front() {
-                    return Some((event, (stream, buf, pending)));
+                    return Some((event, (stream, buf, pending, tool_index, has_tool_calls)));
                 }
                 match stream.next().await {
                     Some(Ok(chunk)) => {
-                        super::push_sse_chunk(&mut buf, &chunk);
+                        if !super::push_sse_chunk(&mut buf, &chunk) {
+                            return Some((
+                                Err(super::sse_line_overflow_error()),
+                                (stream, buf, pending, tool_index, has_tool_calls),
+                            ));
+                        }
                         let complete = super::take_complete_sse_lines(&mut buf);
                         if complete.is_empty() {
                             continue;
                         }
-                        for event in parse_google_sse_text(&complete) {
+                        for event in parse_google_sse_text_state(&complete, &mut tool_index, &mut has_tool_calls) {
                             pending.push_back(event);
                         }
                     }
-                    Some(Err(error)) => return Some((Err(error.into()), (stream, buf, pending))),
+                    Some(Err(error)) => {
+                        return Some((Err(error.into()), (stream, buf, pending, tool_index, has_tool_calls)));
+                    }
                     None => {
                         if buf.is_empty() {
                             return None;
                         }
-                        let rest = std::mem::take(&mut buf);
-                        for event in parse_google_sse_text(&rest) {
+                        let rest = super::take_sse_tail(&mut buf);
+                        for event in parse_google_sse_text_state(&rest, &mut tool_index, &mut has_tool_calls) {
                             pending.push_back(event);
                         }
                         if let Some(event) = pending.pop_front() {
-                            return Some((event, (stream, buf, pending)));
+                            return Some((event, (stream, buf, pending, tool_index, has_tool_calls)));
                         }
                         return None;
                     }
@@ -5586,7 +5594,7 @@ where
     S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
 {
     use futures_util::StreamExt;
-    let init = (stream.boxed(), String::new(), std::collections::VecDeque::new(), false);
+    let init = (stream.boxed(), Vec::new(), std::collections::VecDeque::new(), false);
     Box::pin(futures_util::stream::unfold(
         init,
         |(mut stream, mut buf, mut pending, mut halted)| async move {
@@ -5599,7 +5607,9 @@ where
                 }
                 match stream.next().await {
                     Some(Ok(chunk)) => {
-                        super::push_sse_chunk(&mut buf, &chunk);
+                        if !super::push_sse_chunk(&mut buf, &chunk) {
+                            return Some((Err(super::sse_line_overflow_error()), (stream, buf, pending, true)));
+                        }
                         let complete = super::take_complete_sse_lines(&mut buf);
                         if complete.is_empty() {
                             continue;
@@ -5616,7 +5626,7 @@ where
                         if buf.is_empty() {
                             return None;
                         }
-                        let rest = std::mem::take(&mut buf);
+                        let rest = super::take_sse_tail(&mut buf);
                         for event in super::go::parse_anthropic_sse_line(&rest) {
                             if super::go::is_schema_enforcement_error(&event) {
                                 halted = true;
@@ -6661,7 +6671,7 @@ mod tests {
         .expect("env provider");
         // The test process may or may not have the variable; only assert
         // that resolution does not panic and an unset name yields no key.
-        if std::env::var("OPENCODE_RUST_CONFIG_PROVIDER_TEST_KEY").is_err() {
+        if crate::types::env_var_compat("OPENCODE_RUST_CONFIG_PROVIDER_TEST_KEY").is_err() {
             assert_eq!(provider.api_key, None);
         }
 

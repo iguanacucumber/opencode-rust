@@ -7,6 +7,32 @@ use std::sync::Arc;
 
 pub type BoxStream = Pin<Box<dyn futures_util::Stream<Item = anyhow::Result<StreamEvent>> + Send>>;
 
+/// Read an environment variable using its official `OPENCODE_*` name first,
+/// falling back to the legacy `OPENCODE_RUST_*` name. Pass the legacy name
+/// (for example `OPENCODE_RUST_PORT`): the helper checks `OPENCODE_PORT`
+/// before the legacy key, so existing deployments keep working while new
+/// ones can use drop-in OpenCode environment names.
+pub fn env_var_compat(legacy_name: &str) -> Result<String, std::env::VarError> {
+    if let Some(rest) = legacy_name.strip_prefix("OPENCODE_RUST_") {
+        let official = format!("OPENCODE_{rest}");
+        if let Ok(value) = std::env::var(&official) {
+            return Ok(value);
+        }
+    }
+    std::env::var(legacy_name)
+}
+
+/// `var_os` counterpart of [`env_var_compat`].
+pub fn env_var_os_compat(legacy_name: &str) -> Option<std::ffi::OsString> {
+    if let Some(rest) = legacy_name.strip_prefix("OPENCODE_RUST_") {
+        let official = format!("OPENCODE_{rest}");
+        if let Some(value) = std::env::var_os(&official) {
+            return Some(value);
+        }
+    }
+    std::env::var_os(legacy_name)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,

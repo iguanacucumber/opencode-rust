@@ -837,7 +837,7 @@ pub(crate) async fn shim_video_override(body: axum::body::Bytes) -> impl IntoRes
     match parsed.get("mode").and_then(Value::as_str) {
         Some("fake_provider") => {
             let bytes_b64 = parsed.get("bytesBase64").and_then(Value::as_str).unwrap_or("");
-            let bytes = crate::routes_misc::env_heap::base64_decode(bytes_b64);
+            let bytes = crate::session::base64_decode(bytes_b64);
             match bytes {
                 Some(bytes) if !bytes.is_empty() && bytes.len() <= crate::routes_misc::VIDEO_MAX_BYTES => {
                     crate::routes_misc::set_video_override(Some(parsed));

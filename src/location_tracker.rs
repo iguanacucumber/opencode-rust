@@ -74,10 +74,10 @@ impl LocationTracker {
         let mut dirs = self.lock_inner();
         let mut current_generation = generation;
         if !dirs.iter().any(|d| d == dir) {
-        if dirs.len() >= MAX_TRACKED {
-            dirs.remove(0);
-        }
-        dirs.push(dir.to_string());
+            if dirs.len() >= MAX_TRACKED {
+                dirs.remove(0);
+            }
+            dirs.push(dir.to_string());
             current_generation = self.generation.fetch_add(1, Ordering::Release).wrapping_add(1);
         }
         LAST_REGISTERED.with(|cell| *cell.borrow_mut() = Some((ptr, current_generation, dir.to_string())));

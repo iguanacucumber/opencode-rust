@@ -459,7 +459,12 @@ fn resolve_endpoint(id: &str, kind: ProviderKind, cfg: &Value, default_endpoint:
         format!("{upper}_URL"),
         format!("{upper}_BASE_URL"),
     ] {
-        if let Ok(value) = std::env::var(&name) {
+        let lookup = if name.starts_with("OPENCODE_RUST_") {
+            crate::types::env_var_compat(&name)
+        } else {
+            std::env::var(&name)
+        };
+        if let Ok(value) = lookup {
             let value = value.trim();
             if !value.is_empty() {
                 let suffix = name.ends_with("BASE_URL");
@@ -472,14 +477,14 @@ fn resolve_endpoint(id: &str, kind: ProviderKind, cfg: &Value, default_endpoint:
         }
     }
     for name in ["OPENCODE_RUST_WEBSEARCH_ENDPOINT", "OPENCODE_RUST_WEBSEARCH_URL"] {
-        if let Ok(value) = std::env::var(name) {
+        if let Ok(value) = crate::types::env_var_compat(name) {
             let value = value.trim();
             if !value.is_empty() {
                 return value.to_string();
             }
         }
     }
-    if let Ok(value) = std::env::var("OPENCODE_RUST_WEBSEARCH_BASE_URL") {
+    if let Ok(value) = crate::types::env_var_compat("OPENCODE_RUST_WEBSEARCH_BASE_URL") {
         let value = value.trim();
         if !value.is_empty() {
             return join_base_url(value, kind, default_endpoint);
@@ -784,17 +789,19 @@ async fn send_checked(response: reqwest::Response) -> Result<(reqwest::header::H
             return Err(format!("response exceeded {MAX_RESPONSE_BYTES} bytes"));
         }
     }
-    let bytes = response
-        .bytes()
+    let bytes = crate::upload::read_response_bounded(response, MAX_RESPONSE_BYTES)
         .await
-        .map_err(|error| format!("failed to read response: {error}"))?;
-    if bytes.len() > MAX_RESPONSE_BYTES {
-        return Err(format!("response exceeded {MAX_RESPONSE_BYTES} bytes"));
-    }
+        .map_err(|error| {
+            if error.starts_with("response exceeded") {
+                error
+            } else {
+                format!("failed to read response: {error}")
+            }
+        })?;
     if !status.is_success() {
         return Err(format!("provider returned HTTP {status}"));
     }
-    Ok((headers, bytes.to_vec()))
+    Ok((headers, bytes))
 }
 
 fn json_body_bytes(bytes: &[u8]) -> Result<Value, String> {

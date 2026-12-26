@@ -535,9 +535,17 @@ pub struct Engine {
     /// newer prompt/wake invalidates older delayed release timers.
     release_generation: Mutex<HashMap<String, u64>>,
     pub cancelled: Mutex<HashSet<String>>,
+    /// Monotonic cancellation generation per session. New runs capture the
+    /// generation at admission; a run that was queued when an interrupt
+    /// bumped it aborts instead of clearing the cancellation and running.
+    cancelled_gen: Mutex<HashMap<String, u64>>,
     /// Sessions with a `run_prompt` call currently in flight in this
     /// process (see [`Engine::is_running`]). In-memory only.
     pub running: Mutex<HashSet<String>>,
+    /// Per-session async run gates: overlapping prompt/wake callers wait for
+    /// the active run instead of interleaving transcripts. Entries are
+    /// removed once the last waiter releases them.
+    run_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Wakes background tasks waiting for a session to become idle instead
     /// of polling `running`/`cancelled` every 25 ms.
     running_changed: tokio::sync::Notify,
@@ -1076,6 +1084,27 @@ enum RecoveryAdmission {
     Missing,
 }
 
+struct RunLockGuard<'a> {
+    engine: &'a Engine,
+    id: String,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for RunLockGuard<'_> {
+    fn drop(&mut self) {
+        self.guard.take();
+        let mut map = lock_unpoisoned(&self.engine.run_locks);
+        if let Some(entry) = map.get(&self.id)
+            && Arc::ptr_eq(entry, &self.lock)
+            // Count includes the map entry plus `self.lock` still alive here.
+            && Arc::strong_count(entry) <= 2
+        {
+            map.remove(&self.id);
+        }
+    }
+}
+
 impl Engine {
     pub fn new(registry: Arc<Registry>, bus: EventBus, db: Arc<Db>, directory: String) -> Self {
         bus.attach_db(Arc::clone(&db));
@@ -1088,7 +1117,9 @@ impl Engine {
             media_cache: Mutex::new(MediaCache::default()),
             release_generation: Mutex::new(HashMap::new()),
             cancelled: Mutex::new(HashSet::new()),
+            cancelled_gen: Mutex::new(HashMap::new()),
             running: Mutex::new(HashSet::new()),
+            run_locks: Mutex::new(HashMap::new()),
             running_changed: tokio::sync::Notify::new(),
             inbox: Mutex::new(HashMap::new()),
             inbox_loaded: Mutex::new(HashSet::new()),
@@ -1114,7 +1145,13 @@ impl Engine {
     }
 
     pub fn default_model(&self) -> (String, String) {
-        if let Some(m) = crate::config::load_shared(&self.directory).1 {
+        self.default_model_for(&self.directory)
+    }
+
+    /// Default model resolved from the configuration at a session's own
+    /// location directory, falling back to the global registry default.
+    pub fn default_model_for(&self, directory: &str) -> (String, String) {
+        if let Some(m) = crate::config::load_shared(directory).1 {
             if let Some((p, id)) = m.split_once('/') {
                 return (p.into(), id.into());
             }
@@ -1187,7 +1224,7 @@ impl Engine {
         let (pid, mid) = model
             .as_ref()
             .and_then(|m| Some((m.get("providerID")?.as_str()?.to_string(), m.get("id")?.as_str()?.to_string())))
-            .unwrap_or_else(|| self.default_model());
+            .unwrap_or_else(|| self.default_model_for(&directory));
         let now = now_ms();
         let mut info = serde_json::json!({
             "id": id, "projectID": project_id, "directory": directory,
@@ -1259,6 +1296,14 @@ impl Engine {
     /// Public read-only session info helper for bootstrap recovery.
     pub fn find_info_public(&self, id: &str) -> Option<Value> {
         self.find_info(id)
+    }
+
+    /// The session's location directory, falling back to this engine's
+    /// server default directory.
+    pub(crate) fn session_directory(&self, id: &str) -> String {
+        self.find_info(id)
+            .and_then(|info| session_location_directory(&info))
+            .unwrap_or_else(|| self.directory.clone())
     }
 
     /// Memory first, then the DB row (`storage::Db::get_session`).
@@ -1767,26 +1812,26 @@ impl Engine {
             Ok(rows) => rows
                 .into_iter()
                 .map(|(rowid, message_id, s)| {
-                        // Stored-message decode failure: upstream
-                        // `failedMessageDecode` logs + surfaces
-                        // `UnknownError{ref}` via
-                        // `message_decode_error_body`. This closure is
-                        // infallible (`Vec<(rowid, Value)>`; callers
-                        // `durable_messages`/`diff_since` likewise) and
-                        // the HTTP mapping lives outside this module, so
-                        // surfacing the body here is not behavior-
-                        // preserving. Log with a fresh ref (correlates
-                        // 1:1 with the body once a caller surfaces it)
-                        // and keep the existing `Value::Null` fallback.
-                        let v = match serde_json::from_str::<Value>(&s) {
-                            Ok(v) => v,
-                            Err(_) => {
-                                log_message_decode_failure(&error_ref(), session_id, &message_id);
-                                Value::Null
-                            }
-                        };
-                        (rowid, v)
-                    })
+                    // Stored-message decode failure: upstream
+                    // `failedMessageDecode` logs + surfaces
+                    // `UnknownError{ref}` via
+                    // `message_decode_error_body`. This closure is
+                    // infallible (`Vec<(rowid, Value)>`; callers
+                    // `durable_messages`/`diff_since` likewise) and
+                    // the HTTP mapping lives outside this module, so
+                    // surfacing the body here is not behavior-
+                    // preserving. Log with a fresh ref (correlates
+                    // 1:1 with the body once a caller surfaces it)
+                    // and keep the existing `Value::Null` fallback.
+                    let v = match serde_json::from_str::<Value>(&s) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            log_message_decode_failure(&error_ref(), session_id, &message_id);
+                            Value::Null
+                        }
+                    };
+                    (rowid, v)
+                })
                 .collect(),
             Err(_) => self
                 .db
@@ -3223,6 +3268,11 @@ impl Engine {
         // layer's own purge, and recursive children reach this same
         // path, so their stores drain too. A failed move never reaches
         // here, so its pending items survive.
+        let dropped_inbox_ids: Vec<String> = self
+            .list_inbox(id)
+            .iter()
+            .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
         lock_unpoisoned(&self.inbox).remove(id);
         lock_unpoisoned(&self.inbox_loaded).remove(id);
         // Auxiliary cleanup after the move itself persisted: logged
@@ -3230,6 +3280,12 @@ impl Engine {
         // ref releases — the move has already taken effect in DB+RAM.
         if let Err(e) = self.db.delete_inbox_for_session(id) {
             tracing::error!("failed to clear persisted inbox for moved session {id}: {e}");
+        }
+        if !dropped_inbox_ids.is_empty() {
+            let refs: Vec<&str> = dropped_inbox_ids.iter().map(String::as_str).collect();
+            if let Err(e) = self.db.release_refs_for_messages(id, &refs) {
+                tracing::error!("failed to release blob refs of dropped inbox items for moved session {id}: {e}");
+            }
         }
         crate::routes_misc::purge_session_interactions(id);
         crate::session_asset::reconcile_followed_session_assets(self, id);
@@ -3507,18 +3563,18 @@ impl Engine {
             }
         };
         if !rows.is_empty() {
-        let mut guard = lock_unpoisoned(&self.inbox);
-        let items = guard.entry(id.to_string()).or_default();
-        for (row, enqueued_seq) in &rows {
-            let Some(mut item) = InboxItem::from_wire(row) else { continue };
-            item.enqueued_seq = *enqueued_seq;
-            match items.iter_mut().find(|i| i.id == item.id) {
-                Some(existing) => *existing = item,
-                None => items.push(item),
+            let mut guard = lock_unpoisoned(&self.inbox);
+            let items = guard.entry(id.to_string()).or_default();
+            for (row, enqueued_seq) in &rows {
+                let Some(mut item) = InboxItem::from_wire(row) else { continue };
+                item.enqueued_seq = *enqueued_seq;
+                match items.iter_mut().find(|i| i.id == item.id) {
+                    Some(existing) => *existing = item,
+                    None => items.push(item),
+                }
             }
+            items.sort_by_key(|i| i.time_created);
         }
-        items.sort_by_key(|i| i.time_created);
-    }
         lock_unpoisoned(&self.inbox_loaded).insert(id.to_string());
     }
 
@@ -3763,9 +3819,15 @@ impl Engine {
                 .get_mut(id)
                 .and_then(|items| items.iter_mut().find(|i| i.id == inbox_id))
                 .map(|item| {
+                    // Repeating the current delivery is a conflict, not a
+                    // no-op update (upstream maps it to ConflictError).
+                    if item.delivery == delivery {
+                        return false;
+                    }
                     item.delivery = delivery.clone();
+                    true
                 })
-                .is_some()
+                .unwrap_or(false)
         };
         if found {
             if let Err(e) = self.db.set_inbox_delivery(inbox_id, &delivery) {
@@ -3782,15 +3844,105 @@ impl Engine {
         Ok(found)
     }
 
+    /// Oldest pending `steer` inbox item for session `id`, if any.
+    /// Queue-delivery items are deliberately skipped: they wait for a later
+    /// idle boundary (interrupt resume must not consume them).
+    pub(crate) fn next_pending_steer_inbox(&self, id: &str) -> Option<InboxItem> {
+        self.ensure_inbox_loaded(id);
+        lock_unpoisoned(&self.inbox)
+            .get(id)
+            .and_then(|items| items.iter().find(|item| item.delivery == "steer").cloned())
+    }
+
+    /// Drain pending steer items (user, synthetic, compaction, move) in
+    /// order. Used by PATCH-to-steer wake and interrupt resume; queued items
+    /// stay pending. Each item is attempted at most once so a failing
+    /// control item cannot spin forever.
+    pub(crate) async fn run_pending_steer_supervised(&self, session_id: &str) -> anyhow::Result<()> {
+        let mut attempted = HashSet::new();
+        let mut first_error: Option<anyhow::Error> = None;
+        for _ in 0..64 {
+            if !self.exists(session_id) {
+                break;
+            }
+            let gate = self.acquire_run_lock(session_id).await;
+            let Some(item) = self.next_pending_steer_inbox(session_id) else {
+                drop(gate);
+                break;
+            };
+            if !attempted.insert(item.id.clone()) {
+                drop(gate);
+                break;
+            }
+            self.clear_cancelled(session_id);
+            let outcome: anyhow::Result<()> = match item.kind.as_str() {
+                "user" => self
+                    .run_prompt_supervised_locked(session_id, String::new(), Vec::new(), Vec::new(), false, true)
+                    .await
+                    .map(|_| ()),
+                "synthetic" => self
+                    .run_prompt_supervised_locked(session_id, String::new(), Vec::new(), Vec::new(), true, true)
+                    .await
+                    .map(|_| ()),
+                "compaction" => self
+                    .compact_async(session_id, "manual", Some(&item.id), "steer", false)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| anyhow::anyhow!(error.to_string())),
+                "move" => {
+                    let directory = item
+                        .payload
+                        .pointer("/location/directory")
+                        .or_else(|| item.payload.get("directory"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    match directory {
+                        Some(directory) => self
+                            .move_session(session_id, directory)
+                            .map(|_| ())
+                            .map_err(|error| anyhow::anyhow!(error.to_string())),
+                        None => {
+                            self.deliver_pending_inbox_id(session_id, &item.id);
+                            Ok(())
+                        }
+                    }
+                }
+                _ => {
+                    self.deliver_pending_inbox_id(session_id, &item.id);
+                    Ok(())
+                }
+            };
+            drop(gate);
+            if let Err(error) = outcome {
+                tracing::warn!(session_id, item_id = %item.id, %error, "pending steer item failed");
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     /// Pop the oldest pending `user` inbox item for session `id`
     /// (other kinds stay queued, in order). `None` when no user item
-    /// is pending.
-    fn take_next_user_inbox(&self, id: &str) -> Option<InboxItem> {
+    /// is pending. With `steer_only`, only a `delivery:"steer"` item is
+    /// eligible so a wake cannot steal queued input.
+    fn take_next_user_inbox(&self, id: &str, steer_only: bool) -> Option<InboxItem> {
         self.ensure_inbox_loaded(id);
         let popped = {
             let mut guard = lock_unpoisoned(&self.inbox);
             let items = guard.get_mut(id)?;
-            let pos = items.iter().position(|i| i.kind == "user")?;
+            let pos = if steer_only {
+                items.iter().position(|i| i.kind == "user" && i.delivery == "steer")?
+            } else {
+                items
+                    .iter()
+                    .position(|i| i.kind == "user" && i.delivery == "steer")
+                    .or_else(|| items.iter().position(|i| i.kind == "user"))?
+            };
             Some(items.remove(pos))
         };
         if let Some(item) = &popped {
@@ -3802,13 +3954,21 @@ impl Engine {
     }
 
     /// Pop the oldest pending `synthetic` inbox item for session `id`
-    /// (used by the background-result wake path).
-    fn take_next_synthetic_inbox(&self, id: &str) -> Option<InboxItem> {
+    /// (used by the background-result wake path). With `steer_only`, only a
+    /// `delivery:"steer"` item is eligible.
+    fn take_next_synthetic_inbox(&self, id: &str, steer_only: bool) -> Option<InboxItem> {
         self.ensure_inbox_loaded(id);
         let popped = {
             let mut guard = lock_unpoisoned(&self.inbox);
             let items = guard.get_mut(id)?;
-            let pos = items.iter().position(|i| i.kind == "synthetic")?;
+            let pos = if steer_only {
+                items.iter().position(|i| i.kind == "synthetic" && i.delivery == "steer")?
+            } else {
+                items
+                    .iter()
+                    .position(|i| i.kind == "synthetic" && i.delivery == "steer")
+                    .or_else(|| items.iter().position(|i| i.kind == "synthetic"))?
+            };
             Some(items.remove(pos))
         };
         if let Some(item) = &popped {
@@ -3855,9 +4015,15 @@ impl Engine {
         mid: &str,
         text: String,
         direct_files: Vec<Value>,
+        steer_only: bool,
     ) -> anyhow::Result<()> {
-        let (user_id, mut text, inbox_files, inbox_skills, inbox_agents, inbox_metadata, from_inbox) =
-            self.next_user_message_with_skills_and_source(session_id, text);
+        let Some((user_id, mut text, inbox_files, inbox_skills, inbox_agents, inbox_metadata, from_inbox)) =
+            self.next_user_message_with_skills_and_source_mode(session_id, text, steer_only)
+        else {
+            return Err(anyhow::anyhow!(
+                "pending steer input is no longer available for session {session_id}"
+            ));
+        };
         // Direct `run_prompt` calls did not pass through the HTTP prompt
         // admission path, so run the `session.prompt` plugin hook here.
         if !from_inbox && crate::plugin_host::has_active_hook_async(sess_dir, "session", "prompt").await {
@@ -3993,7 +4159,17 @@ impl Engine {
         session_id: &str,
         text: String,
     ) -> (String, String, Vec<Value>, Vec<Value>, Vec<Value>, Option<Value>, bool) {
-        match self.take_next_user_inbox(session_id) {
+        self.next_user_message_with_skills_and_source_mode(session_id, text, false)
+            .expect("non-steer-only message resolution always yields a message")
+    }
+
+    fn next_user_message_with_skills_and_source_mode(
+        &self,
+        session_id: &str,
+        text: String,
+        steer_only: bool,
+    ) -> Option<(String, String, Vec<Value>, Vec<Value>, Vec<Value>, Option<Value>, bool)> {
+        match self.take_next_user_inbox(session_id, steer_only) {
             Some(item) => {
                 let queued_text = inbox_payload_text(&item.payload);
                 let text = if queued_text.is_empty() { text } else { queued_text };
@@ -4001,9 +4177,10 @@ impl Engine {
                 let skills = item.payload.get("skills").and_then(Value::as_array).cloned().unwrap_or_default();
                 let agents = item.payload.get("agents").and_then(Value::as_array).cloned().unwrap_or_default();
                 let metadata = item.payload.get("metadata").cloned();
-                (item.id, text, files, skills, agents, metadata, true)
+                Some((item.id, text, files, skills, agents, metadata, true))
             }
-            None => (gen_id("msg"), text, Vec::new(), Vec::new(), Vec::new(), None, false),
+            None if steer_only => None,
+            None => Some((gen_id("msg"), text, Vec::new(), Vec::new(), Vec::new(), None, false)),
         }
     }
 
@@ -4421,7 +4598,9 @@ impl Engine {
         }
         let result = {
             match durable_seq {
-                Some(seq) => self.db.insert_event_with_durable_seq_preallocated(Some(session_id), ty, data, durable_agg, seq),
+                Some(seq) => self
+                    .db
+                    .insert_event_with_durable_seq_preallocated(Some(session_id), ty, data, durable_agg, seq),
                 None => self.db.insert_event(Some(session_id), ty, data),
             }
         };
@@ -5335,11 +5514,7 @@ impl Engine {
         files: Vec<Value>,
         trace_headers: Vec<(String, String)>,
     ) -> anyhow::Result<Value> {
-        lock_unpoisoned(&self.running).insert(session_id.to_string());
-        let result = self.run_prompt_inner_mode(session_id, text, files, &trace_headers, false).await;
-        self.finish_running(session_id);
-        self.schedule_transcript_release(session_id);
-        result
+        self.run_prompt_supervised_root(session_id, text, files, trace_headers, false).await
     }
 
     /// Supervised [`Engine::run_prompt_with_trace`] for detached
@@ -5360,7 +5535,7 @@ impl Engine {
         files: Vec<Value>,
         trace_headers: Vec<(String, String)>,
     ) -> anyhow::Result<Value> {
-        self.run_prompt_supervised_mode(session_id, text, files, trace_headers, false).await
+        self.run_prompt_supervised_root(session_id, text, files, trace_headers, false).await
     }
 
     /// Supervised synthetic wake: runs the prompt loop over the session's
@@ -5368,11 +5543,11 @@ impl Engine {
     /// without minting a new user message; consumes the pending synthetic
     /// inbox item and emits `session.inbox.delivered`.
     pub async fn run_prompt_wake_supervised(&self, session_id: &str) -> anyhow::Result<Value> {
-        self.run_prompt_supervised_mode(session_id, String::new(), Vec::new(), Vec::new(), true)
+        self.run_prompt_supervised_root(session_id, String::new(), Vec::new(), Vec::new(), true)
             .await
     }
 
-    async fn run_prompt_supervised_mode(
+    async fn run_prompt_supervised_root(
         &self,
         session_id: &str,
         text: String,
@@ -5380,10 +5555,32 @@ impl Engine {
         trace_headers: Vec<(String, String)>,
         wake_only: bool,
     ) -> anyhow::Result<Value> {
+        let admitted_generation = self.cancellation_generation(session_id);
+        let _run_guard = self.acquire_run_lock(session_id).await;
+        if self.cancellation_generation(session_id) != admitted_generation {
+            return Ok(Value::Null);
+        }
+        self.run_prompt_supervised_locked(session_id, text, files, trace_headers, wake_only, false)
+            .await
+    }
+
+    /// Supervised run body with the per-session run gate already held.
+    async fn run_prompt_supervised_locked(
+        &self,
+        session_id: &str,
+        text: String,
+        files: Vec<Value>,
+        trace_headers: Vec<(String, String)>,
+        wake_only: bool,
+        steer_only: bool,
+    ) -> anyhow::Result<Value> {
         use futures_util::FutureExt as _;
+        self.clear_cancelled(session_id);
         let fut = async {
             lock_unpoisoned(&self.running).insert(session_id.to_string());
-            let result = self.run_prompt_inner_mode(session_id, text, files, &trace_headers, wake_only).await;
+            let result = self
+                .run_prompt_inner_mode(session_id, text, files, &trace_headers, wake_only, steer_only)
+                .await;
             self.finish_running(session_id);
             result
         };
@@ -5406,6 +5603,7 @@ impl Engine {
         direct_files: Vec<Value>,
         trace_headers: &[(String, String)],
         wake_only: bool,
+        steer_only: bool,
     ) -> anyhow::Result<Value> {
         let known = self.find_info(session_id).is_some();
         if known {
@@ -5421,7 +5619,7 @@ impl Engine {
             crate::goal::on_execution_started(self, session_id);
         }
         let result = self
-            .run_prompt_core_mode(session_id, text, direct_files, trace_headers, wake_only)
+            .run_prompt_core_mode(session_id, text, direct_files, trace_headers, wake_only, steer_only)
             .await;
         if known {
             let interrupted = lock_unpoisoned(&self.cancelled).contains(session_id);
@@ -5895,7 +6093,7 @@ impl Engine {
                 ids.push(id);
             }
         }
-        let max_attempts = std::env::var("OPENCODE_RUST_RESUME_MAX_ATTEMPTS")
+        let max_attempts = crate::types::env_var_compat("OPENCODE_RUST_RESUME_MAX_ATTEMPTS")
             .ok()
             .and_then(|value| value.trim().parse::<i64>().ok())
             .filter(|value| *value > 0)
@@ -5972,10 +6170,10 @@ impl Engine {
         let suspended: HashSet<String> = self.db.list_suspended_sessions().unwrap_or_default().into_iter().collect();
         let mut extra_resumes = Vec::new();
         for (index, row) in rows.iter().enumerate() {
-            if row.kind == "video" {
+            let kind = row.recovery.get("kind").and_then(Value::as_str).unwrap_or(&row.kind).to_string();
+            if row.kind == "video" || kind == "video" {
                 continue;
             }
-            let kind = row.recovery.get("kind").and_then(Value::as_str).unwrap_or(&row.kind).to_string();
             if kind == "subagent" {
                 let parent_id = Self::subagent_row_parent_id(row);
                 let child_id = Self::subagent_row_child_id(row);
@@ -6253,8 +6451,8 @@ impl Engine {
         direct_files: Vec<Value>,
         trace_headers: &[(String, String)],
         wake_only: bool,
+        steer_only: bool,
     ) -> anyhow::Result<Value> {
-        self.clear_cancelled(session_id);
         if let Err(e) = self.db.set_doorbell(session_id, false) {
             tracing::error!("failed to take doorbell for session {session_id}: {e}");
         }
@@ -6268,6 +6466,7 @@ impl Engine {
         };
         self.ensure_messages_loaded(session_id);
         let agent = info.get("agent").and_then(|v| v.as_str()).unwrap_or("build").to_string();
+        let sess_dir = session_location_directory(&info).unwrap_or_else(|| self.directory.clone());
         let (pid, mid) = {
             let m = info.get("model").cloned().unwrap_or(Value::Null);
             // Model.Ref wire shape is `{id, providerID}`; some clients
@@ -6286,21 +6485,22 @@ impl Engine {
                 // No model specified on the session: default-model
                 // fallback (config model, else first catalog model),
                 // same as session creation.
-                self.default_model()
+                self.default_model_for(&sess_dir)
             } else {
                 (if pid.is_empty() { "openrouter".to_string() } else { pid }, mid)
             }
         };
-        let cwd = PathBuf::from(&self.directory);
-        let sess_dir = session_location_directory(&info).unwrap_or_else(|| self.directory.clone());
+        let cwd = PathBuf::from(&sess_dir);
 
         if wake_only {
-            if let Some(item) = self.take_next_synthetic_inbox(session_id) {
+            if let Some(item) = self.take_next_synthetic_inbox(session_id, steer_only) {
                 let delivered = serde_json::json!({"inboxID": item.id});
                 self.emit_session_event(session_id, "session.inbox.delivered", delivered);
+            } else if steer_only {
+                return Ok(Value::Null);
             }
         } else {
-            self.deliver_user_prompt(session_id, &sess_dir, &agent, &pid, &mid, text, direct_files)
+            self.deliver_user_prompt(session_id, &sess_dir, &agent, &pid, &mid, text, direct_files, steer_only)
                 .await?;
         }
 
@@ -6334,7 +6534,7 @@ impl Engine {
         // bounded startup grace before the first step builds tool defs, so a
         // prompt works even if no location/fs request triggered `ensure` first.
         {
-            let directory = self.directory.clone();
+            let directory = sess_dir.clone();
             if let Err(error) = tokio::task::spawn_blocking(move || {
                 crate::mcp_runtime::ensure_mcp_for_location(&directory);
                 crate::mcp_runtime::await_local_mcp_startup(&directory, crate::mcp_runtime::DEFAULT_STARTUP_GRACE);
@@ -6355,7 +6555,7 @@ impl Engine {
         // running every step. Plugin tools are resolved once per prompt run
         // and participate in the same base list/policy filtering.
         let plugin_tool_infos = crate::plugin_host::plugin_tools_async(&sess_dir).await;
-        let mut base_tool_defs = tools::visible_tool_defs_shared(&self.directory).as_ref().clone();
+        let mut base_tool_defs = tools::visible_tool_defs_shared(&sess_dir).as_ref().clone();
         if let Some(current_info) = self.find_info(session_id)
             && let Some(marker) = current_info.pointer("/metadata/codemodeAgent")
             && marker.get("structured").and_then(Value::as_bool) == Some(true)
@@ -6373,7 +6573,7 @@ impl Engine {
                 });
             }
         }
-        let plugin_policy_docs = crate::config::policy_documents_shared(&self.directory);
+        let plugin_policy_docs = crate::config::policy_documents_shared(&sess_dir);
         for info in &plugin_tool_infos {
             let probe = tools::ToolPermissionRequest {
                 metadata: serde_json::json!({}),
@@ -6399,7 +6599,7 @@ impl Engine {
             base_tool_defs.push(def);
         }
         let max_steps = max_steps_from_env();
-        let system = { system_prompt(&self.directory) };
+        let system = { system_prompt(&sess_dir) };
         let mut last_assistant = Value::Null;
         let mut length_streak: usize = 0;
         let mut agent_permission_rules: Option<Vec<crate::permission_policy::Rule>> = None;
@@ -6455,7 +6655,7 @@ impl Engine {
             // snapshot/refresh runs off the async worker. `mcp_tools` also
             // drives permission assertions and execution dispatch below.
             let (mcp_tools, mcp_content_tools) = {
-                let directory = self.directory.clone();
+                let directory = sess_dir.clone();
                 // The pre-loop preparation already ensured/awaited startup;
                 // step 0 still snapshots the refreshed catalog below.
                 let refresh = step > 0;
@@ -6482,7 +6682,7 @@ impl Engine {
                 }
             }
             if let Some(session_info) = self.find_info(session_id) {
-                append_available_subagents(&self.directory, Some(&session_info), &agent, &mut tool_defs);
+                append_available_subagents(&sess_dir, Some(&session_info), &agent, &mut tool_defs);
             }
             match apply_session_context_hook(
                 &sess_dir,
@@ -6509,11 +6709,11 @@ impl Engine {
                     tracing::warn!(target: "plugin_host", error = %error, "session.context plugin hook failed");
                 }
             }
-            if codemode_catalog_enabled(&self.directory)
+            if codemode_catalog_enabled(&sess_dir)
                 && let Some(catalog) = crate::codemode::catalog_instructions(
-                    &self.directory,
-                    crate::config::feature_flag_enabled(&self.directory, "full_codemode"),
-                    crate::config::feature_flag_enabled(&self.directory, "codemode_agents"),
+                    &sess_dir,
+                    crate::config::feature_flag_enabled(&sess_dir, "full_codemode"),
+                    crate::config::feature_flag_enabled(&sess_dir, "codemode_agents"),
                 )
             {
                 if system_text.is_empty() {
@@ -7053,14 +7253,14 @@ impl Engine {
                 let permission_session_info = self.find_info(session_id).unwrap_or_else(|| info.clone());
                 let permission_agent_rules = {
                     let rules = agent_permission_rules
-                        .get_or_insert_with(|| prompt_agent_permission_rules(&self.directory, &agent))
+                        .get_or_insert_with(|| prompt_agent_permission_rules(&sess_dir, &agent))
                         .clone();
                     rules
                 };
                 let mut permission_base_rules = permission_agent_rules;
                 permission_base_rules.extend(crate::permission_policy::parse_ruleset(permission_session_info.get("permissions")));
                 let permission_base_policy = crate::permission_policy::from_rules(permission_base_rules);
-                let permission_policy_docs = crate::config::policy_documents_shared(&self.directory);
+                let permission_policy_docs = crate::config::policy_documents_shared(&sess_dir);
                 Some((permission_session_info, permission_base_policy, permission_policy_docs))
             };
             for call in &call_list {
@@ -7142,7 +7342,7 @@ impl Engine {
                                 resources: vec!["*".to_string()],
                                 save: vec!["*".to_string()],
                             }]
-                        } else if tools::is_machine_tool(&call.name) && crate::routes_misc::machines_enabled(&self.directory) {
+                        } else if tools::is_machine_tool(&call.name) && crate::routes_misc::machines_enabled(&sess_dir) {
                             tools::machine_tool_permission_requests(&call.name, &call.input, &cwd)
                         } else {
                             match tools::shell_tool_permission_requests(&call.name, &call.input, &cwd, &base_policy) {
@@ -7389,14 +7589,8 @@ impl Engine {
                             // a dead host settles as a tool error here, never a
                             // hung prompt. A cancel that landed mid-relay
                             // settles the call as aborted.
-                            crate::pty_ws::client_mcp_call_tool(
-                                &self.directory,
-                                &route.server,
-                                &route.tool,
-                                Some(&call.input),
-                                Some(session_id),
-                            )
-                            .await
+                            crate::pty_ws::client_mcp_call_tool(&sess_dir, &route.server, &route.tool, Some(&call.input), Some(session_id))
+                                .await
                         }
                         McpToolSource::Local => {
                             // Configured local stdio MCP dispatch: run the
@@ -7404,7 +7598,7 @@ impl Engine {
                             // cooperatively cancel its pending JSON-RPC wait
                             // when the session is interrupted.
                             let cancel_token = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                            let directory = self.directory.clone();
+                            let directory = sess_dir.clone();
                             let server = route.server.clone();
                             let tool = route.tool.clone();
                             let arguments = call.input.clone();
@@ -7457,17 +7651,17 @@ impl Engine {
                                     tool_error_part(&call.id, &call.name, input, "tool.execution", &text, started, now_ms(), true)
                                 } else {
                                     successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), text.clone()));
-                                    completed_tool_part(&call.id, &call.name, input, &text, started, now_ms(), &self.directory)
+                                    completed_tool_part(&call.id, &call.name, input, &text, started, now_ms(), &sess_dir)
                                 }
                             }
                             Err(error) => tool_error_part(&call.id, &call.name, input, "tool.execution", &error, started, now_ms(), true),
                         }
                     }
                 } else if is_mcp_content_tool(&call.name) && mcp_content_tools.iter().any(|def| def.name == call.name) {
-                    match execute_mcp_content_tool(&self.directory, &call.name, &call.input).await {
+                    match execute_mcp_content_tool(&sess_dir, &call.name, &call.input).await {
                         Ok(text) if !lock_unpoisoned(&self.cancelled).contains(session_id) => {
                             successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), text.clone()));
-                            completed_tool_part(&call.id, &call.name, input, &text, started, now_ms(), &self.directory)
+                            completed_tool_part(&call.id, &call.name, input, &text, started, now_ms(), &sess_dir)
                         }
                         Ok(_) => {
                             cancelled_during_tools = true;
@@ -7499,7 +7693,7 @@ impl Engine {
                             )
                         }
                     }
-                } else if (tools::is_automation_tool(&call.name) && crate::routes_misc::automations_enabled(&self.directory))
+                } else if (tools::is_automation_tool(&call.name) && crate::routes_misc::automations_enabled(&sess_dir))
                     || tools::is_mcp_events_tool(&call.name)
                 {
                     let invocation = crate::routes_misc::AutomationInvocation {
@@ -7508,11 +7702,11 @@ impl Engine {
                         message_id: assistant_id.clone(),
                         tool_call_id: call.id.clone(),
                     };
-                    let outcome = execute_automation_or_events_tool(self, &self.directory, &call.name, &call.input, invocation).await;
+                    let outcome = execute_automation_or_events_tool(self, &sess_dir, &call.name, &call.input, invocation).await;
                     match outcome {
                         Ok(text) if !lock_unpoisoned(&self.cancelled).contains(session_id) => {
                             successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), text.clone()));
-                            completed_tool_part(&call.id, &call.name, input, &text, started, now_ms(), &self.directory)
+                            completed_tool_part(&call.id, &call.name, input, &text, started, now_ms(), &sess_dir)
                         }
                         Ok(_) => {
                             cancelled_during_tools = true;
@@ -7552,8 +7746,7 @@ impl Engine {
                         "id": call.id,
                         "codemode": false,
                     });
-                    let outcome =
-                        crate::plugin_host::call_plugin_tool_async(&self.directory, &plugin_tool.id, &call.input, &plugin_ctx).await;
+                    let outcome = crate::plugin_host::call_plugin_tool_async(&sess_dir, &plugin_tool.id, &call.input, &plugin_ctx).await;
                     if lock_unpoisoned(&self.cancelled).contains(session_id) {
                         cancelled_during_tools = true;
                         tool_error_part(
@@ -7570,14 +7763,14 @@ impl Engine {
                         match outcome {
                             crate::plugin_host::PluginToolOutcome::Ok { text, .. } => {
                                 successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), text.clone()));
-                                completed_tool_part(&call.id, &call.name, input, &text, started, now_ms(), &self.directory)
+                                completed_tool_part(&call.id, &call.name, input, &text, started, now_ms(), &sess_dir)
                             }
                             crate::plugin_host::PluginToolOutcome::Error { message, .. } => {
                                 tool_error_part(&call.id, &call.name, input, "tool.execution", &message, started, now_ms(), true)
                             }
                         }
                     }
-                } else if tools::is_machine_tool(&call.name) && crate::routes_misc::machines_enabled(&self.directory) {
+                } else if tools::is_machine_tool(&call.name) && crate::routes_misc::machines_enabled(&sess_dir) {
                     // Machine tools (round46 P3): peer/fs driver RPCs
                     // are async, so await the executor here in the
                     // prompt loop (like attached-MCP relay above)
@@ -7587,7 +7780,7 @@ impl Engine {
                     match tools::execute_machine_tool(&call.name, &call.input, &cwd).await {
                         Ok(text) if !lock_unpoisoned(&self.cancelled).contains(session_id) => {
                             successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), text.clone()));
-                            completed_tool_part(&call.id, &call.name, input, &text, started, now_ms(), &self.directory)
+                            completed_tool_part(&call.id, &call.name, input, &text, started, now_ms(), &sess_dir)
                         }
                         Ok(_) => {
                             cancelled_during_tools = true;
@@ -7631,7 +7824,7 @@ impl Engine {
                                 Some(metadata),
                                 started,
                                 now_ms(),
-                                &self.directory,
+                                &sess_dir,
                             )
                         }
                         Err(message) => tool_error_part(&call.id, &call.name, input, "tool.execution", &message, started, now_ms(), true),
@@ -7649,13 +7842,13 @@ impl Engine {
                                 Some(outcome.metadata),
                                 started,
                                 now_ms(),
-                                &self.directory,
+                                &sess_dir,
                             )
                         }
                         Err(message) => tool_error_part(&call.id, &call.name, input, "tool.execution", &message, started, now_ms(), true),
                     }
                 } else if call.name == "websearch" {
-                    match execute_websearch_for_model(&self.directory, &call.input).await {
+                    match execute_websearch_for_model(&sess_dir, &call.input).await {
                         Ok((text, metadata)) => {
                             successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), text.clone()));
                             completed_tool_part_with_metadata(
@@ -7666,7 +7859,7 @@ impl Engine {
                                 Some(metadata),
                                 started,
                                 now_ms(),
-                                &self.directory,
+                                &sess_dir,
                             )
                         }
                         Err(message) => tool_error_part(&call.id, &call.name, input, "tool.execution", &message, started, now_ms(), true),
@@ -7683,7 +7876,7 @@ impl Engine {
                                 Some(metadata),
                                 started,
                                 now_ms(),
-                                &self.directory,
+                                &sess_dir,
                             )
                         }
                         QuestionToolOutcome::Failure(message) => {
@@ -7730,7 +7923,7 @@ impl Engine {
                             true,
                         )
                     } else {
-                        let directory = self.directory.clone();
+                        let directory = sess_dir.clone();
                         let lookup = skill_id.clone();
                         let loaded = tokio::task::spawn_blocking(move || tools::load_skill_tool_output_blocking(&directory, &lookup)).await;
                         match loaded {
@@ -7744,7 +7937,7 @@ impl Engine {
                                     Some(serde_json::json!({"name": skill.name, "directory": skill.directory})),
                                     started,
                                     now_ms(),
-                                    &self.directory,
+                                    &sess_dir,
                                 )
                             }
                             _ => tool_error_part(
@@ -7763,11 +7956,11 @@ impl Engine {
                     match self.codemode_structured_output_result(session_id, &call.input) {
                         Ok(text) => {
                             successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), text.clone()));
-                            completed_tool_part_with_metadata(&call.id, &call.name, input, &text, None, started, now_ms(), &self.directory)
+                            completed_tool_part_with_metadata(&call.id, &call.name, input, &text, None, started, now_ms(), &sess_dir)
                         }
                         Err(message) => tool_error_part(&call.id, &call.name, input, "tool.execution", &message, started, now_ms(), true),
                     }
-                } else if call.name == "todowrite" && crate::config::feature_flag_enabled(&self.directory, "todo") {
+                } else if call.name == "todowrite" && crate::config::feature_flag_enabled(&sess_dir, "todo") {
                     match parse_todo_input(&call.input) {
                         Ok(todos) => {
                             let text = summarize_todos(&todos);
@@ -7781,16 +7974,16 @@ impl Engine {
                                 Some(metadata),
                                 started,
                                 now_ms(),
-                                &self.directory,
+                                &sess_dir,
                             )
                         }
                         Err(message) => tool_error_part(&call.id, &call.name, input, "tool.execution", &message, started, now_ms(), true),
                     }
-                } else if call.name == "cancel" && crate::config::feature_flag_enabled(&self.directory, "full_codemode") {
+                } else if call.name == "cancel" && crate::config::feature_flag_enabled(&sess_dir, "full_codemode") {
                     match self.run_cancel_tool(session_id, &call.input).await {
                         Ok(text) if !lock_unpoisoned(&self.cancelled).contains(session_id) => {
                             successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), text.clone()));
-                            completed_tool_part_with_metadata(&call.id, &call.name, input, &text, None, started, now_ms(), &self.directory)
+                            completed_tool_part_with_metadata(&call.id, &call.name, input, &text, None, started, now_ms(), &sess_dir)
                         }
                         Ok(_) => {
                             cancelled_during_tools = true;
@@ -7844,7 +8037,7 @@ impl Engine {
                                     Some(outcome.metadata()),
                                     started,
                                     now_ms(),
-                                    &self.directory,
+                                    &sess_dir,
                                 )
                             }
                             Err(message) => {
@@ -7871,10 +8064,10 @@ impl Engine {
                         metadata,
                         started,
                         now_ms(),
-                        &self.directory,
+                        &sess_dir,
                     )
                 };
-                truncate_tool_error_part(&mut part, &self.directory);
+                truncate_tool_error_part(&mut part, &sess_dir);
                 if part["state"]["status"].as_str() == Some("error") {
                     let error = part["state"]["error"].clone();
                     let mut data = serde_json::json!({
@@ -8801,7 +8994,7 @@ fn ordered_tool_calls(calls: &mut HashMap<usize, (String, String, String)>) -> V
 /// `stop` / `length` / `tool-calls` / `content-filter` / `error` / `unknown`.
 fn canonical_finish_reason(raw: Option<&str>, has_tool_calls: bool) -> String {
     let canonical = match raw.map(str::to_ascii_lowercase).as_deref() {
-        Some("stop" | "end") => {
+        Some("stop" | "end" | "completed") => {
             if has_tool_calls {
                 "tool-calls"
             } else {
@@ -9395,7 +9588,7 @@ fn base64url_encode(data: &[u8]) -> String {
 
 /// Strict-ish base64url decode: optional trailing `=` padding is accepted,
 /// any other non-alphabet byte (or a lone trailing char) is rejected.
-fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64url_decode(input: &str) -> Option<Vec<u8>> {
     let trimmed = input.trim_end_matches('=');
     if trimmed.is_empty() || trimmed.len() % 4 == 1 {
         return None;
@@ -10273,7 +10466,8 @@ fn parent_model_ref(engine: &Engine, parent: &Value) -> Value {
         }
         return inherited;
     }
-    let (provider, model) = engine.default_model();
+    let directory = session_location_directory(parent).unwrap_or_else(|| engine.directory.clone());
+    let (provider, model) = engine.default_model_for(&directory);
     serde_json::json!({"providerID": provider, "id": model})
 }
 
@@ -10348,7 +10542,8 @@ fn execute_subagent_tool(engine: &Engine, session_id: &str, input: &Value) -> Re
     let parent = engine
         .find_info(session_id)
         .ok_or_else(|| format!("Parent session not found: {session_id}"))?;
-    let limit = configured_subagent_depth(&engine.directory);
+    let parent_directory = session_location_directory(&parent).unwrap_or_else(|| engine.directory.clone());
+    let limit = configured_subagent_depth(&parent_directory);
     let mut current = parent.clone();
     for _ in 0..limit {
         let Some(parent_id) = current.get("parentID").and_then(Value::as_str) else {
@@ -10364,7 +10559,7 @@ fn execute_subagent_tool(engine: &Engine, session_id: &str, input: &Value) -> Re
             "Subagent depth limit reached ({limit}). Increase \"experimental.subagent_depth\" to allow nested subagents."
         ));
     }
-    let agents = crate::config::discover_agents_shared(&engine.directory);
+    let agents = crate::config::discover_agents_shared(&parent_directory);
     let agent = agents
         .iter()
         .find(|agent| agent.get("id").and_then(Value::as_str) == Some(parsed.agent.as_str()))
@@ -10619,7 +10814,7 @@ enum PermissionWaitOutcome {
 /// unset/invalid/`0` means no timeout (upstream behavior). A positive
 /// value makes a no-reply ask settle as the unattended denial.
 fn permission_timeout_from_env() -> Option<Duration> {
-    std::env::var("OPENCODE_RUST_PERMISSION_TIMEOUT_MS")
+    crate::types::env_var_compat("OPENCODE_RUST_PERMISSION_TIMEOUT_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|ms| *ms > 0)
@@ -10681,7 +10876,7 @@ fn prompt_agent_permission_rules(directory: &str, agent: &str) -> Vec<crate::per
 }
 
 fn max_steps_from_env() -> usize {
-    std::env::var("OPENCODE_RUST_MAX_STEPS")
+    crate::types::env_var_compat("OPENCODE_RUST_MAX_STEPS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(50)
@@ -10867,19 +11062,32 @@ impl Engine {
             .or_else(|| self.db.next_message_seq(id).ok())
             .unwrap_or(1);
         self.truncate_messages_from(id, &durable, boundary)?;
-        if let Err(e) = self.db.delete_inbox_from_seq(id, boundary_seq) {
-            tracing::error!("failed to delete inbox items from seq {boundary_seq} for session {id}: {e}");
-        }
-        crate::codemode::repl_release_from(&self.db, id, boundary_seq);
-        {
+        let dropped_inbox_ids: Vec<String> = {
             let mut inbox = lock_unpoisoned(&self.inbox);
+            let mut dropped = Vec::new();
             if let Some(items) = inbox.get_mut(id) {
+                dropped = items
+                    .iter()
+                    .filter(|item| item.enqueued_seq >= boundary_seq)
+                    .map(|item| item.id.clone())
+                    .collect();
                 items.retain(|item| item.enqueued_seq < boundary_seq);
                 if items.is_empty() {
                     inbox.remove(id);
                 }
             }
+            dropped
+        };
+        if let Err(e) = self.db.delete_inbox_from_seq(id, boundary_seq) {
+            tracing::error!("failed to delete inbox items from seq {boundary_seq} for session {id}: {e}");
         }
+        if !dropped_inbox_ids.is_empty() {
+            let refs: Vec<&str> = dropped_inbox_ids.iter().map(String::as_str).collect();
+            if let Err(e) = self.db.release_refs_for_messages(id, &refs) {
+                tracing::error!("failed to release blob refs of dropped inbox items for session {id}: {e}");
+            }
+        }
+        crate::codemode::repl_release_from(&self.db, id, boundary_seq);
         if let Some(state) = lock_unpoisoned(&self.sessions).get_mut(id) {
             state.messages = durable[..boundary].to_vec();
             state.chat_cache.clear();
@@ -11434,16 +11642,16 @@ impl Engine {
             let page_len = batch.len();
             let last_seq = batch.last().and_then(|e| e.get("seq").and_then(|v| v.as_i64()));
             for event in &batch {
-                    out.push(serde_json::json!({
-                        "seq": event.get("logSeq").cloned().or_else(|| event.get("seq").cloned()).unwrap_or(Value::Null),
-                        "type": event.get("type").cloned().unwrap_or(Value::Null),
-                        "data": event.get("data").cloned().unwrap_or(Value::Null),
-                        "time": event.get("time").cloned().unwrap_or_else(|| serde_json::json!({"created": 0})),
-                    }));
-                    if out.len() >= limit {
-                        break;
-                    }
+                out.push(serde_json::json!({
+                    "seq": event.get("logSeq").cloned().or_else(|| event.get("seq").cloned()).unwrap_or(Value::Null),
+                    "type": event.get("type").cloned().unwrap_or(Value::Null),
+                    "data": event.get("data").cloned().unwrap_or(Value::Null),
+                    "time": event.get("time").cloned().unwrap_or_else(|| serde_json::json!({"created": 0})),
+                }));
+                if out.len() >= limit {
+                    break;
                 }
+            }
             if out.len() >= limit {
                 break;
             }
@@ -11619,6 +11827,7 @@ impl Engine {
         low_variant: bool,
     ) -> Result<(Value, ModelInfo), crate::codemode_agents::AgentCallError> {
         use crate::codemode_agents::AgentCallError;
+        let session_dir = self.session_directory(session_id);
         let mut reference = if let Some(raw) = explicit.filter(|raw| !raw.trim().is_empty()) {
             parse_subagent_model_ref(self, raw).map_err(AgentCallError::plain)?
         } else if let Some(agent_model) = agent_model.filter(|value| !value.is_null()) {
@@ -11627,7 +11836,7 @@ impl Engine {
                 .unwrap_or_else(|| {
                     let parent = self.find_info(session_id);
                     valid_model_ref(parent.as_ref().and_then(|info| info.get("model"))).unwrap_or_else(|| {
-                        let (provider, model) = self.default_model();
+                        let (provider, model) = self.default_model_for(&session_dir);
                         serde_json::json!({"providerID": provider, "id": model})
                     })
                 })
@@ -11636,7 +11845,7 @@ impl Engine {
                 .find_info(session_id)
                 .ok_or_else(|| AgentCallError::plain(format!("Session not found: {session_id}")))?;
             valid_model_ref(parent.get("model")).unwrap_or_else(|| {
-                let (provider, model) = self.default_model();
+                let (provider, model) = self.default_model_for(&session_dir);
                 serde_json::json!({"providerID": provider, "id": model})
             })
         };
@@ -11892,7 +12101,8 @@ impl Engine {
         let parent = self
             .find_info(session_id)
             .ok_or_else(|| AgentCallError::plain(format!("Session not found: {session_id}")))?;
-        let depth_limit = configured_subagent_depth(&self.directory);
+        let sess_dir = self.session_directory(session_id);
+        let depth_limit = configured_subagent_depth(&sess_dir);
         let mut current = parent.clone();
         for _ in 0..depth_limit {
             let Some(parent_id) = current.get("parentID").and_then(Value::as_str) else {
@@ -11908,7 +12118,7 @@ impl Engine {
                 "agent() cannot start agents this deep (limit {depth_limit}). Increase \"experimental.subagent_depth\" to allow nested agents."
             )));
         }
-        let agents = crate::config::discover_agents(&self.directory);
+        let agents = crate::config::discover_agents(&sess_dir);
         let agent = agents
             .iter()
             .find(|entry| entry.get("id").and_then(Value::as_str) == Some(agent_name.as_str()))
@@ -12069,7 +12279,8 @@ impl Engine {
         let parent = self
             .find_info(session_id)
             .ok_or_else(|| AgentCallError::plain(format!("Session not found: {session_id}")))?;
-        let depth_limit = configured_subagent_depth(&self.directory);
+        let sess_dir = self.session_directory(session_id);
+        let depth_limit = configured_subagent_depth(&sess_dir);
         let mut current = parent.clone();
         for _ in 0..depth_limit {
             let Some(parent_id) = current.get("parentID").and_then(Value::as_str) else {
@@ -12085,7 +12296,7 @@ impl Engine {
                 "agent() cannot start agents this deep (limit {depth_limit}). Increase \"experimental.subagent_depth\" to allow nested agents."
             )));
         }
-        let agents = crate::config::discover_agents(&self.directory);
+        let agents = crate::config::discover_agents(&sess_dir);
         let agent = agents
             .iter()
             .find(|entry| entry.get("id").and_then(Value::as_str) == Some(agent_name.as_str()))
@@ -12126,13 +12337,10 @@ impl Engine {
         &self,
         engine_arc: &std::sync::Arc<Engine>,
         payload: &Value,
+        parent_session_id: &str,
     ) -> Result<Value, crate::codemode_agents::AgentCallError> {
         use crate::codemode_agents::{AgentCallError, normalize_output_schema};
-        let child_id = payload
-            .get("sessionID")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AgentCallError::plain("Worker session is missing."))?
-            .to_string();
+        let child_id = self.codemode_worker_child_id(payload, parent_session_id)?;
         let message = payload
             .get("message")
             .and_then(Value::as_str)
@@ -12149,6 +12357,7 @@ impl Engine {
         if marker.and_then(|marker| marker.get("closed")).and_then(Value::as_bool) == Some(true) {
             return Err(AgentCallError::plain(format!("Worker {child_id} is closed.")));
         }
+        // `find_info` check above is repeated by the helper for other worker ops.
         let schema = match payload.get("schema").filter(|value| !value.is_null()) {
             Some(schema) => {
                 let normalized =
@@ -12225,18 +12434,37 @@ impl Engine {
         outcome
     }
 
-    pub(crate) fn codemode_worker_jobs(&self, payload: &Value) -> Value {
-        let Some(child_id) = payload.get("sessionID").and_then(Value::as_str) else {
-            return serde_json::json!([]);
-        };
+    fn codemode_worker_child_id(&self, payload: &Value, parent_session_id: &str) -> Result<String, crate::codemode_agents::AgentCallError> {
+        use crate::codemode_agents::AgentCallError;
+        let child_id = payload
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| AgentCallError::plain("Worker session is missing."))?
+            .to_string();
+        let info = self
+            .find_info(&child_id)
+            .ok_or_else(|| AgentCallError::plain(format!("Worker {child_id} was not found.")))?;
+        if info.get("parentID").and_then(Value::as_str) != Some(parent_session_id) || info.pointer("/metadata/codemodeAgent").is_none() {
+            return Err(AgentCallError::plain(format!("Worker {child_id} was not found.")));
+        }
+        Ok(child_id)
+    }
+
+    pub(crate) fn codemode_worker_jobs(
+        &self,
+        payload: &Value,
+        parent_session_id: &str,
+    ) -> Result<Value, crate::codemode_agents::AgentCallError> {
+        let child_id = self.codemode_worker_child_id(payload, parent_session_id)?;
         let Some(store) = self.jobs_store() else {
-            return serde_json::json!([]);
+            return Ok(serde_json::json!([]));
         };
         let parent_of = |_: &str| None;
         let items: Vec<Value> = store
             .list(
                 &crate::job::JobFilter {
-                    session_id: Some(child_id.to_string()),
+                    session_id: Some(child_id),
                     kind: None,
                     status: Some(crate::job::JobStatus::Running),
                     descendants: false,
@@ -12263,14 +12491,17 @@ impl Engine {
                 _ => None,
             })
             .collect();
-        Value::Array(items)
+        Ok(Value::Array(items))
     }
 
-    pub(crate) async fn codemode_worker_stop(&self, payload: &Value) -> Result<Value, crate::codemode_agents::AgentCallError> {
+    pub(crate) async fn codemode_worker_stop(
+        &self,
+        payload: &Value,
+        parent_session_id: &str,
+    ) -> Result<Value, crate::codemode_agents::AgentCallError> {
         use crate::codemode_agents::AgentCallError;
-        let Some(child_id) = payload.get("sessionID").and_then(Value::as_str) else {
-            return Err(AgentCallError::plain("Worker session is missing."));
-        };
+        let child_id = self.codemode_worker_child_id(payload, parent_session_id)?;
+        let child_id = child_id.as_str();
         let pending: Vec<String> = self
             .list_inbox(child_id)
             .iter()
@@ -12295,12 +12526,12 @@ impl Engine {
         Ok(Value::Null)
     }
 
-    pub(crate) async fn codemode_worker_close(&self, payload: &Value) -> Result<Value, crate::codemode_agents::AgentCallError> {
-        use crate::codemode_agents::AgentCallError;
-        let Some(child_id) = payload.get("sessionID").and_then(Value::as_str) else {
-            return Err(AgentCallError::plain("Worker session is missing."));
-        };
-        let child_id = child_id.to_string();
+    pub(crate) async fn codemode_worker_close(
+        &self,
+        payload: &Value,
+        parent_session_id: &str,
+    ) -> Result<Value, crate::codemode_agents::AgentCallError> {
+        let child_id = self.codemode_worker_child_id(payload, parent_session_id)?;
         self.codemode_set_worker_marker(&child_id, "worker", None, Some(true)).await;
         if let Some(mut info) = self.find_info(&child_id) {
             let mut metadata = info.get("metadata").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -12375,8 +12606,12 @@ impl Engine {
         metadata: Value,
     ) -> Result<(), String> {
         let session_info = self.find_info(session_id);
+        let directory = session_info
+            .as_ref()
+            .and_then(session_location_directory)
+            .unwrap_or_else(|| self.directory.clone());
         let base_rules = {
-            let mut rules = prompt_agent_permission_rules(&self.directory, agent);
+            let mut rules = prompt_agent_permission_rules(&directory, agent);
             if let Some(info) = &session_info {
                 rules.extend(crate::permission_policy::parse_ruleset(info.get("permissions")));
             }
@@ -12389,7 +12624,7 @@ impl Engine {
             resources,
             save,
         };
-        let decision = tools::decide_tool_policy(&self.directory, &request);
+        let decision = tools::decide_tool_policy(&directory, &request);
         if let tools::ToolPolicyDecision::Deny { message, .. } = &decision {
             return Err(message.clone());
         }
@@ -12421,7 +12656,7 @@ impl Engine {
         });
         let mut effective_effect = initial_effect.clone();
         let mut hook_message: Option<String> = None;
-        match crate::plugin_host::trigger_hook_async(&self.directory, "permission", "evaluate", &hook_event).await {
+        match crate::plugin_host::trigger_hook_async(&directory, "permission", "evaluate", &hook_event).await {
             Ok(updated) => {
                 if let Some(effect) = updated.get("effect").and_then(Value::as_str)
                     && matches!(effect, "allow" | "ask" | "deny")
@@ -12684,12 +12919,12 @@ impl Engine {
         tool_path: &str,
         raw_input: &Value,
     ) -> Result<Value, String> {
-        let cwd = PathBuf::from(&self.directory);
         let session_info = self.find_info(session_id);
         let sess_dir = session_info
             .as_ref()
             .and_then(session_location_directory)
             .unwrap_or_else(|| self.directory.clone());
+        let cwd = PathBuf::from(&sess_dir);
         let raw_path = tool_path.trim();
         let candidates: Vec<String> = {
             let mut list = vec![raw_path.to_string(), raw_path.replace('.', "_")];
@@ -12698,7 +12933,7 @@ impl Engine {
         };
         let builtin_names: HashSet<String> = tools::tool_defs().into_iter().map(|def| def.name).collect();
         let content_mcp = candidates.iter().find(|name| is_mcp_content_tool(name)).cloned();
-        let mcp_tools = mcp_tool_routes_for_step(&self.directory);
+        let mcp_tools = mcp_tool_routes_for_step(&sess_dir);
         let mcp_route = mcp_tools
             .iter()
             .find(|(route, _)| candidates.iter().any(|name| name == &route.mapped_name))
@@ -12738,7 +12973,7 @@ impl Engine {
             _ => return Err(format!("Invalid tool input for {resolved}: expected an object")),
         };
         let base_rules = {
-            let mut rules = prompt_agent_permission_rules(&self.directory, agent);
+            let mut rules = prompt_agent_permission_rules(&sess_dir, agent);
             if let Some(info) = &session_info {
                 rules.extend(crate::permission_policy::parse_ruleset(info.get("permissions")));
             }
@@ -12759,14 +12994,14 @@ impl Engine {
                 resources: vec!["*".to_string()],
                 save: vec!["*".to_string()],
             }]
-        } else if tools::is_machine_tool(&resolved) && crate::routes_misc::machines_enabled(&self.directory) {
+        } else if tools::is_machine_tool(&resolved) && crate::routes_misc::machines_enabled(&sess_dir) {
             tools::machine_tool_permission_requests(&resolved, &input, &cwd)
         } else {
             tools::shell_tool_permission_requests(&resolved, &input, &cwd, &base_policy)?
         };
         let nested_call_id = gen_id("call");
         for request in &requests {
-            let decision = tools::decide_tool_policy(&self.directory, request);
+            let decision = tools::decide_tool_policy(&sess_dir, request);
             if let tools::ToolPolicyDecision::Deny { message, .. } = &decision {
                 return Err(message.clone());
             }
@@ -12883,15 +13118,15 @@ impl Engine {
         let mut result_metadata: Option<Value> = None;
         let mut files: Vec<Value> = Vec::new();
         let value = if let Some(name) = content_mcp {
-            let text = execute_mcp_content_tool(&self.directory, &name, &input).await?;
+            let text = execute_mcp_content_tool(&sess_dir, &name, &input).await?;
             Value::String(text)
         } else if let Some(route) = mcp_route {
             let result = match route.source {
                 McpToolSource::Attached => {
-                    crate::pty_ws::client_mcp_call_tool(&self.directory, &route.server, &route.tool, Some(&input), Some(session_id)).await
+                    crate::pty_ws::client_mcp_call_tool(&sess_dir, &route.server, &route.tool, Some(&input), Some(session_id)).await
                 }
                 McpToolSource::Local => {
-                    let directory = self.directory.clone();
+                    let directory = sess_dir.clone();
                     let server = route.server.clone();
                     let tool = route.tool.clone();
                     let arguments = input.clone();
@@ -12908,7 +13143,7 @@ impl Engine {
                 return Err(text);
             }
             Value::String(text)
-        } else if (tools::is_automation_tool(&resolved) && crate::routes_misc::automations_enabled(&self.directory))
+        } else if (tools::is_automation_tool(&resolved) && crate::routes_misc::automations_enabled(&sess_dir))
             || tools::is_mcp_events_tool(&resolved)
         {
             let invocation = crate::routes_misc::AutomationInvocation {
@@ -12917,7 +13152,7 @@ impl Engine {
                 message_id: message_id.to_string(),
                 tool_call_id: nested_call_id.clone(),
             };
-            let text = execute_automation_or_events_tool(self, &self.directory, &resolved, &input, invocation).await?;
+            let text = execute_automation_or_events_tool(self, &sess_dir, &resolved, &input, invocation).await?;
             Value::String(text)
         } else if let Some(plugin_tool) = &plugin_tool {
             let plugin_ctx = json!({
@@ -12927,14 +13162,14 @@ impl Engine {
                 "id": nested_call_id,
                 "codemode": true,
             });
-            match crate::plugin_host::call_plugin_tool_async(&self.directory, &plugin_tool.id, &input, &plugin_ctx).await {
+            match crate::plugin_host::call_plugin_tool_async(&sess_dir, &plugin_tool.id, &input, &plugin_ctx).await {
                 crate::plugin_host::PluginToolOutcome::Ok { text, .. } => Value::String(text),
                 crate::plugin_host::PluginToolOutcome::Error { message, metadata } => {
                     let _ = metadata;
                     return Err(message);
                 }
             }
-        } else if tools::is_machine_tool(&resolved) && crate::routes_misc::machines_enabled(&self.directory) {
+        } else if tools::is_machine_tool(&resolved) && crate::routes_misc::machines_enabled(&sess_dir) {
             Value::String(tools::execute_machine_tool(&resolved, &input, &cwd).await?)
         } else if resolved == "subagent" {
             let (text, metadata) = execute_subagent_tool(self, session_id, &input)?;
@@ -12950,7 +13185,7 @@ impl Engine {
                 Err(message) => return Err(message),
             }
         } else if resolved == "websearch" {
-            let (text, metadata) = execute_websearch_for_model(&self.directory, &input).await?;
+            let (text, metadata) = execute_websearch_for_model(&sess_dir, &input).await?;
             result_metadata = Some(metadata);
             Value::String(text)
         } else if resolved == "question" {
@@ -12968,7 +13203,7 @@ impl Engine {
             if skill_id.is_empty() {
                 return Err("Unable to load skill ".to_string());
             }
-            let directory = self.directory.clone();
+            let directory = sess_dir.clone();
             let lookup = skill_id.clone();
             let loaded = tokio::task::spawn_blocking(move || tools::load_skill_tool_output_blocking(&directory, &lookup)).await;
             match loaded {
@@ -12978,14 +13213,13 @@ impl Engine {
                 }
                 _ => return Err(format!("Unable to load skill {skill_id}")),
             }
-        } else if resolved == "todowrite" && crate::config::feature_flag_enabled(&self.directory, "todo") {
+        } else if resolved == "todowrite" && crate::config::feature_flag_enabled(&sess_dir, "todo") {
             let todos = parse_todo_input(&input)?;
             let text = summarize_todos(&todos);
             result_metadata = Some(json!({"todos": todos}));
             Value::String(text)
         } else {
-            let (tool_name, args, directory, display_dir) =
-                (resolved.clone(), input.clone(), self.directory.clone(), self.directory.clone());
+            let (tool_name, args, directory, display_dir) = (resolved.clone(), input.clone(), sess_dir.clone(), sess_dir.clone());
             let started = std::time::Instant::now();
             let (text, metadata, rich_content) =
                 tokio::task::spawn_blocking(move || tools::execute_with_content_codemode(&tool_name, &args, Path::new(&directory)))
@@ -13056,8 +13290,25 @@ impl Engine {
         Ok(response)
     }
 
+    /// Whether a prompt loop is currently in flight for `id`. A pending
+    /// cancellation request does not make the session idle until the active
+    /// run actually unwinds and clears the running marker.
     pub fn is_running(&self, id: &str) -> bool {
-        lock_unpoisoned(&self.running).contains(id) && !lock_unpoisoned(&self.cancelled).contains(id)
+        lock_unpoisoned(&self.running).contains(id)
+    }
+
+    async fn acquire_run_lock(&self, id: &str) -> RunLockGuard<'_> {
+        let lock = {
+            let mut map = lock_unpoisoned(&self.run_locks);
+            Arc::clone(map.entry(id.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))))
+        };
+        let guard = Arc::clone(&lock).lock_owned().await;
+        RunLockGuard {
+            engine: self,
+            id: id.to_string(),
+            lock,
+            guard: Some(guard),
+        }
     }
 
     fn finish_running(&self, id: &str) {
@@ -13066,13 +13317,26 @@ impl Engine {
     }
 
     pub fn mark_cancelled(&self, id: &str) {
+        let mut generations = lock_unpoisoned(&self.cancelled_gen);
+        let generation = generations.entry(id.to_string()).or_insert(0);
+        *generation = generation.saturating_add(1);
+        drop(generations);
         lock_unpoisoned(&self.cancelled).insert(id.to_string());
         self.running_changed.notify_waiters();
+    }
+
+    fn cancellation_generation(&self, id: &str) -> u64 {
+        lock_unpoisoned(&self.cancelled_gen).get(id).copied().unwrap_or(0)
     }
 
     fn clear_cancelled(&self, id: &str) {
         lock_unpoisoned(&self.cancelled).remove(id);
         self.running_changed.notify_waiters();
+    }
+
+    /// Whether a run gate (active or waiting waiter) exists for `id`.
+    pub(crate) fn run_gate_active(&self, id: &str) -> bool {
+        lock_unpoisoned(&self.run_locks).contains_key(id)
     }
 
     /// Wait until `is_running(id)` is false without periodic polling.

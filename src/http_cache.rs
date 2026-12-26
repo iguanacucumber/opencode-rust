@@ -389,29 +389,47 @@ pub async fn cache_compression_middleware(req: Request, next: Next) -> Response 
             .is_some_and(compressible_content_type)
         && accepts_explicit_gzip(accept_encoding.as_ref().and_then(|v| v.to_str().ok()));
     if can_compress {
-        let body = std::mem::replace(resp.body_mut(), Body::empty());
-        match axum::body::to_bytes(body, usize::MAX).await {
-            Ok(bytes) if !bytes.is_empty() => {
-                if let Some(compressed) = gzip_bytes(&bytes) {
-                    let len = compressed.len();
-                    *resp.body_mut() = Body::from(compressed);
-                    resp.headers_mut()
-                        .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-                    if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
-                        resp.headers_mut().insert(header::CONTENT_LENGTH, v);
+        const MAX_BUFFERED_COMPRESS_BYTES: usize = 8 * 1024 * 1024;
+        let content_length = resp
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<usize>().ok());
+        let size_hint = resp.body().size_hint();
+        let known_too_large = content_length.is_some_and(|len| len > MAX_BUFFERED_COMPRESS_BYTES)
+            || size_hint.exact().is_some_and(|len| len > MAX_BUFFERED_COMPRESS_BYTES as u64);
+        if !known_too_large {
+            let body = std::mem::replace(resp.body_mut(), Body::empty());
+            match axum::body::to_bytes(body, MAX_BUFFERED_COMPRESS_BYTES).await {
+                Ok(bytes) if !bytes.is_empty() => {
+                    if let Some(compressed) = gzip_bytes(&bytes) {
+                        let len = compressed.len();
+                        *resp.body_mut() = Body::from(compressed);
+                        resp.headers_mut()
+                            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+                        if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+                            resp.headers_mut().insert(header::CONTENT_LENGTH, v);
+                        }
+                        set_vary(resp.headers_mut(), &["Accept-Encoding"]);
+                    } else {
+                        *resp.body_mut() = Body::from(bytes);
                     }
-                    set_vary(resp.headers_mut(), &["Accept-Encoding"]);
-                } else {
-                    *resp.body_mut() = Body::from(bytes);
                 }
-            }
-            Ok(bytes) => *resp.body_mut() = Body::from(bytes),
-            Err(_) => {
-                resp.headers_mut().remove(header::CONTENT_LENGTH);
+                Ok(bytes) => *resp.body_mut() = Body::from(bytes),
+                Err(_) => {
+                    resp.headers_mut().remove(header::CONTENT_LENGTH);
+                }
             }
         }
     }
-    if is_head && resp.status() != StatusCode::NOT_MODIFIED {
+    if is_head && cacheable && resp.status() != StatusCode::NOT_MODIFIED {
+        if raw_origin_form
+            && !resp.headers().contains_key(header::CONTENT_LENGTH)
+            && let Some(len) = resp.body().size_hint().exact()
+            && let Ok(value) = HeaderValue::from_str(&len.to_string())
+        {
+            resp.headers_mut().insert(header::CONTENT_LENGTH, value);
+        }
         *resp.body_mut() = Body::empty();
     }
     resp

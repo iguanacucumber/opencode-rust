@@ -653,7 +653,7 @@ impl HostBridge {
 
 const JS_PRELUDE: &str = r##"
 "use strict";
-const __config = __CONFIG__;
+const __config = Object.freeze(__CONFIG__);
 const __logs = [];
 const __warnings = [];
 globalThis.__opencode_logs = __logs;
@@ -1157,7 +1157,7 @@ const __Bun = {
   },
 };
 __Bun.writeSync = null;
-globalThis.Bun = __Bun;
+if (__config.full) globalThis.Bun = __Bun;
 globalThis.require = function(name) {
   if (name === "path" || name === "node:path" || name === "path/posix") return __posix;
   if (name === "path/win32") return __win32;
@@ -2985,6 +2985,7 @@ async fn run_codemode_program(
                     &call_id,
                     &directory,
                     full,
+                    agents_flag,
                     kind,
                     payload,
                     &mut records,
@@ -3039,11 +3040,12 @@ type SharedOutcome = std::sync::Arc<tokio::sync::Mutex<Option<ExecuteOutcome>>>;
 /// Build the reported text for a settled Code Mode job: bound the text once
 /// with `ToolOutput.truncate`, save file attachments to the tool-output
 /// directory and append their paths (upstream `CodeModeJob.finish`).
-fn format_job_output(engine: &Engine, outcome: &ExecuteOutcome) -> String {
+fn format_job_output(engine: &Engine, session_id: &str, outcome: &ExecuteOutcome) -> String {
+    let directory = engine.session_directory(session_id);
     let mut body = if outcome.output_text.is_empty() {
         String::new()
     } else {
-        crate::tool_output::truncate(&outcome.output_text, &engine.directory).text
+        crate::tool_output::truncate(&outcome.output_text, &directory).text
     };
     let mut paths: Vec<String> = Vec::new();
     for part in &outcome.content {
@@ -3096,7 +3098,7 @@ async fn deliver_codemode_job(
     } else {
         match result {
             Some(outcome) if outcome.error => {
-                let body = format_job_output(&engine, &outcome);
+                let body = format_job_output(&engine, &session_id, &outcome);
                 (
                     crate::job::JobStatus::Error,
                     "error",
@@ -3104,7 +3106,7 @@ async fn deliver_codemode_job(
                 )
             }
             Some(outcome) => {
-                let body = format_job_output(&engine, &outcome);
+                let body = format_job_output(&engine, &session_id, &outcome);
                 (
                     crate::job::JobStatus::Completed,
                     "completed",
@@ -3176,7 +3178,7 @@ pub(crate) async fn execute(
     call_id: &str,
     input: &Value,
 ) -> Result<ExecuteOutcome, String> {
-    let directory = engine.directory.clone();
+    let directory = engine.session_directory(session_id);
     let full = crate::config::feature_flag_enabled(&directory, "full_codemode");
     let agents_flag = crate::config::feature_flag_enabled(&directory, "codemode_agents");
     if full && crate::routes_misc::handoff_active() {
@@ -3417,12 +3419,29 @@ async fn handle_host_request(
     call_id: &str,
     directory: &str,
     full: bool,
+    agents: bool,
     kind: String,
     payload: Value,
     records: &mut Vec<NestedRecord>,
     shown_chars: &mut usize,
     output_files: &mut Vec<Value>,
 ) -> Value {
+    if !full
+        && matches!(
+            kind.as_str(),
+            "fs_stat" | "fs_read_text" | "fs_read_b64" | "fs_write" | "fs_delete" | "glob"
+        )
+    {
+        return json!({"ok": false, "error": "Filesystem access requires full_codemode."});
+    }
+    if !agents
+        && matches!(
+            kind.as_str(),
+            "llm" | "agent_run" | "worker_start" | "worker_ask" | "worker_jobs" | "worker_stop" | "worker_close"
+        )
+    {
+        return json!({"ok": false, "error": "Code Mode agents are not enabled."});
+    }
     match kind.as_str() {
         "tool" => {
             let raw_tool = payload.get("tool").and_then(Value::as_str).unwrap_or("").to_string();
@@ -3688,7 +3707,11 @@ async fn handle_host_request(
                             .map(|value| (name.as_str().to_string(), Value::String(value.to_string())))
                     })
                     .collect();
-                let bytes = response.bytes().await.unwrap_or_default().to_vec();
+                const MAX_CODEMODE_FETCH_BYTES: usize = 16 * 1024 * 1024;
+                let bytes = match crate::upload::read_response_bounded(response, MAX_CODEMODE_FETCH_BYTES).await {
+                    Ok(bytes) => bytes,
+                    Err(error) => return json!({"ok": false, "error": error}),
+                };
                 let body_text = crate::simd::lossy_utf8_owned(&bytes);
                 let body_b64 = crate::pty_ws::base64_encode(&bytes);
                 return json!({
@@ -3719,22 +3742,43 @@ async fn handle_host_request(
             Ok(value) => json!({"ok": true, "value": value}),
             Err(error) => json!({"ok": false, "error": error.message, "limit": error.limit}),
         },
-        "worker_ask" => match engine.codemode_worker_ask(engine, &payload).await {
+        "worker_ask" => match engine.codemode_worker_ask(engine, &payload, session_id).await {
             Ok(value) => json!({"ok": true, "value": value}),
             Err(error) => json!({"ok": false, "error": error.message, "limit": error.limit}),
         },
-        "worker_jobs" => json!({"ok": true, "value": engine.codemode_worker_jobs(&payload)}),
-        "worker_stop" => match engine.codemode_worker_stop(&payload).await {
+        "worker_jobs" => match engine.codemode_worker_jobs(&payload, session_id) {
             Ok(value) => json!({"ok": true, "value": value}),
             Err(error) => json!({"ok": false, "error": error.message, "limit": error.limit}),
         },
-        "worker_close" => match engine.codemode_worker_close(&payload).await {
+        "worker_stop" => match engine.codemode_worker_stop(&payload, session_id).await {
+            Ok(value) => json!({"ok": true, "value": value}),
+            Err(error) => json!({"ok": false, "error": error.message, "limit": error.limit}),
+        },
+        "worker_close" => match engine.codemode_worker_close(&payload, session_id).await {
             Ok(value) => json!({"ok": true, "value": value}),
             Err(error) => json!({"ok": false, "error": error.message, "limit": error.limit}),
         },
         "fs_stat" => {
             let raw_path = payload.get("path").and_then(Value::as_str).unwrap_or("");
-            let path = codemode_resolve_path(directory, raw_path);
+            let (path, resource) = match codemode_confine_path(directory, raw_path) {
+                Ok(value) => value,
+                Err(error) => return json!({"ok": false, "error": error}),
+            };
+            if let Err(error) = codemode_assert_permission(
+                engine,
+                session_id,
+                agent,
+                message_id,
+                call_id,
+                "read",
+                vec![resource.clone()],
+                vec!["*".to_string()],
+                json!({"path": resource}),
+            )
+            .await
+            {
+                return json!({"ok": false, "error": error});
+            }
             match std::fs::metadata(&path) {
                 Ok(meta) => {
                     let mime = match path.extension().and_then(|ext| ext.to_str()) {
@@ -3754,21 +3798,72 @@ async fn handle_host_request(
             }
         }
         "fs_read_text" | "fs_read_b64" => {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            const MAX_CODEMODE_READ_BYTES: u64 = 64 * 1024 * 1024;
             let raw_path = payload.get("path").and_then(Value::as_str).unwrap_or("");
-            let path = codemode_resolve_path(directory, raw_path);
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let offset = payload.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    let length = payload
-                        .get("length")
-                        .and_then(Value::as_u64)
-                        .map(|value| value as usize)
-                        .unwrap_or_else(|| bytes.len().saturating_sub(offset));
-                    let slice = &bytes[offset.min(bytes.len())..(offset + length).min(bytes.len())];
-                    if kind == "fs_read_b64" {
-                        json!({"ok": true, "value": crate::pty_ws::base64_encode(slice)})
+            let (path, resource) = match codemode_confine_path(directory, raw_path) {
+                Ok(value) => value,
+                Err(error) => return json!({"ok": false, "error": error}),
+            };
+            if let Err(error) = codemode_assert_permission(
+                engine,
+                session_id,
+                agent,
+                message_id,
+                call_id,
+                "read",
+                vec![resource.clone()],
+                vec!["*".to_string()],
+                json!({"path": resource}),
+            )
+            .await
+            {
+                return json!({"ok": false, "error": error});
+            }
+            let metadata = match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => metadata,
+                Ok(_) => {
+                    return json!({
+                        "ok": false,
+                        "error": format!("EIO: not a regular file, open '{raw_path}'"),
+                        "code": "EIO"
+                    });
+                }
+                Err(error) => {
+                    let code = if error.kind() == std::io::ErrorKind::NotFound {
+                        "ENOENT"
                     } else {
-                        json!({"ok": true, "value": crate::simd::lossy_utf8_owned(slice)})
+                        "EIO"
+                    };
+                    return json!({"ok": false, "error": format!("{code}: no such file or directory, open '{raw_path}'"), "code": code});
+                }
+            };
+            let total = metadata.len();
+            let offset = payload.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let requested = payload.get("length").and_then(Value::as_u64);
+            let offset = offset.min(total);
+            let remaining = total - offset;
+            let length = requested.unwrap_or(remaining).min(remaining);
+            if length > MAX_CODEMODE_READ_BYTES {
+                return json!({
+                    "ok": false,
+                    "error": format!("read length {length} exceeds the {MAX_CODEMODE_READ_BYTES} byte Code Mode limit"),
+                    "code": "EFBIG"
+                });
+            }
+            let read_result = (|| -> std::io::Result<Vec<u8>> {
+                let mut file = std::fs::File::open(&path)?;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut bytes = Vec::with_capacity(length as usize);
+                file.take(length).read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })();
+            match read_result {
+                Ok(bytes) => {
+                    if kind == "fs_read_b64" {
+                        json!({"ok": true, "value": crate::pty_ws::base64_encode(&bytes)})
+                    } else {
+                        json!({"ok": true, "value": crate::simd::lossy_utf8_owned(&bytes)})
                     }
                 }
                 Err(error) => {
@@ -3783,7 +3878,25 @@ async fn handle_host_request(
         }
         "fs_write" => {
             let raw_path = payload.get("path").and_then(Value::as_str).unwrap_or("");
-            let path = codemode_resolve_path(directory, raw_path);
+            let (path, resource) = match codemode_confine_path(directory, raw_path) {
+                Ok(value) => value,
+                Err(error) => return json!({"ok": false, "error": error}),
+            };
+            if let Err(error) = codemode_assert_permission(
+                engine,
+                session_id,
+                agent,
+                message_id,
+                call_id,
+                "edit",
+                vec![resource.clone()],
+                vec![resource.clone()],
+                json!({"path": resource}),
+            )
+            .await
+            {
+                return json!({"ok": false, "error": error});
+            }
             let create_path = payload.get("createPath").and_then(Value::as_bool).unwrap_or(true);
             if let Some(parent) = path.parent()
                 && !parent.exists()
@@ -3814,7 +3927,25 @@ async fn handle_host_request(
         }
         "fs_delete" => {
             let raw_path = payload.get("path").and_then(Value::as_str).unwrap_or("");
-            let path = codemode_resolve_path(directory, raw_path);
+            let (path, resource) = match codemode_confine_deletable(directory, raw_path) {
+                Ok(value) => value,
+                Err(error) => return json!({"ok": false, "error": error}),
+            };
+            if let Err(error) = codemode_assert_permission(
+                engine,
+                session_id,
+                agent,
+                message_id,
+                call_id,
+                "edit",
+                vec![resource.clone()],
+                vec![resource.clone()],
+                json!({"path": resource}),
+            )
+            .await
+            {
+                return json!({"ok": false, "error": error});
+            }
             match std::fs::remove_file(&path) {
                 Ok(()) => json!({"ok": true, "value": true}),
                 Err(error) => json!({"ok": false, "error": error.to_string()}),
@@ -3823,7 +3954,25 @@ async fn handle_host_request(
         "glob" => {
             let pattern = payload.get("pattern").and_then(Value::as_str).unwrap_or("*");
             let cwd_raw = payload.get("cwd").and_then(Value::as_str).unwrap_or(".");
-            let root = codemode_resolve_path(directory, cwd_raw);
+            let (root, _resource) = match codemode_confine_path(directory, cwd_raw) {
+                Ok(value) => value,
+                Err(error) => return json!({"ok": false, "error": error}),
+            };
+            if let Err(error) = codemode_assert_permission(
+                engine,
+                session_id,
+                agent,
+                message_id,
+                call_id,
+                "glob",
+                vec![pattern.to_string()],
+                vec!["*".to_string()],
+                json!({"pattern": pattern, "cwd": cwd_raw}),
+            )
+            .await
+            {
+                return json!({"ok": false, "error": error});
+            }
             let dot = payload.get("dot").and_then(Value::as_bool).unwrap_or(false);
             let only_files = payload.get("onlyFiles").and_then(Value::as_bool).unwrap_or(true);
             let absolute = payload.get("absolute").and_then(Value::as_bool).unwrap_or(false);
@@ -3839,13 +3988,125 @@ async fn handle_host_request(
     }
 }
 
-fn codemode_resolve_path(directory: &str, raw: &str) -> PathBuf {
-    let path = Path::new(raw);
-    if path.is_absolute() {
-        normalize_path(path)
+/// Canonical workspace root, tolerating a not-yet-created session directory
+/// by canonicalizing its nearest existing ancestor and re-appending the
+/// missing suffix.
+fn codemode_workspace_root(directory: &str) -> Result<PathBuf, String> {
+    let raw = Path::new(directory);
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
     } else {
-        normalize_path(&Path::new(directory).join(path))
+        std::env::current_dir().unwrap_or_default().join(raw)
+    };
+    let lexical = normalize_path(&abs);
+    let mut ancestor = lexical.clone();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&ancestor) {
+            Ok(_) => break,
+            Err(_) => match ancestor.file_name().map(|name| name.to_os_string()) {
+                Some(name) => {
+                    suffix.push(name);
+                    ancestor.pop();
+                }
+                None => return Err(format!("Workspace directory cannot be resolved: {directory}")),
+            },
+        }
     }
+    let mut resolved = ancestor
+        .canonicalize()
+        .map_err(|_| format!("Workspace directory cannot be resolved: {directory}"))?;
+    for part in suffix.iter().rev() {
+        resolved.push(part);
+    }
+    Ok(normalize_path(&resolved))
+}
+
+/// Resolve `raw` under `directory`, rejecting lexical escapes, dangling
+/// symlinks, and symlink escapes outside the workspace root. Returns the
+/// canonical path plus the workspace-relative permission resource.
+fn codemode_confine_path(directory: &str, raw: &str) -> Result<(PathBuf, String), String> {
+    let root = codemode_workspace_root(directory)?;
+    let raw_path = Path::new(raw);
+    let lexical = if raw_path.is_absolute() {
+        normalize_path(raw_path)
+    } else {
+        normalize_path(&root.join(raw_path))
+    };
+    if !lexical.starts_with(&root) {
+        return Err(format!("Path escapes the workspace: {raw}"));
+    }
+    let mut existing = lexical.as_path();
+    let mut tail = Vec::new();
+    while std::fs::symlink_metadata(existing).is_err() {
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        }
+        existing = parent;
+    }
+    let canonical_existing =
+        std::fs::canonicalize(existing).map_err(|_| format!("Path cannot be resolved safely inside the workspace: {raw}"))?;
+    if !canonical_existing.starts_with(&root) {
+        return Err(format!("Path escapes the workspace: {raw}"));
+    }
+    let mut resolved = canonical_existing;
+    for part in tail.iter().rev() {
+        resolved.push(part);
+    }
+    let resource = resolved
+        .strip_prefix(&root)
+        .ok()
+        .filter(|relative| !relative.as_os_str().is_empty())
+        .map(|relative| relative.to_string_lossy().into_owned())
+        .unwrap_or_else(|| raw.to_string());
+    Ok((resolved, resource))
+}
+
+/// Resolve the parent directory safely while keeping the final component
+/// lexical, so deleting a workspace symlink unlinks the link itself rather
+/// than following it to its target.
+fn codemode_confine_deletable(directory: &str, raw: &str) -> Result<(PathBuf, String), String> {
+    let root = codemode_workspace_root(directory)?;
+    let raw_path = Path::new(raw.trim());
+    let Some(name) = raw_path.file_name() else {
+        return Err(format!("Path cannot be deleted: {raw}"));
+    };
+    let parent = raw_path.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let parent_resolved = match parent {
+        Some(parent) => codemode_confine_path(directory, &parent.to_string_lossy())?.0,
+        None => root.clone(),
+    };
+    let target = normalize_path(&parent_resolved.join(name));
+    if !target.starts_with(&root) || target == root {
+        return Err(format!("Path escapes the workspace: {raw}"));
+    }
+    let resource = target
+        .strip_prefix(&root)
+        .ok()
+        .map(|relative| relative.to_string_lossy().into_owned())
+        .filter(|relative| !relative.is_empty())
+        .unwrap_or_else(|| raw.to_string());
+    Ok((target, resource))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn codemode_assert_permission(
+    engine: &std::sync::Arc<Engine>,
+    session_id: &str,
+    agent: &str,
+    message_id: &str,
+    call_id: &str,
+    action: &str,
+    resources: Vec<String>,
+    save: Vec<String>,
+    metadata: Value,
+) -> Result<(), String> {
+    engine
+        .codemode_permission_assert(session_id, agent, message_id, call_id, action, resources, save, metadata)
+        .await
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -4072,5 +4333,41 @@ mod tests {
         assert!(needs_empty_notice(&[checkpoint.clone()]));
         assert!(!needs_empty_notice(&[checkpoint.clone(), notice.clone()]));
         assert!(needs_empty_notice(&[checkpoint, notice, execute]));
+    }
+}
+
+#[cfg(test)]
+mod confine_regression_tests {
+    use super::*;
+
+    #[test]
+    fn confine_path_rejects_escapes_and_returns_relative_resource() {
+        let root = std::env::temp_dir().join(format!(
+            "opencode-rust-codemode-confine-{}-{}",
+            std::process::id(),
+            crate::types::now_ms()
+        ));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/ok.txt"), "ok").unwrap();
+        let root_str = root.display().to_string();
+        let (path, resource) = codemode_confine_path(&root_str, "sub/ok.txt").expect("inside path");
+        assert_eq!(resource, "sub/ok.txt");
+        assert!(path.starts_with(std::fs::canonicalize(&root).unwrap()));
+        assert!(codemode_confine_path(&root_str, "../outside.txt").is_err());
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir().join(format!(
+                "opencode-rust-codemode-outside-{}-{}.txt",
+                std::process::id(),
+                crate::types::now_ms()
+            ));
+            let _ = std::fs::remove_file(&outside);
+            std::os::unix::fs::symlink(&outside, root.join("dangling")).unwrap();
+            assert!(
+                codemode_confine_path(&root_str, "dangling").is_err(),
+                "dangling symlink must not escape workspace"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
