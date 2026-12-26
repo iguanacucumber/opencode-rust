@@ -1,4 +1,4 @@
-# opencode
+# `opencode-rust`
 
 **A fast, single-binary Rust rewrite of the [OpenCode](https://github.com/anomalyco/opencode) server.** Drop-in replacement for the official TypeScript server: same HTTP API, config files, and `OPENCODE_*` settings. No Bun or Node. Not affiliated with Anomaly/OpenCode.
 
@@ -7,7 +7,7 @@
 > **Back up your data first.** Stop the official OpenCode server. Copy your data directory or database before running this server. It can read, migrate, change, or remove the OpenCode session database.
 
 <p align="center">
-  <img src="docs/readme-demo.svg" width="820" alt="Terminal demo: opencode starts in 6.4 ms with 20.9 MiB idle RSS and answers /api/info in 0.07 ms. Benchmark bars compare startup, idle memory, binary size, and long-context work against the official server.">
+  <img src="docs/readme-demo.svg" width="820" alt="Terminal demo: opencode starts in 6.4 ms with 20.9 MiB idle RSS and answers /api/info in 0.07 ms. Benchmark bars compare CPU time, startup speed, idle RSS, and long-context RSS against the official server.">
 </p>
 <p align="center"><i>One command to start. Sub-millisecond responses. Measured against the official TypeScript server v2.6.7.</i></p>
 
@@ -50,10 +50,10 @@ The server starts without provider keys. Set them before calling providers. Comm
 
 ## Highlights
 
-- Drop-in replacement: same `opencode` command, config files, and `OPENCODE_*` settings. Legacy `OPENCODE_RUST_*` names still work.
+- Drop-in replacement: same `opencode` command, config files, and `OPENCODE_*` settings.
 - Single native binary. No Bun or Node runtime.
-- 24× faster startup, 5.4× faster long-context work, and 0.074 ms average `/api/info` latency.
-- 6.8× less idle memory and a 7.6× smaller binary.
+- **24× faster** startup, **5.4× faster** long-context work, and **0.074 ms** average `/api/info` latency.
+- **6.8× less idle memory** and a **7.6× smaller binary**.
 - Providers, SQLite sessions and tools, PTY, MCP, Space sync, Machine links, artifacts, media, automations, and local QuickJS plugins.
 
 ## Benchmarks
@@ -66,16 +66,16 @@ The official binary was `opencode v2.6.7`. Lower is better in every row.
 
 | Metric | Rust server | Official TypeScript server (v2.6.7) |
 |---|---:|---:|
-| Cold startup to first `/api/info` 200 | 6.4 ms | 153.6 ms |
-| Idle RSS (ready + 0.2 s) | 20.9 MiB (21,372 KiB) | 142.1 MiB (145,532 KiB) |
-| RSS after warming `/api/model` | 21.1 MiB (21,564 KiB) | 289.3 MiB (296,240 KiB) |
-| `/api/info` latency (avg / p95) | 0.074 / 0.105 ms | 1.678 / 4.402 ms |
-| `/api/model` latency (avg / p95) | 0.081 / 0.139 ms | 1.347 / 2.116 ms |
-| Binary size | 34.0 MiB (35,686,496 B) | 258.7 MiB (271,288,496 B) |
-| Long-context workload wall time (200K ctx, 8 × 256 KiB images, 8 parallel subagents; median of 3) | 232.3 ms | 1,265.9 ms |
-| Long-context workload peak RSS | 48.8 MiB (49,976 KiB) | 558.7 MiB (572,148 KiB) |
-| Long-context workload final RSS | 44.2 MiB (45,220 KiB) | 535.5 MiB (548,312 KiB) |
-| Long-context workload CPU | 70.0 ms (40.0 user + 30.0 sys) | 2,210.0 ms (2,060.0 user + 150.0 sys) |
+| Cold startup to first `/api/info` 200 | **6.4 ms** | 153.6 ms |
+| Idle RSS (ready + 0.2 s) | **20.9 MiB** (21,372 KiB) | 142.1 MiB (145,532 KiB) |
+| RSS after warming `/api/model` | **21.1 MiB** (21,564 KiB) | 289.3 MiB (296,240 KiB) |
+| `/api/info` latency (avg / p95) | **0.074 / 0.105 ms** | 1.678 / 4.402 ms |
+| `/api/model` latency (avg / p95) | **0.081 / 0.139 ms** | 1.347 / 2.116 ms |
+| Binary size | **34.0 MiB** (35,686,496 B) | 258.7 MiB (271,288,496 B) |
+| Long-context workload wall time (200K ctx, 8 × 256 KiB images, 8 parallel subagents; median of 3) | **232.3 ms** | 1,265.9 ms |
+| Long-context workload peak RSS | **48.8 MiB** (49,976 KiB) | 558.7 MiB (572,148 KiB) |
+| Long-context workload final RSS | **44.2 MiB** (45,220 KiB) | 535.5 MiB (548,312 KiB) |
+| Long-context workload CPU | **70.0 ms** (40.0 user + 30.0 sys) | 2,210.0 ms (2,060.0 user + 150.0 sys) |
 
 Startup runs from spawn to the first authenticated `/api/info` 200. Polling is every 5 ms. Latency is client-observed wall time on new loopback connections. RSS comes from `/proc/<pid>/status` `VmRSS`.
 
@@ -93,7 +93,7 @@ The long-context workload loads a project skill, local plugin, and local MCP ser
 | `OPENCODE_MAX_STEPS` | `50` | Maximum agent steps per run. |
 | `OPENCODE_PROFILE` | `default` | Runtime profile: `default` or `workerd` (a Durable Object-style substrate). |
 
-The server reads the `OPENCODE_*` name first. It falls back to older `OPENCODE_RUST_*` names. Existing `OPENCODE_RUST_PORT`, `OPENCODE_RUST_DB`, and similar settings still work.
+These settings use the standard `OPENCODE_*` names.
 
 Config files use the official names and layout. Project files are `opencode.jsonc`, `opencode.json`, `.opencode/opencode.jsonc`, and `.opencode/opencode.json`. Global files live in `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`). JSONC comments and trailing commas are allowed.
 
@@ -138,7 +138,7 @@ _Auto-updated by CI (`official-tests` workflow) on 2026-12-26. Suites port upstr
 
 The plugin host runs local packages in QuickJS. It has memory, stack, and time limits. It has no OS sandbox ([docs/r47-waivers-final.md](docs/r47-waivers-final.md)).
 
-`OPENCODE_PROFILE=workerd` (legacy `OPENCODE_RUST_PROFILE` still works) is a Rust substrate, not a JavaScript isolate. Live provider, voice, and video paths are checked manually, not in CI.
+`OPENCODE_PROFILE=workerd` is a Rust substrate, not a JavaScript isolate. Live provider, voice, and video paths are checked manually, not in CI.
 
 ## Development
 
