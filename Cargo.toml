@@ -34,7 +34,7 @@ memchr = "2.8"
 simdutf8 = "0.1"
 portable-pty = "0.9"
 # Network interface enumeration for /api/info connection URLs (already in the lock graph via portable-pty).
-nix = { version = "0.28", default-features = false, features = ["net"] }
+nix = { version = "0.32", default-features = false, features = ["net"] }
 hmac = "0.12"
 sha2 = "0.10"
 # Machine-link Noise transport cipher state (compile-time identical to the
