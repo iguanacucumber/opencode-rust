@@ -10,7 +10,7 @@ This is a drop-in replacement for the official TypeScript server. Install it as 
 
 Keep your existing config files and `OPENCODE_*` settings. The server checks `OPENCODE_*` names first. Legacy `OPENCODE_RUST_*` names still work.
 
-![Terminal demo: start opencode on port 4096 and query /api/info with curl](docs/readme-demo.svg)
+![Terminal demo: opencode starts in 6.4 ms, uses 20.9 MiB idle RSS, and answers /api/info in 0.07 ms](docs/readme-demo.svg)
 
 ## Quick start
 
