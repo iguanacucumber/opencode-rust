@@ -22,23 +22,6 @@ Config env (defaults): `OPENCODE_RUST_PORT=4096` (env wins over `--port`), `OPEN
 
 Parity target: OpenCode v2.6.7. 214/214 V2 spec operations registered; behavioral parity incomplete — 0 ported tests pending, 7 upstream files NOT-RUN, some upstream-runner legs shim-assisted. Details: [docs/UPSTREAM-TESTS.md](docs/UPSTREAM-TESTS.md), `scripts/official-full.sh`, [docs/PORTING.md](docs/PORTING.md).
 
-<!-- BENCH:START -->
-### CI release benchmark (auto-updated)
-
-_Auto-updated by CI (`bench` job, `scripts/bench-release.sh` + `scripts/bench-workload.py`) on 2026-12-26 — commit `bc9951c`, binary sha256 `b8146710460c…`, host Linux x86_64 (2 CPUs). CI runners vary; treat as a trend signal, not comparable to the local measurements above._
-
-| Metric | CI release bench |
-|---|---:|
-| Cold startup → first `/api/info` (50 ms poll) | 78.6 ms |
-| Idle RSS (ready + 0.2 s, pre-refresh) | 26.7 MiB (27324 KiB) |
-| `/api/model` latency (n=100, sequential curl) | 0.613 ms avg (p95 0.668) |
-| `/api/info` latency (n=100, sequential curl) | 0.260 ms avg (p95 0.292) |
-| Binary size | 33.9 MiB (35,586,064 B) |
-| Long-context workload (200K ctx, 8 × 256 KiB images, 8 parallel subagents, skill `bench` + plugin `bench-plugin` + MCP `benchmcp`) | 199,972 ctx tokens, 8/8 concurrent subagents, 602.2 ms wall |
-| Long-context workload RAM | 48.0 MiB peak (VmHWM 49104 KiB), 45.4 MiB final (VmRSS 46440 KiB) |
-| Long-context workload CPU | 160.0 ms (70.0 user + 90.0 sys), 26.6% of wall |
-<!-- BENCH:END -->
-
 <!-- OFFICIAL-TESTS:START -->
 ### Official test suite pass rate: **100.0%** (439/439 active tests pass, 0 pending)
 
@@ -66,16 +49,18 @@ _Auto-updated by CI (`official-tests` workflow) on 2026-12-26. Suites port upstr
 
 ## Performance
 
-Local measurements, 2026-12-13, one Linux x86_64 machine (release build) vs TypeScript server v2.5.1:
+Measured 2026-12-26 on Linux x86_64 (AMD Ryzen 7 7840HS, 16 logical CPUs): median of 5 fresh launches, 100 sequential requests per latency sample, isolated empty data dirs, no network, Basic auth on both. Official binary: `opencode v2.6.7`.
 
-| Metric | opencode-rust | TypeScript server |
-|---|---|---|
-| Cold startup → first `/api/info` | **23 ms** tight-poll (61 ms at 50 ms poll) | 118–172 ms |
-| Steady idle RSS | **26.4 MiB** (15.6 MiB pre-refresh) | ~136 MiB cold; ~314 MiB after first authenticated `/api/model` |
-| `/api/info` latency (n=100 sequential curl) | **0.147 ms avg** | 0.62 ms authenticated |
-| Binary size | ~24–27 MiB single file | 262 MiB |
+| Metric | opencode-rust | official OpenCode (v2.6.7) |
+|---|---:|---:|
+| Cold startup → first `/api/info` 200 | **5.5 ms** | 145.6 ms |
+| Idle RSS (ready + 0.2 s) | **21.1 MiB** (21,588 KiB) | 141.9 MiB (145,300 KiB) |
+| RSS after warming `/api/model` | **21.3 MiB** (21,844 KiB) | 277.1 MiB (283,760 KiB) |
+| `/api/info` latency (avg / p95) | **0.086 / 0.185 ms** | 1.610 / 4.455 ms |
+| `/api/model` latency (avg / p95) | **0.073 / 0.083 ms** | 1.227 / 1.976 ms |
+| Binary size | **34.0 MiB** (35,653,600 B) | 258.7 MiB (271,288,496 B) |
 
-CI numbers (auto-updated, runner hardware varies) are in the benchmark block above. Methodology/caveats: [docs/PERF.md](docs/PERF.md); reproduce with `scripts/bench-release.sh`.
+Startup is spawn → first authenticated `/api/info` 200 (5 ms poll); latency is client-observed wall time for new loopback connections; RSS is `/proc/<pid>/status` `VmRSS`. Reproduce with `python3 scripts/bench-compare.py --official-bin /path/to/opencode`.
 
 ## Features
 
@@ -89,7 +74,7 @@ Limitations: plugin host bounded/no OS sandbox (`docs/r47-waivers-final.md`); `O
 cargo test --locked                    # all suites
 scripts/official-pass-rate.sh          # official suites; updates table above
 python3 scripts/route-coverage.py      # docs/route-coverage.md
-scripts/bench-release.sh               # startup/RSS/latency bench
+python3 scripts/bench-compare.py --official-bin /path/to/opencode  # README bench
 ```
 
 License: MIT ([LICENSE](LICENSE)).
