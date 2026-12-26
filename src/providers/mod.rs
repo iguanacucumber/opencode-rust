@@ -6,7 +6,7 @@ pub mod openrouter;
 use crate::types::{
     ChatMessage, ModelInfo, Provider, ProviderInfo, StreamEvent, TranscriptionInput, TranscriptionOutput, TranscriptionTiming,
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -1065,8 +1065,7 @@ pub(crate) fn media_part_meta(part: &Value) -> Option<(String, Option<String>)> 
     if kind == "image_url" || kind == "video_url" {
         let wrapper = part.get(kind)?;
         let url = wrapper.get("url").and_then(Value::as_str).or_else(|| wrapper.as_str())?;
-        let mime = data_url_mime(url)?
-            .unwrap_or_else(|| if kind == "image_url" { "image/png" } else { "video/mp4" }.to_string());
+        let mime = data_url_mime(url)?.unwrap_or_else(|| if kind == "image_url" { "image/png" } else { "video/mp4" }.to_string());
         return Some((mime, name_of(part)));
     }
     if kind == "input_audio" {
@@ -1345,8 +1344,7 @@ fn media_part_needs_filter(part: &Value, model: &ModelInfo) -> bool {
         data: String::new(),
         name,
     };
-    unsupported_media_replacement(&meta, model).is_some()
-        || (!is_canonical_internal_media_part(part) && media_part_data(part).is_some())
+    unsupported_media_replacement(&meta, model).is_some() || (!is_canonical_internal_media_part(part) && media_part_data(part).is_some())
 }
 
 fn filter_media_part_in_place(part: &mut Value, model: &ModelInfo) {
@@ -1561,10 +1559,7 @@ pub(crate) fn openai_compatible_message_from_parts(
 /// Owned-message variant of [`openai_compatible_messages_value`]: moves each
 /// message's content/tool-call values into the wire array instead of cloning
 /// large base64 payloads.
-pub(crate) fn openai_compatible_messages_value_owned(
-    messages: Vec<ChatMessage>,
-    customs: &freeform::CustomTools,
-) -> anyhow::Result<Value> {
+pub(crate) fn openai_compatible_messages_value_owned(messages: Vec<ChatMessage>, customs: &freeform::CustomTools) -> anyhow::Result<Value> {
     Ok(Value::Array(
         messages
             .into_iter()
@@ -1621,9 +1616,7 @@ impl JsonBody {
     /// Build a fresh retryable reqwest body from the immutable chunks.
     pub(crate) fn reqwest_body(&self) -> reqwest::Body {
         let chunks = self.chunks.clone();
-        reqwest::Body::wrap_stream(futures_util::stream::iter(
-            chunks.into_iter().map(Ok::<_, std::io::Error>),
-        ))
+        reqwest::Body::wrap_stream(futures_util::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>)))
     }
 }
 
@@ -1728,6 +1721,176 @@ pub(crate) fn serialize_json_chunks(value: Value) -> anyhow::Result<JsonBody> {
     Ok(writer.finish())
 }
 
+pub(crate) const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+pub(crate) const THINKING_TITLES_BETA: &str = "thinking-display-titles-2026-12-01";
+pub(crate) const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
+
+/// Parse the Claude version in a provider id, gateway namespace or catalog id,
+/// without treating a snapshot date as a minor version.
+fn claude_version(id: &str) -> Option<(u32, u32)> {
+    let lower = id.to_ascii_lowercase();
+    let mut search = 0usize;
+    while let Some(relative) = lower[search..].find("claude-") {
+        let start = search + relative + "claude-".len();
+        let bytes = lower.as_bytes();
+        let mut index = start;
+        while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+            index += 1;
+        }
+        if index == start || bytes.get(index) != Some(&b'-') {
+            search = start;
+            continue;
+        }
+        index += 1;
+        let major_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == major_start {
+            search = start;
+            continue;
+        }
+        let major: u32 = lower[major_start..index].parse().ok()?;
+        let mut minor = 0u32;
+        let mut after = index;
+        if matches!(bytes.get(index), Some(b'.') | Some(b'-')) && index + 1 < bytes.len() && bytes[index + 1].is_ascii_digit() {
+            let minor_start = index + 1;
+            let mut minor_end = minor_start;
+            while minor_end < bytes.len() && bytes[minor_end].is_ascii_digit() && minor_end - minor_start < 2 {
+                minor_end += 1;
+            }
+            let boundary = minor_end == bytes.len() || matches!(bytes[minor_end], b'-' | b':' | b'@');
+            if minor_end > minor_start && boundary {
+                minor = lower[minor_start..minor_end].parse().unwrap_or(0);
+                after = minor_end;
+            }
+        }
+        if after == bytes.len() || matches!(bytes.get(after), Some(b'-') | Some(b':') | Some(b'@')) {
+            return Some((major, minor));
+        }
+        search = start;
+    }
+    None
+}
+
+pub(crate) fn claude_at_least(id: &str, major: u32, minor: u32) -> bool {
+    claude_version(id).is_some_and(|(maj, min)| maj > major || (maj == major && min >= minor))
+}
+
+fn thinking_block_binding_override(model: &ModelInfo) -> Option<bool> {
+    model
+        .capabilities
+        .pointer("/reasoning/blockBinding")
+        .and_then(Value::as_bool)
+        .or_else(|| model.capabilities.get("supportsThinkingBlockBinding").and_then(Value::as_bool))
+        .or_else(|| {
+            model
+                .settings
+                .get("compatibility")
+                .and_then(|compatibility| compatibility.get("supportsThinkingBlockBinding"))
+                .and_then(Value::as_bool)
+        })
+}
+
+pub(crate) fn supports_thinking_block_binding(model: &ModelInfo) -> bool {
+    thinking_block_binding_override(model).unwrap_or_else(|| claude_at_least(&model.model_id, 5, 1) || claude_at_least(&model.id, 5, 1))
+}
+
+fn thinking_off(thinking: &Value) -> bool {
+    matches!(thinking.get("type").and_then(Value::as_str), Some("disabled" | "between_tools"))
+}
+
+/// Apply Anthropic Messages / Bedrock Converse's default thinking block binding to a
+/// Messages body: Claude 5.1+ asks the endpoint to drop a thinking block whose prefix
+/// changed, unless thinking is off or a capability explicitly disables it.
+pub(crate) fn apply_anthropic_thinking_default(model: &ModelInfo, body: &mut Map<String, Value>) {
+    if let Some(thinking) = body.get("thinking") {
+        if thinking_off(thinking) || !supports_thinking_block_binding(model) {
+            return;
+        }
+    } else if !supports_thinking_block_binding(model) {
+        return;
+    }
+    let mut thinking = body.get("thinking").and_then(Value::as_object).cloned().unwrap_or_else(|| {
+        let mut object = Map::new();
+        object.insert("type".to_owned(), json!("adaptive"));
+        object
+    });
+    if thinking.get("type").and_then(Value::as_str) == Some("enabled")
+        && let Some(budget) = thinking.remove("budgetTokens")
+    {
+        thinking.entry("budget_tokens".to_owned()).or_insert(budget);
+    }
+    let mut binding = thinking
+        .get("block_binding")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    binding
+        .entry("prefix_mismatch_behavior".to_owned())
+        .or_insert_with(|| json!("drop_block"));
+    thinking.insert("block_binding".to_owned(), Value::Object(binding));
+    body.insert("thinking".to_owned(), Value::Object(thinking));
+}
+
+pub(crate) fn required_anthropic_betas(body: &Value) -> Vec<&'static str> {
+    let mut betas: Vec<&'static str> = vec![INTERLEAVED_THINKING_BETA];
+    let requests_compaction = body
+        .get("context_management")
+        .or_else(|| body.get("contextManagement"))
+        .and_then(|management| management.get("edits"))
+        .and_then(Value::as_array)
+        .is_some_and(|edits| !edits.is_empty());
+    if requests_compaction {
+        betas.push("compact-2026-01-12");
+    }
+    if body.get("speed").is_some_and(|speed| !speed.is_null()) {
+        betas.push("fast-mode-2026-02-01");
+    }
+    if let Some(thinking) = body.get("thinking").filter(|thinking| !thinking_off(thinking)) {
+        if thinking.get("block_binding").is_some_and(|binding| !binding.is_null()) {
+            betas.push(THINKING_BINDING_BETA);
+        }
+        if thinking.get("display").and_then(Value::as_str) == Some("titles") {
+            betas.push(THINKING_TITLES_BETA);
+        }
+    }
+    betas
+}
+
+pub(crate) fn merge_beta_header(headers: &mut Vec<(String, String)>, required: &[&str]) {
+    if required.is_empty() {
+        return;
+    }
+    let mut betas: Vec<String> = Vec::new();
+    for (name, value) in headers.iter() {
+        if name.eq_ignore_ascii_case("anthropic-beta") {
+            for item in value.split(',').map(str::trim).filter(|item| !item.is_empty()) {
+                if !betas.iter().any(|existing| existing == item) {
+                    betas.push(item.to_owned());
+                }
+            }
+        }
+    }
+    for item in required {
+        if !betas.iter().any(|existing| existing == item) {
+            betas.push((*item).to_owned());
+        }
+    }
+    if betas.is_empty() {
+        return;
+    }
+    let value = betas.join(",");
+    if let Some(slot) = headers
+        .iter_mut()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case("anthropic-beta"))
+    {
+        *slot = ("anthropic-beta".to_owned(), value);
+    } else {
+        headers.push(("anthropic-beta".to_owned(), value));
+    }
+}
+
 /// Append one streaming response chunk, using the SIMD UTF-8 validator for
 /// valid chunks and preserving exact per-chunk lossy fallback semantics.
 pub(crate) fn push_sse_chunk(buf: &mut String, chunk: &[u8]) {
@@ -1755,9 +1918,57 @@ pub(crate) fn take_complete_sse_lines(buf: &mut String) -> String {
 /// the wire and are re-encoded as JSON argument fragments for the tool's
 /// string field (`{"patchText":"<raw>"}`), closing the JSON object when the
 /// call finishes.
+#[derive(Default)]
+pub(crate) struct OpenAiToolIndexTracker {
+    aliases: HashMap<usize, usize>,
+    ids: HashMap<usize, String>,
+    next: usize,
+}
+
+impl OpenAiToolIndexTracker {
+    /// Resolve a wire tool-call index to the index this response tracks. Some compatible
+    /// servers (notably Ollama) stream every parallel call at the same wire index with a new
+    /// id; once that happens, later id-less chunks at the reused wire index follow the newest call.
+    pub(crate) fn resolve(&mut self, wire: usize, explicit: bool, id: Option<&str>) -> usize {
+        let id = id.filter(|id| !id.is_empty());
+        let mapped = if explicit {
+            self.aliases.get(&wire).copied().unwrap_or(wire)
+        } else {
+            wire
+        };
+        let occupant = self.ids.get(&mapped).map(String::as_str);
+        let reused = explicit && id.is_some() && occupant.is_some_and(|occupant| Some(occupant) != id);
+        let index = if reused {
+            let matched = id.and_then(|id| {
+                self.ids
+                    .iter()
+                    .find(|(_, existing)| existing.as_str() == id)
+                    .map(|(index, _)| *index)
+            });
+            let target = matched.unwrap_or_else(|| {
+                let index = self.next;
+                self.next += 1;
+                index
+            });
+            self.aliases.insert(wire, target);
+            target
+        } else {
+            mapped
+        };
+        if let Some(id) = id {
+            self.ids.insert(index, id.to_owned());
+        }
+        if self.next <= index {
+            self.next = index + 1;
+        }
+        index
+    }
+}
+
 pub(crate) struct OpenAiChatSseParser {
     custom_fields: HashMap<String, String>,
     custom_open: BTreeMap<usize, String>,
+    tool_indices: OpenAiToolIndexTracker,
 }
 
 impl OpenAiChatSseParser {
@@ -1765,6 +1976,7 @@ impl OpenAiChatSseParser {
         Self {
             custom_fields,
             custom_open: BTreeMap::new(),
+            tool_indices: OpenAiToolIndexTracker::default(),
         }
     }
 
@@ -1819,8 +2031,10 @@ impl OpenAiChatSseParser {
                 }
                 if let Some(tcs) = delta.get("tool_calls").and_then(|c| c.as_array()) {
                     for (i, tc) in tcs.iter().enumerate() {
-                        let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(i as u64) as usize;
+                        let explicit_index = tc.get("index").and_then(Value::as_u64);
+                        let wire_index = explicit_index.unwrap_or(i as u64) as usize;
                         let id = tc.get("id").and_then(Value::as_str).map(ToOwned::to_owned);
+                        let idx = self.tool_indices.resolve(wire_index, explicit_index.is_some(), id.as_deref());
                         if let Some(custom) = tc.get("custom").filter(|custom| custom.is_object()) {
                             let name = custom.get("name").and_then(Value::as_str).map(ToOwned::to_owned);
                             let raw = custom.get("input").and_then(Value::as_str).unwrap_or("");

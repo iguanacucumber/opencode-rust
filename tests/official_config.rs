@@ -1199,7 +1199,7 @@ fn command_listing_builtin_file_and_config_commands() {
 }
 
 // Upstream flag.test.ts: `{location, data}` envelope. Current stub returns
-// an empty data object (no full_codemode/mcp_apps/env_secrets keys yet).
+// the four UI flag keys (full_codemode/mcp_apps/sidebar_multi_select/no_project).
 #[test]
 fn flag_get_shape() {
     let root = temp_root("flag");
@@ -1258,7 +1258,7 @@ fn config_cors_preflight_echoes_configured_origin_only() {
 // Rust evidence is the wire analogue: (a) spawned servers under
 // `OPENCODE_RUST_CHANNEL` dev/latest/unknown/unset answering
 // `GET /api/experimental/flag` (upstream `flag.test.ts` UI keys
-// `full_codemode`/`mcp_apps`/`env_secrets`), and (b) a session prompt
+// `full_codemode`/`mcp_apps`/`sidebar_multi_select`/`no_project`), and (b) a session prompt
 // carrying the same 1x1 png whose externalization (prompt payload +
 // stored message under the media capability header + referenced-only
 // `GET /api/experimental/media/{sha256}`) flips with the resolved
@@ -1413,8 +1413,8 @@ fn flag_assert_prompt_inline(port: u16, session_id: &str, context: &str) {
 // Upstream flag.test.ts channel defaults on the wire: dev (and Rust's
 // unset-channel source-build default, `flag_channel_from`) reports
 // full_codemode/mcp_apps on; latest and any unknown channel report all
-// off; env_secrets is opt-in-only (off everywhere, even under the `all`
-// wildcard). `media_blob` is a registry flag but not a UI key, so it
+// off; todos and model_speeds are opt-in-only (off everywhere, even
+// under the `all` wildcard). `media_blob` is a registry flag but not a UI key, so it
 // never appears in `data` (r27 §3.1) — the prompt legs below carry it.
 #[test]
 fn flag_channel_endpoint_defaults_dev_latest_unknown_unset_and_all() {
@@ -1423,31 +1423,31 @@ fn flag_channel_endpoint_defaults_dev_latest_unknown_unset_and_all() {
             "dev",
             Some("dev"),
             "",
-            r#"{"full_codemode":true,"mcp_apps":true,"env_secrets":false,"sidebar_multi_select":true,"no_project":true}"#,
+            r#"{"full_codemode":true,"mcp_apps":true,"sidebar_multi_select":true,"no_project":true}"#,
         ),
         (
             "latest",
             Some("latest"),
             "",
-            r#"{"full_codemode":false,"mcp_apps":false,"env_secrets":false,"sidebar_multi_select":false,"no_project":false}"#,
+            r#"{"full_codemode":false,"mcp_apps":false,"sidebar_multi_select":false,"no_project":false}"#,
         ),
         (
             "unknown",
             Some("unknown"),
             "",
-            r#"{"full_codemode":false,"mcp_apps":false,"env_secrets":false,"sidebar_multi_select":false,"no_project":false}"#,
+            r#"{"full_codemode":false,"mcp_apps":false,"sidebar_multi_select":false,"no_project":false}"#,
         ),
         (
             "unset",
             None,
             "",
-            r#"{"full_codemode":true,"mcp_apps":true,"env_secrets":false,"sidebar_multi_select":true,"no_project":true}"#,
+            r#"{"full_codemode":true,"mcp_apps":true,"sidebar_multi_select":true,"no_project":true}"#,
         ),
         (
             "latest+all",
             Some("latest"),
             "all",
-            r#"{"full_codemode":true,"mcp_apps":true,"env_secrets":false,"sidebar_multi_select":true,"no_project":true}"#,
+            r#"{"full_codemode":true,"mcp_apps":true,"sidebar_multi_select":true,"no_project":true}"#,
         ),
     ] {
         let root = temp_root("flagchannel");

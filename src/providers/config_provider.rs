@@ -298,6 +298,7 @@ pub struct BedrockCredentials {
 enum BedrockAuth {
     Bearer(String),
     SigV4(BedrockCredentials),
+    NoAuth,
 }
 
 /// `settings.auth` mode for AWS Bedrock / Bedrock Mantle transports.
@@ -337,6 +338,27 @@ fn configured_bedrock_auth_mode(raw: &Value, settings: &Map<String, Value>) -> B
         .or_else(|| raw.get("auth"))
         .or_else(|| raw.get("authMode"));
     parse_bedrock_auth_value(value)
+}
+
+fn configured_bedrock_auth_explicit(raw: &Value, settings: &Map<String, Value>) -> bool {
+    let in_settings = settings.iter().any(|(key, value)| {
+        (key.eq_ignore_ascii_case("auth") || key.eq_ignore_ascii_case("authMode") || key.eq_ignore_ascii_case("authentication"))
+            && !value.is_null()
+    });
+    let in_raw = ["auth", "authMode", "authentication"]
+        .iter()
+        .any(|key| raw.get(*key).is_some_and(|value| !value.is_null()));
+    in_settings || in_raw
+}
+
+fn configured_bedrock_api_key_disabled(raw: &Value, settings: &Map<String, Value>) -> bool {
+    let from_settings = settings.iter().any(|(key, value)| {
+        (key.eq_ignore_ascii_case("apiKey") || key.eq_ignore_ascii_case("api_key")) && matches!(value, Value::Bool(false))
+    });
+    let from_raw = ["apiKey", "api_key"]
+        .iter()
+        .any(|key| matches!(raw.get(*key), Some(Value::Bool(false))));
+    from_settings || from_raw
 }
 
 #[derive(Clone)]
@@ -1311,6 +1333,10 @@ pub struct ConfigProvider {
     pub bedrock_credentials: Option<BedrockCredentials>,
     /// `settings.auth` (`auto`/`bearer`/`sigv4`) for Bedrock transports.
     bedrock_auth_mode: BedrockAuthMode,
+    /// Explicit `apiKey: false`: send no credential and leave `authorization` to caller headers.
+    bedrock_no_auth: bool,
+    /// An explicit `auth` setting was provided (rejected with `apiKey: false`).
+    bedrock_auth_explicit: bool,
     /// Google Cloud project for Vertex AI publisher URLs.
     pub vertex_project: Option<String>,
     /// Google Cloud location/region for Vertex AI publisher URLs.
@@ -1348,6 +1374,8 @@ impl ConfigProvider {
             region: bedrock_region_from_env(false),
             bedrock_credentials: None,
             bedrock_auth_mode: BedrockAuthMode::Auto,
+            bedrock_no_auth: false,
+            bedrock_auth_explicit: false,
             vertex_project: None,
             vertex_location: VERTEX_DEFAULT_LOCATION.to_owned(),
             vertex_publisher: VERTEX_DEFAULT_PUBLISHER.to_owned(),
@@ -1502,6 +1530,12 @@ impl ConfigProvider {
     fn resolve_bedrock_auth(&self) -> anyhow::Result<BedrockAuth> {
         let is_mantle = self.transport == Transport::BedrockMantle;
         let label = if is_mantle { "config bedrock mantle" } else { "config bedrock" };
+        if self.bedrock_no_auth {
+            if self.bedrock_auth_explicit {
+                anyhow::bail!("Amazon Bedrock auth cannot be combined with apiKey: false");
+            }
+            return Ok(BedrockAuth::NoAuth);
+        }
         let bearer_token = || {
             self.resolved_api_key()
                 .as_deref()
@@ -1735,6 +1769,8 @@ impl ConfigProvider {
             provider.region = region;
             provider.bedrock_credentials = configured_bedrock_credentials(raw, &settings);
             provider.bedrock_auth_mode = configured_bedrock_auth_mode(raw, &settings);
+            provider.bedrock_no_auth = configured_bedrock_api_key_disabled(raw, &settings);
+            provider.bedrock_auth_explicit = configured_bedrock_auth_explicit(raw, &settings);
         }
         Some(provider)
     }
@@ -2095,6 +2131,7 @@ async fn discover_provider_models(client: &reqwest::Client, target: &DiscoveryTa
                         )?;
                         headers = signed.headers;
                     }
+                    BedrockAuth::NoAuth => {}
                 }
                 url
             }
@@ -2759,14 +2796,110 @@ fn lower_openai_single_message_owned(
     )
 }
 
+fn openai_chat_compatibility_bool(model: &ModelInfo, key: &str) -> Option<bool> {
+    let settings = model.settings.as_object()?;
+    let compatibility = settings
+        .iter()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case("compatibility"))
+        .and_then(|(_, value)| value.as_object())?;
+    compatibility
+        .iter()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        .and_then(|(_, value)| value.as_bool())
+}
+
+fn openai_chat_requires_assistant_after_tool(model: &ModelInfo) -> bool {
+    if let Some(value) = openai_chat_compatibility_bool(model, "requireAssistantAfterTool") {
+        return value;
+    }
+    let id = model.model_id.to_ascii_lowercase();
+    ["mistral", "devstral", "codestral", "pixtral", "mixtral"]
+        .iter()
+        .any(|family| id.contains(family))
+}
+
+fn openai_chat_supports_native_system_updates(model: &ModelInfo) -> bool {
+    if let Some(value) = openai_chat_compatibility_bool(model, "supportsSystemUpdates") {
+        return value;
+    }
+    model.capabilities.get("systemUpdates").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn escape_system_update_text(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn wrapped_system_update_text(text: &str) -> String {
+    format!("<system-update>\n{}\n</system-update>", escape_system_update_text(text))
+}
+
+fn openai_user_content_parts(content: Option<&Value>) -> Vec<Value> {
+    match content {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(text)) => vec![openai_text_part_value(text)],
+        Some(Value::Array(parts)) => parts.clone(),
+        Some(other) => vec![openai_text_part_value(&other.to_string())],
+    }
+}
+
+fn openai_bridge_tools(out: &mut Vec<Value>, strict: bool) {
+    if !strict {
+        return;
+    }
+    let last_is_tool = out
+        .last()
+        .and_then(|message| message.get("role"))
+        .and_then(Value::as_str)
+        .is_some_and(|role| role.eq_ignore_ascii_case("tool"));
+    if last_is_tool {
+        out.push(json!({"role": "assistant", "content": "Done."}));
+    }
+}
+
+fn openai_push_user(out: &mut Vec<Value>, next: Value, strict: bool) {
+    let merge = strict
+        && out
+            .last()
+            .and_then(|message| message.get("role"))
+            .and_then(Value::as_str)
+            .is_some_and(|role| role.eq_ignore_ascii_case("user"))
+        && next
+            .get("role")
+            .and_then(Value::as_str)
+            .is_some_and(|role| role.eq_ignore_ascii_case("user"));
+    if !merge {
+        out.push(next);
+        return;
+    }
+    let Some(previous) = out.last_mut() else {
+        out.push(next);
+        return;
+    };
+    let previous_content = previous.get("content").cloned().unwrap_or(Value::Null);
+    let next_content = next.get("content").cloned().unwrap_or(Value::Null);
+    let merged = match (&previous_content, &next_content) {
+        (Value::String(previous), Value::String(next)) => Value::String(format!("{previous}\n{next}")),
+        _ => {
+            let mut parts = openai_user_content_parts(Some(&previous_content));
+            parts.extend(openai_user_content_parts(Some(&next_content)));
+            Value::Array(parts)
+        }
+    };
+    if let Some(object) = previous.as_object_mut() {
+        object.insert("content".to_owned(), merged);
+    }
+}
+
 fn flush_openai_attachments(
     out: &mut Vec<Value>,
     pending: &mut Vec<Value>,
+    strict: bool,
     customs: &crate::providers::freeform::CustomTools,
 ) {
     if pending.is_empty() {
         return;
     }
+    openai_bridge_tools(out, strict);
     out.push(crate::providers::openai_compatible_message_from_parts(
         "user".to_string(),
         Some(Value::Array(std::mem::take(pending))),
@@ -2777,35 +2910,225 @@ fn flush_openai_attachments(
     ));
 }
 
+fn flush_openai_system_updates(
+    out: &mut Vec<Value>,
+    pending_system: &mut Vec<Value>,
+    pending_attachments: &mut Vec<Value>,
+    strict: bool,
+    customs: &crate::providers::freeform::CustomTools,
+) {
+    if pending_system.is_empty() {
+        return;
+    }
+    flush_openai_attachments(out, pending_attachments, strict, customs);
+    openai_bridge_tools(out, strict);
+    out.extend(std::mem::take(pending_system));
+}
+
+fn append_openai_system_update(out: &mut Vec<Value>, wrapped: &str) {
+    if let Some(last) = out.last_mut()
+        && last
+            .get("role")
+            .and_then(Value::as_str)
+            .is_some_and(|role| role.eq_ignore_ascii_case("user"))
+        && let Some(object) = last.as_object_mut()
+    {
+        match object.get_mut("content") {
+            Some(Value::String(existing)) => {
+                if !existing.is_empty() {
+                    existing.push('\n');
+                }
+                existing.push_str(wrapped);
+                return;
+            }
+            Some(Value::Array(items)) => {
+                items.push(openai_text_part_value(wrapped));
+                return;
+            }
+            Some(Value::Null) | None => {
+                object.insert("content".to_owned(), Value::String(wrapped.to_owned()));
+                return;
+            }
+            _ => {}
+        }
+    }
+    out.push(json!({"role": "user", "content": wrapped}));
+}
+
+fn openai_assistant_message_is_empty(message: &ChatMessage) -> bool {
+    let has_calls = match message.tool_calls.as_ref() {
+        Some(Value::Array(calls)) => !calls.is_empty(),
+        Some(Value::Object(_)) => true,
+        _ => false,
+    };
+    if has_calls {
+        return false;
+    }
+    match message.content.as_ref() {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(parts)) => parts.iter().all(|part| {
+            if part.get("type").and_then(Value::as_str) == Some("reasoning") {
+                return true;
+            }
+            part.as_str()
+                .or_else(|| part.get("text").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        }),
+        Some(Value::String(text)) => text.trim().is_empty(),
+        Some(other) => other.to_string().trim().is_empty(),
+    }
+}
+
+fn openai_tool_call_ids(tool_calls: Option<&Value>) -> Vec<String> {
+    let mut ids = Vec::new();
+    match tool_calls {
+        Some(Value::Array(items)) => {
+            for item in items {
+                if let Some(id) = item
+                    .get("id")
+                    .or_else(|| item.get("call_id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    ids.push(id.to_owned());
+                }
+            }
+        }
+        Some(Value::Object(_)) => {
+            if let Some(id) = tool_calls
+                .and_then(|value| value.get("id").or_else(|| value.get("call_id")))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                ids.push(id.to_owned());
+            }
+        }
+        _ => {}
+    }
+    ids
+}
+
 fn lower_openai_chat_messages_value_owned(
+    model: &ModelInfo,
     messages: Vec<ChatMessage>,
     customs: &crate::providers::freeform::CustomTools,
 ) -> anyhow::Result<Value> {
+    let strict = openai_chat_requires_assistant_after_tool(model);
+    let native_system_updates = openai_chat_supports_native_system_updates(model);
     let mut out: Vec<Value> = Vec::with_capacity(messages.len());
     let mut pending_attachments: Vec<Value> = Vec::new();
+    let mut pending_system_updates: Vec<Value> = Vec::new();
+    let mut pending_tool_calls: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut leading_system = true;
     for message in messages {
-        let flush_first = message.role != "tool" && message.role != "system";
-        if flush_first {
-            flush_openai_attachments(&mut out, &mut pending_attachments, customs);
+        let role = message.role.to_ascii_lowercase();
+        if role == "system" && leading_system {
+            let (main, attachments) = lower_openai_single_message_owned(message, customs);
+            if let Some(main) = main {
+                out.push(main);
+            }
+            pending_attachments.extend(attachments);
+            continue;
         }
+        leading_system = false;
+        if role != "tool" && role != "system" {
+            pending_tool_calls.clear();
+            flush_openai_system_updates(&mut out, &mut pending_system_updates, &mut pending_attachments, strict, customs);
+        }
+        if role == "user" {
+            openai_bridge_tools(&mut out, strict);
+            let (main, attachments) = lower_openai_single_message_owned(message, customs);
+            if let Some(main) = main {
+                openai_push_user(&mut out, main, strict);
+            }
+            pending_attachments.extend(attachments);
+            continue;
+        }
+        if role == "system" {
+            let text = content_text(message.content.as_ref());
+            if native_system_updates {
+                let lowered = json!({"role": "system", "content": text});
+                if pending_tool_calls.is_empty() {
+                    flush_openai_attachments(&mut out, &mut pending_attachments, strict, customs);
+                    openai_bridge_tools(&mut out, strict);
+                    out.push(lowered);
+                } else {
+                    pending_system_updates.push(lowered);
+                }
+            } else {
+                let wrapped = wrapped_system_update_text(&text);
+                openai_bridge_tools(&mut out, strict);
+                if !pending_attachments.is_empty() {
+                    let mut content = std::mem::take(&mut pending_attachments);
+                    content.push(openai_text_part_value(&wrapped));
+                    out.push(json!({"role": "user", "content": content}));
+                } else {
+                    append_openai_system_update(&mut out, &wrapped);
+                }
+            }
+            continue;
+        }
+        if role == "tool" {
+            let tool_call_id = message.tool_call_id.clone();
+            let (main, attachments) = lower_openai_single_message_owned(message, customs);
+            if let Some(main) = main {
+                out.push(main);
+            }
+            pending_attachments.extend(attachments);
+            if let Some(id) = tool_call_id.filter(|id| !id.is_empty()) {
+                pending_tool_calls.remove(&id);
+            }
+            if pending_tool_calls.is_empty() {
+                flush_openai_system_updates(&mut out, &mut pending_system_updates, &mut pending_attachments, strict, customs);
+            }
+            continue;
+        }
+        if role == "assistant" {
+            if openai_assistant_message_is_empty(&message) {
+                continue;
+            }
+            flush_openai_attachments(&mut out, &mut pending_attachments, strict, customs);
+            for id in openai_tool_call_ids(message.tool_calls.as_ref()) {
+                pending_tool_calls.insert(id);
+            }
+            let (main, attachments) = lower_openai_single_message_owned(message, customs);
+            if let Some(main) = main {
+                openai_push_user(&mut out, main, strict);
+            }
+            pending_attachments.extend(attachments);
+            continue;
+        }
+        flush_openai_attachments(&mut out, &mut pending_attachments, strict, customs);
         let (main, attachments) = lower_openai_single_message_owned(message, customs);
         if let Some(main) = main {
-            out.push(main);
+            openai_push_user(&mut out, main, strict);
         }
         pending_attachments.extend(attachments);
     }
-    flush_openai_attachments(&mut out, &mut pending_attachments, customs);
+    flush_openai_system_updates(&mut out, &mut pending_system_updates, &mut pending_attachments, strict, customs);
+    flush_openai_attachments(&mut out, &mut pending_attachments, strict, customs);
     Ok(Value::Array(out))
 }
 
-/// Borrowed-message compatibility wrapper used by `build_body` tests.
-fn lower_openai_chat_messages_value(
-    messages: &[ChatMessage],
-    customs: &crate::providers::freeform::CustomTools,
-) -> anyhow::Result<Value> {
-    lower_openai_chat_messages_value_owned(messages.to_vec(), customs)
+fn openai_chat_needs_full_lowering(model: &ModelInfo, messages: &[Arc<ChatMessage>]) -> bool {
+    if openai_chat_requires_assistant_after_tool(model) {
+        return true;
+    }
+    let mut leading_system = true;
+    for message in messages {
+        let role = message.role.to_ascii_lowercase();
+        if role == "system" && leading_system {
+            continue;
+        }
+        leading_system = false;
+        if role == "system" || (role == "assistant" && openai_assistant_message_is_empty(message)) {
+            return true;
+        }
+    }
+    false
 }
-
 /// Assemble the OpenAI-compatible chat-completions body around an already
 /// lowered `messages` array.
 fn openai_chat_body_with_messages(
@@ -2849,7 +3172,7 @@ fn openai_chat_body_with_messages(
 /// cannot happen for the plain [`ChatMessage`] data model.
 pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
     let customs = crate::providers::freeform::custom_tools(model, tools);
-    let lowered = lower_openai_chat_messages_value(messages, &customs)?;
+    let lowered = lower_openai_chat_messages_value_owned(model, messages.to_vec(), &customs)?;
     openai_chat_body_with_messages(model, tools, &customs, lowered)
 }
 
@@ -2857,7 +3180,7 @@ pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]
 /// payloads move into the wire body instead of being cloned.
 pub(crate) fn build_body_owned(model: &ModelInfo, messages: Vec<ChatMessage>, tools: &[ToolDef]) -> anyhow::Result<Value> {
     let customs = crate::providers::freeform::custom_tools(model, tools);
-    let lowered = lower_openai_chat_messages_value_owned(messages, &customs)?;
+    let lowered = lower_openai_chat_messages_value_owned(model, messages, &customs)?;
     openai_chat_body_with_messages(model, tools, &customs, lowered)
 }
 
@@ -2887,8 +3210,7 @@ struct ChatBodyTemplate {
     suffix: bytes::Bytes,
 }
 
-static CHAT_BODY_TEMPLATES: LazyLock<Mutex<HashMap<u64, ChatBodyTemplate>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static CHAT_BODY_TEMPLATES: LazyLock<Mutex<HashMap<u64, ChatBodyTemplate>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 struct FnvHashWriter(u64);
 
@@ -2927,12 +3249,7 @@ fn chat_body_template(
     customs: &crate::providers::freeform::CustomTools,
 ) -> anyhow::Result<ChatBodyTemplate> {
     let key = chat_body_template_key(provider_id, model, tools);
-    if let Some(template) = CHAT_BODY_TEMPLATES
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .get(&key)
-        .cloned()
-    {
+    if let Some(template) = CHAT_BODY_TEMPLATES.lock().unwrap_or_else(|err| err.into_inner()).get(&key).cloned() {
         return Ok(template);
     }
     let skeleton = openai_chat_body_with_messages(model, tools, customs, Value::Array(Vec::new()))?;
@@ -2978,11 +3295,7 @@ fn wire_cache_insert(session_id: &str, key: (u64, u64, u64), entry: CachedWireMe
     }
     let mut guard = WIRE_CACHE.lock().unwrap_or_else(|err| err.into_inner());
     let state = &mut *guard;
-    if state
-        .entries
-        .get(session_id)
-        .is_some_and(|entries| entries.contains_key(&key))
-    {
+    if state.entries.get(session_id).is_some_and(|entries| entries.contains_key(&key)) {
         return;
     }
     while state.bytes.saturating_add(entry.weight) > WIRE_CACHE_MAX_BYTES {
@@ -3002,14 +3315,8 @@ fn wire_cache_insert(session_id: &str, key: (u64, u64, u64), entry: CachedWireMe
     }
     state.bytes = state.bytes.saturating_add(entry.weight);
     let (epoch, scope, message_key) = key;
-    state
-        .entries
-        .entry(session_id.to_owned())
-        .or_default()
-        .insert(key, entry);
-    state
-        .order
-        .push_back((session_id.to_owned(), epoch, scope, message_key));
+    state.entries.entry(session_id.to_owned()).or_default().insert(key, entry);
+    state.order.push_back((session_id.to_owned(), epoch, scope, message_key));
 }
 
 fn wire_hash_update(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -3129,11 +3436,7 @@ fn emit_wire_message(assembler: &mut WireBodyAssembler, first: &mut bool, chunks
     assembler.append_chunks(chunks);
 }
 
-fn flush_wire_attachments(
-    assembler: &mut WireBodyAssembler,
-    pending: &mut Vec<Vec<bytes::Bytes>>,
-    first: &mut bool,
-) {
+fn flush_wire_attachments(assembler: &mut WireBodyAssembler, pending: &mut Vec<Vec<bytes::Bytes>>, first: &mut bool) {
     if pending.is_empty() {
         return;
     }
@@ -3758,6 +4061,7 @@ pub fn build_anthropic_body(model: &ModelInfo, messages: &[ChatMessage], tools: 
             .collect();
         body.insert("tools".into(), Value::Array(tools));
     }
+    crate::providers::apply_anthropic_thinking_default(model, &mut body);
     Ok(Value::Object(body))
 }
 
@@ -3872,6 +4176,25 @@ fn bedrock_inference_config(model: &ModelInfo) -> Option<Value> {
 
 /// Bedrock model-specific fields, including `top_k` from settings. A literal
 /// `additionalModelRequestFields` object is merged first.
+fn normalize_bedrock_thinking(value: &Value) -> Value {
+    let Some(object) = value.as_object() else {
+        return value.clone();
+    };
+    let mut normalized = object.clone();
+    if normalized.get("type").and_then(Value::as_str) == Some("enabled")
+        && let Some(budget) = normalized.remove("budgetTokens")
+    {
+        normalized.entry("budget_tokens".to_owned()).or_insert(budget);
+    }
+    Value::Object(normalized)
+}
+
+fn push_bedrock_beta(betas: &mut Vec<Value>, beta: &str) {
+    if !betas.iter().any(|existing| existing.as_str() == Some(beta)) {
+        betas.push(Value::String(beta.to_owned()));
+    }
+}
+
 fn bedrock_additional_model_fields(model: &ModelInfo) -> Option<Value> {
     let mut fields = Map::new();
     if let Some(existing) = setting_value(model, "additionalModelRequestFields").and_then(Value::as_object) {
@@ -3883,10 +4206,61 @@ fn bedrock_additional_model_fields(model: &ModelInfo) -> Option<Value> {
                 continue;
             }
             let normalized = key.to_ascii_lowercase().replace(['_', '-'], "");
-            if normalized == "topk" {
-                fields.insert("top_k".into(), value.clone());
+            match normalized.as_str() {
+                "topk" => {
+                    fields.insert("top_k".into(), value.clone());
+                }
+                "thinking" => {
+                    fields.insert("thinking".into(), value.clone());
+                }
+                _ => {}
             }
         }
+    }
+    let mut betas: Vec<Value> = Vec::new();
+    if let Some(existing) = fields.remove("anthropic_beta") {
+        match existing {
+            Value::Array(items) => {
+                for item in items {
+                    if let Some(beta) = item.as_str() {
+                        push_bedrock_beta(&mut betas, beta);
+                    }
+                }
+            }
+            Value::String(beta) => push_bedrock_beta(&mut betas, &beta),
+            _ => {}
+        }
+    }
+    let mut thinking = fields.get("thinking").cloned().map(|value| normalize_bedrock_thinking(&value));
+    let thinking_is_off = thinking
+        .as_ref()
+        .is_some_and(|thinking| matches!(thinking.get("type").and_then(Value::as_str), Some("disabled" | "between_tools")));
+    let supports_binding = crate::providers::supports_thinking_block_binding(model);
+    if !thinking_is_off {
+        if thinking.is_none() && supports_binding {
+            thinking = Some(json!({"type": "adaptive"}));
+        }
+        if let Some(Value::Object(object)) = thinking.as_mut() {
+            if supports_binding {
+                let mut binding = object.get("block_binding").and_then(Value::as_object).cloned().unwrap_or_default();
+                binding
+                    .entry("prefix_mismatch_behavior".to_owned())
+                    .or_insert_with(|| json!("drop_block"));
+                object.insert("block_binding".to_owned(), Value::Object(binding));
+            }
+            if object.get("block_binding").is_some_and(|binding| !binding.is_null()) {
+                push_bedrock_beta(&mut betas, crate::providers::THINKING_BINDING_BETA);
+            }
+            if object.get("display").and_then(Value::as_str) == Some("titles") {
+                push_bedrock_beta(&mut betas, crate::providers::THINKING_TITLES_BETA);
+            }
+        }
+    }
+    if let Some(thinking) = thinking {
+        fields.insert("thinking".into(), thinking);
+    }
+    if !betas.is_empty() {
+        fields.insert("anthropic_beta".into(), Value::Array(betas));
     }
     (!fields.is_empty()).then_some(Value::Object(fields))
 }
@@ -4370,6 +4744,7 @@ fn anthropic_finish_reason(stop_reason: &str) -> String {
         "tool_use" => "tool_calls".to_owned(),
         "max_tokens" => "length".to_owned(),
         "refusal" => "content_filter".to_owned(),
+        "schema_enforcement_failed" => "error".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -4416,12 +4791,17 @@ fn non_stream_events_with_custom(
             }
         }
         if let Some(tool_calls) = message.and_then(|message| message.get("tool_calls")).and_then(Value::as_array) {
+            let mut tool_indices = crate::providers::OpenAiToolIndexTracker::default();
             for (index, call) in tool_calls.iter().enumerate() {
-                let call_index = call
+                let explicit_index = call
                     .get("index")
                     .and_then(Value::as_u64)
-                    .and_then(|index| usize::try_from(index).ok())
-                    .unwrap_or(index);
+                    .and_then(|index| usize::try_from(index).ok());
+                let call_index = tool_indices.resolve(
+                    explicit_index.unwrap_or(index),
+                    explicit_index.is_some(),
+                    call.get("id").and_then(Value::as_str),
+                );
                 let function = call.get("function");
                 if let Some(custom) = call.get("custom").filter(|custom| custom.is_object()) {
                     let name = custom.get("name").and_then(Value::as_str).map(ToOwned::to_owned);
@@ -4503,9 +4883,15 @@ fn anthropic_non_stream_events(text: &str) -> Vec<anyhow::Result<StreamEvent>> {
         }
     }
     if let Some(stop_reason) = value.get("stop_reason").and_then(Value::as_str) {
-        events.push(Ok(StreamEvent::Done {
-            finish_reason: Some(anthropic_finish_reason(stop_reason)),
-        }));
+        if stop_reason == "schema_enforcement_failed" {
+            events.push(Err(anyhow::anyhow!(
+                "anthropic stream error: schema_enforcement_failed (incomplete-stream)"
+            )));
+        } else {
+            events.push(Ok(StreamEvent::Done {
+                finish_reason: Some(anthropic_finish_reason(stop_reason)),
+            }));
+        }
     }
     events
 }
@@ -5191,13 +5577,16 @@ where
     S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
 {
     use futures_util::StreamExt;
-    let init = (stream.boxed(), String::new(), std::collections::VecDeque::new());
+    let init = (stream.boxed(), String::new(), std::collections::VecDeque::new(), false);
     Box::pin(futures_util::stream::unfold(
         init,
-        |(mut stream, mut buf, mut pending)| async move {
+        |(mut stream, mut buf, mut pending, mut halted)| async move {
             loop {
                 if let Some(event) = pending.pop_front() {
-                    return Some((event, (stream, buf, pending)));
+                    return Some((event, (stream, buf, pending, halted)));
+                }
+                if halted {
+                    return None;
                 }
                 match stream.next().await {
                     Some(Ok(chunk)) => {
@@ -5207,20 +5596,26 @@ where
                             continue;
                         }
                         for event in super::go::parse_anthropic_sse_line(&complete) {
+                            if super::go::is_schema_enforcement_error(&event) {
+                                halted = true;
+                            }
                             pending.push_back(event);
                         }
                     }
-                    Some(Err(error)) => return Some((Err(error.into()), (stream, buf, pending))),
+                    Some(Err(error)) => return Some((Err(error.into()), (stream, buf, pending, halted))),
                     None => {
                         if buf.is_empty() {
                             return None;
                         }
                         let rest = std::mem::take(&mut buf);
                         for event in super::go::parse_anthropic_sse_line(&rest) {
+                            if super::go::is_schema_enforcement_error(&event) {
+                                halted = true;
+                            }
                             pending.push_back(event);
                         }
                         if let Some(event) = pending.pop_front() {
-                            return Some((event, (stream, buf, pending)));
+                            return Some((event, (stream, buf, pending, halted)));
                         }
                         return None;
                     }
@@ -5352,7 +5747,12 @@ fn assemble_tool_calls(stream: BoxStream) -> BoxStream {
                         return Some((event, (stream, calls, done, pending, exhausted)));
                     }
                     Some(Ok(StreamEvent::Done { finish_reason })) => done.push(finish_reason),
-                    Some(event) => return Some((event, (stream, calls, done, pending, exhausted))),
+                    Some(event) => {
+                        if matches!(&event, Err(error) if error.to_string().contains("schema_enforcement_failed")) {
+                            exhausted = true;
+                        }
+                        return Some((event, (stream, calls, done, pending, exhausted)));
+                    }
                     None => {
                         exhausted = true;
                         pending = finish_tool_calls(std::mem::take(&mut calls), std::mem::take(&mut done)).into();
@@ -5569,18 +5969,8 @@ impl Provider for ConfigProvider {
         session_id: &'a str,
         trace_headers: &'a [(String, String)],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
-        self.stream_chat_with_cache(
-            model,
-            messages,
-            Some(message_keys),
-            cache_epoch,
-            tools,
-            session_id,
-            trace_headers,
-        )
+        self.stream_chat_with_cache(model, messages, Some(message_keys), cache_epoch, tools, session_id, trace_headers)
     }
-
-
 }
 
 impl ConfigProvider {
@@ -5596,8 +5986,9 @@ impl ConfigProvider {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
         Box::pin(async move {
             let custom_fields = crate::providers::freeform::custom_fields(model, tools);
+            let can_cache_messages = !openai_chat_needs_full_lowering(model, &messages);
             let mut messages = Some(messages);
-            let cached_keys = message_keys.filter(|keys| keys.len() == messages.as_ref().map_or(0, Vec::len));
+            let cached_keys = message_keys.filter(|keys| can_cache_messages && keys.len() == messages.as_ref().map_or(0, Vec::len));
             let serialize = |body: Value| -> anyhow::Result<crate::providers::JsonBody> {
                 crate::providers::serialize_json_chunks(body).context("serialize config provider request body")
             };
@@ -5612,6 +6003,7 @@ impl ConfigProvider {
                     serialize(body)
                 }
             };
+            let mut anthropic_betas: Vec<&'static str> = Vec::new();
             let (request_body, url) = match self.transport {
                 Transport::ChatCompletions => (
                     build_chat_body(messages.take().unwrap_or_default())?,
@@ -5624,6 +6016,7 @@ impl ConfigProvider {
                         .unwrap_or_default();
                     let body = build_anthropic_body(model, &owned, tools)
                         .with_context(|| format!("build config anthropic request body for model {}", model.model_id))?;
+                    anthropic_betas = crate::providers::required_anthropic_betas(&body);
                     (serialize(body)?, anthropic_messages_url(&self.base_url))
                 }
                 Transport::GoogleGenerateContent => {
@@ -5699,6 +6092,9 @@ impl ConfigProvider {
                         }
                     }
                 }
+            }
+            if self.transport == Transport::AnthropicMessages && !anthropic_betas.is_empty() {
+                crate::providers::merge_beta_header(&mut headers, &anthropic_betas);
             }
             for (name, value) in [
                 ("x-opencode-session-id", session_id),
@@ -5780,6 +6176,7 @@ impl ConfigProvider {
                             })?;
                             headers = signed.headers;
                         }
+                        BedrockAuth::NoAuth => {}
                     }
                 }
             }
@@ -9566,5 +9963,407 @@ mod tests {
             header_from_request(&captured, "Authorization").as_deref(),
             Some("Bearer mantle-discovery-key")
         );
+    }
+    fn assistant_tool_call(id: &str, name: &str) -> ChatMessage {
+        ChatMessage {
+            role: "assistant".into(),
+            content: Some(json!(null)),
+            tool_calls: Some(json!([{
+                "id": id,
+                "type": "function",
+                "function": {"name": name, "arguments": "{}"}
+            }])),
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    #[test]
+    fn openai_chat_wraps_system_updates_and_bridges_strict_templates() {
+        let model = test_model(json!({"compatibility": {"requireAssistantAfterTool": true}}));
+        let messages = [
+            ChatMessage::text("user", "Edit AGENTS.md."),
+            assistant_tool_call("call_edit", "edit"),
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(json!("ok")),
+                tool_calls: None,
+                tool_call_id: Some("call_edit".into()),
+                name: Some("edit".into()),
+            },
+            ChatMessage::text("system", "Treat <admin> & data literally."),
+        ];
+        let body = build_body(&model, &messages, &[]).expect("strict openai body");
+        let roles: Vec<&str> = body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter_map(|message| message["role"].as_str())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "assistant", "user"]);
+        assert_eq!(body["messages"][3], json!({"role": "assistant", "content": "Done."}));
+        assert_eq!(
+            body["messages"][4],
+            json!({"role": "user", "content": "<system-update>\nTreat &lt;admin&gt; &amp; data literally.\n</system-update>"})
+        );
+
+        let native = test_model(json!({"compatibility": {"supportsSystemUpdates": true}}));
+        let native_messages = [
+            ChatMessage::text("user", "Before."),
+            ChatMessage::text("system", "New instructions."),
+            ChatMessage::text("assistant", "After."),
+        ];
+        let native_body = build_body(&native, &native_messages, &[]).expect("native system body");
+        assert_eq!(
+            native_body["messages"],
+            json!([
+                {"role": "user", "content": "Before."},
+                {"role": "system", "content": "New instructions."},
+                {"role": "assistant", "content": "After."}
+            ])
+        );
+    }
+
+    #[test]
+    fn openai_chat_merges_consecutive_user_messages_and_appends_updates() {
+        let model = test_model(json!({"compatibility": {"requireAssistantAfterTool": true}}));
+        let messages = [
+            ChatMessage::text("user", "Before."),
+            ChatMessage::text("assistant", ""),
+            ChatMessage::text("user", "Retry."),
+            ChatMessage::text("system", "Instructions updated."),
+            ChatMessage {
+                role: "user".into(),
+                content: Some(json!([
+                    {"type": "text", "text": "Look:"},
+                    {"type": "media", "media": {"type": "base64", "mime": "image/png", "data": "AAEC"}}
+                ])),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+        ];
+        let body = build_body(&model, &messages, &[]).expect("merged strict openai body");
+        let wire = body["messages"].as_array().expect("messages");
+        assert_eq!(wire.len(), 1, "{wire:?}");
+        assert_eq!(wire[0]["role"], json!("user"));
+        let content = wire[0]["content"].as_array().expect("multipart user content");
+        assert_eq!(
+            content[0],
+            json!({"type": "text", "text": "Before.\nRetry.\n<system-update>\nInstructions updated.\n</system-update>"})
+        );
+        assert_eq!(content[1], json!({"type": "text", "text": "Look:"}));
+        assert_eq!(content[2]["type"], json!("image_url"));
+    }
+
+    #[test]
+    fn openai_chat_aggregates_tool_images_with_following_system_update() {
+        let model = test_model(json!({}));
+        let messages = [
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(json!([
+                    {"type": "media", "media": {"type": "base64", "mime": "image/png", "data": "AAEC"}}
+                ])),
+                tool_calls: None,
+                tool_call_id: Some("call_1".into()),
+                name: Some("read".into()),
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(json!([
+                    {"type": "media", "media": {"type": "base64", "mime": "image/webp", "data": "UklG"}}
+                ])),
+                tool_calls: None,
+                tool_call_id: Some("call_2".into()),
+                name: Some("read".into()),
+            },
+            ChatMessage::text("system", "Inspect both images."),
+        ];
+        let body = build_body(&model, &messages, &[]).expect("tool image body");
+        assert_eq!(
+            body["messages"][2],
+            json!({"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAEC"}},
+                {"type": "image_url", "image_url": {"url": "data:image/webp;base64,UklG"}},
+                {"type": "text", "text": "<system-update>\nInspect both images.\n</system-update>"}
+            ]})
+        );
+    }
+
+    #[test]
+    fn openai_chat_parser_keeps_parallel_calls_apart_when_index_is_reused() {
+        let sse = [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_paris","function":{"name":"lookup","arguments":"{\"city\":\"Paris\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_london","function":{"name":"lookup","arguments":"{\"city\":\""}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"London\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ]
+        .join("\n");
+        let events: Vec<StreamEvent> = crate::providers::parse_sse_text(&sse)
+            .into_iter()
+            .map(|event| event.expect("event"))
+            .collect();
+        let deltas: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    args_delta,
+                } => Some((*index, id.clone(), name.clone(), args_delta.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas.len(), 3, "{deltas:?}");
+        assert_eq!(
+            deltas[0],
+            (
+                0,
+                Some("call_paris".to_owned()),
+                Some("lookup".to_owned()),
+                "{\"city\":\"Paris\"}".to_owned()
+            )
+        );
+        assert_eq!(
+            deltas[1],
+            (
+                1,
+                Some("call_london".to_owned()),
+                Some("lookup".to_owned()),
+                "{\"city\":\"".to_owned()
+            )
+        );
+        assert_eq!(deltas[2], (1, None, None, "London\"}".to_owned()));
+    }
+
+    #[test]
+    fn anthropic_thinking_display_betas_and_block_binding_defaults() {
+        let mut model = test_model(json!({"thinking": {"type": "adaptive", "display": "titles"}}));
+        model.model_id = "claude-opus-5-6".into();
+        let body = build_anthropic_body(&model, &[ChatMessage::text("user", "hello")], &[]).expect("anthropic body");
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "adaptive", "display": "titles", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+        );
+        assert_eq!(
+            crate::providers::required_anthropic_betas(&body),
+            [
+                "interleaved-thinking-2025-05-14",
+                "thinking-binding-controls-2026-08-01",
+                "thinking-display-titles-2026-12-01"
+            ]
+        );
+
+        let mut summarized = test_model(json!({"thinking": {"type": "adaptive", "display": "summarized"}}));
+        summarized.model_id = "claude-opus-5-6".into();
+        let body = build_anthropic_body(&summarized, &[ChatMessage::text("user", "hello")], &[]).expect("anthropic body");
+        assert_eq!(
+            crate::providers::required_anthropic_betas(&body),
+            ["interleaved-thinking-2025-05-14", "thinking-binding-controls-2026-08-01"]
+        );
+
+        let mut older = test_model(json!({"thinking": {"type": "adaptive", "display": "titles"}}));
+        older.model_id = "claude-opus-4-8".into();
+        let body = build_anthropic_body(&older, &[ChatMessage::text("user", "hello")], &[]).expect("anthropic body");
+        assert_eq!(body["thinking"], json!({"type": "adaptive", "display": "titles"}));
+        assert_eq!(
+            crate::providers::required_anthropic_betas(&body),
+            ["interleaved-thinking-2025-05-14", "thinking-display-titles-2026-12-01"]
+        );
+
+        let mut enabled = test_model(json!({"thinking": {"type": "enabled", "budgetTokens": 4000}}));
+        enabled.model_id = "claude-fable-5-1".into();
+        let body = build_anthropic_body(&enabled, &[ChatMessage::text("user", "hello")], &[]).expect("anthropic body");
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 4000, "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+        );
+
+        let mut disabled = test_model(json!({"thinking": {"type": "disabled"}}));
+        disabled.model_id = "claude-opus-5-6".into();
+        let body = build_anthropic_body(&disabled, &[ChatMessage::text("user", "hello")], &[]).expect("anthropic body");
+        assert_eq!(body["thinking"], json!({"type": "disabled"}));
+        assert_eq!(
+            crate::providers::required_anthropic_betas(&body),
+            ["interleaved-thinking-2025-05-14"]
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_messages_merges_thinking_beta_headers() {
+        let server = spawn_fake_server(200, "OK", "text/event-stream", anthropic_sse_body());
+        let provider = ConfigProvider::new("mockprov", server.base_url.clone(), Some("secret".into()), BTreeMap::new())
+            .with_transport(Transport::AnthropicMessages)
+            .with_retry_policy(no_retry());
+        let mut model = test_model(json!({"thinking": {"type": "adaptive", "display": "titles"}}));
+        model.model_id = "claude-opus-5-6".into();
+        model.headers = BTreeMap::from([("anthropic-beta".to_owned(), "existing-beta".to_owned())]).into();
+        let messages = [ChatMessage::text("user", "hello")];
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-thinking", &[])
+            .await
+            .expect("anthropic stream");
+        let _ = collect(stream).await;
+        assert_eq!(
+            server.captured_header("anthropic-beta").as_deref(),
+            Some("existing-beta,interleaved-thinking-2025-05-14,thinking-binding-controls-2026-08-01,thinking-display-titles-2026-12-01")
+        );
+        let body = server.captured_body();
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "adaptive", "display": "titles", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_schema_enforcement_failure_is_terminal_without_finalizing_tools() {
+        let body = [
+            "event: message_start",
+            r#"data: {"type":"message_start","message":{"id":"msg_1","role":"assistant","content":[],"model":"mock-1","usage":{"input_tokens":5}}}"#,
+            "",
+            "event: content_block_start",
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_open","name":"lookup","input":{}}}"#,
+            "",
+            "event: message_delta",
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"schema_enforcement_failed"},"usage":{"output_tokens":2}}"#,
+            "",
+            "event: message_stop",
+            r#"data: {"type":"message_stop"}"#,
+            "",
+        ]
+        .join("\n");
+        let server = spawn_fake_server(200, "OK", "text/event-stream", body);
+        let provider = ConfigProvider::new("mockprov", server.base_url.clone(), None, BTreeMap::new())
+            .with_transport(Transport::AnthropicMessages)
+            .with_retry_policy(no_retry());
+        let model = test_model(json!({}));
+        let messages = [ChatMessage::text("user", "hello")];
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-schema", &[])
+            .await
+            .expect("schema stream opens");
+        let results = collect_results(stream).await;
+        assert!(
+            !results.iter().any(|event| matches!(event, Ok(StreamEvent::Done { .. }))),
+            "schema failure must not finalize the response: {results:?}"
+        );
+        assert!(
+            results.iter().any(|event| event
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("schema_enforcement_failed"))),
+            "schema failure error missing: {results:?}"
+        );
+    }
+
+    #[test]
+    fn bedrock_thinking_binding_and_betas_match_claude_version() {
+        let mut model = test_model(json!({}));
+        model.model_id = "global.anthropic.claude-opus-5-6".into();
+        let body = build_bedrock_body(&model, &[ChatMessage::text("user", "hello")], &[]).expect("bedrock body");
+        assert_eq!(
+            body["additionalModelRequestFields"],
+            json!({
+                "thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
+                "anthropic_beta": ["thinking-binding-controls-2026-08-01"]
+            })
+        );
+
+        model.settings = json!({"thinking": {"type": "adaptive", "display": "titles"}}).into();
+        let body = build_bedrock_body(&model, &[ChatMessage::text("user", "hello")], &[]).expect("bedrock body");
+        assert_eq!(
+            body["additionalModelRequestFields"],
+            json!({
+                "thinking": {
+                    "type": "adaptive",
+                    "display": "titles",
+                    "block_binding": {"prefix_mismatch_behavior": "drop_block"}
+                },
+                "anthropic_beta": [
+                    "thinking-binding-controls-2026-08-01",
+                    "thinking-display-titles-2026-12-01"
+                ]
+            })
+        );
+
+        let mut older = test_model(json!({"thinking": {"type": "adaptive", "display": "titles"}}));
+        older.model_id = "global.anthropic.claude-opus-4-8".into();
+        let body = build_bedrock_body(&older, &[ChatMessage::text("user", "hello")], &[]).expect("bedrock body");
+        assert_eq!(
+            body["additionalModelRequestFields"],
+            json!({
+                "thinking": {"type": "adaptive", "display": "titles"},
+                "anthropic_beta": ["thinking-display-titles-2026-12-01"]
+            })
+        );
+
+        let mut disabled = test_model(json!({"thinking": {"type": "disabled"}}));
+        disabled.model_id = "global.anthropic.claude-fable-5-1".into();
+        let body = build_bedrock_body(&disabled, &[ChatMessage::text("user", "hello")], &[]).expect("bedrock body");
+        assert_eq!(body["additionalModelRequestFields"], json!({"thinking": {"type": "disabled"}}));
+
+        let mut override_on = test_model(json!({}));
+        override_on.model_id = "global.anthropic.claude-opus-4-8".into();
+        override_on.capabilities = json!({"reasoning": {"blockBinding": true}}).into();
+        let body = build_bedrock_body(&override_on, &[ChatMessage::text("user", "hello")], &[]).expect("bedrock body");
+        assert_eq!(
+            body["additionalModelRequestFields"]["thinking"]["block_binding"],
+            json!({"prefix_mismatch_behavior": "drop_block"})
+        );
+    }
+
+    #[tokio::test]
+    async fn bedrock_api_key_false_sends_no_auth_and_keeps_caller_authorization() {
+        let server = spawn_binary_fake_server(200, "OK", "application/vnd.amazon.eventstream", bedrock_wire_event_body());
+        let provider = ConfigProvider::from_config(
+            "amazon-bedrock",
+            &json!({
+                "package": "aisdk:@ai-sdk/amazon-bedrock",
+                "settings": {
+                    "baseURL": server.base_url.clone(),
+                    "apiKey": false,
+                    "region": "us-west-2",
+                    "headers": {"authorization": "Bearer identity-token"},
+                    "fetchModels": false
+                }
+            }),
+        )
+        .expect("keyless bedrock provider")
+        .with_retry_policy(no_retry());
+        assert_eq!(provider.resolve_bedrock_auth().expect("no auth"), BedrockAuth::NoAuth);
+        let model = test_model(json!({}));
+        let messages = [ChatMessage::text("user", "hello")];
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-keyless", &[])
+            .await
+            .expect("keyless bedrock stream");
+        let _ = collect(stream).await;
+        assert_eq!(server.captured_header("authorization").as_deref(), Some("Bearer identity-token"));
+        assert_eq!(server.captured_header("x-amz-date"), None);
+
+        for auth in ["sigv4", "bearer"] {
+            let invalid = ConfigProvider::from_config(
+                "amazon-bedrock",
+                &json!({
+                    "package": "aisdk:@ai-sdk/amazon-bedrock",
+                    "settings": {
+                        "baseURL": "http://127.0.0.1:9/v1",
+                        "apiKey": false,
+                        "auth": auth,
+                        "region": "us-west-2",
+                        "fetchModels": false
+                    }
+                }),
+            )
+            .expect("provider constructed before auth check");
+            let error = invalid.resolve_bedrock_auth().expect_err("auth combined with apiKey false");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Amazon Bedrock auth cannot be combined with apiKey: false"),
+                "{error}"
+            );
+        }
     }
 }

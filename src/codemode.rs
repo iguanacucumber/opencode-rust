@@ -17,8 +17,8 @@ use std::time::Duration;
 
 pub(crate) const TOOL_NAME: &str = "execute";
 
-/// Upstream `CodeModeTool.description(full, repl, wait)`.
-pub(crate) fn execute_description(full: bool, repl: bool, wait: bool) -> String {
+/// Upstream `CodeModeTool.description(full, repl)`.
+pub(crate) fn execute_description(full: bool, repl: bool) -> String {
     [
         if full {
             "Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose results."
@@ -33,9 +33,9 @@ pub(crate) fn execute_description(full: bool, repl: bool, wait: bool) -> String 
             "Each call is a fresh program; nothing carries over from earlier calls."
         },
         if full {
-            "`fetch` does HTTP; `Bun.file`, `Bun.write` and `Bun.Glob` replace Node's `fs`. No imports or timers (no `setTimeout` or sleep). All other external access is via `tools`."
+            "Use `fetch` for HTTP requests, and `Bun.file`, `Bun.write`, and `Bun.Glob` instead of Node's `fs`. Imports and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`."
         } else {
-            "`fetch` does HTTP. No imports, direct filesystem access or timers (no `setTimeout` or sleep). All other external access is via `tools`."
+            "Use `fetch` for HTTP requests. Imports, direct filesystem access, and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`."
         },
         "Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>[\"tool-name\"](input)`.",
         "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.",
@@ -44,11 +44,7 @@ pub(crate) fn execute_description(full: bool, repl: bool, wait: bool) -> String 
     .into_iter()
     .chain(if full {
         vec![
-            if wait {
-                "If a script is still running after its timeout (2 minutes by default), it moves to the background and keeps going; `background: true` starts it there. Until it finishes, do other work, or call the top-level `wait` tool when you have nothing else to do to block and get its result. Don't poll, sleep, or run it again."
-            } else {
-                "If a script is still running after its timeout (2 minutes by default), it moves to the background and keeps going; `background: true` starts it there. You will be notified when it finishes. Don't poll, sleep, or run it again."
-            },
+            "If a script is still running after its timeout (2 minutes by default), it moves to the background and keeps going; `background: true` starts it there. You will be notified when it finishes. Don't poll, sleep, or run it again.",
             "Put multi-line text in an input block and read it as `inputs.<name>`; nothing in it needs escaping. Pick a tag absent from the text and close with a line of just that tag, not a comment; for a trailing newline, leave an empty line before it.",
             "// @input: readme <<'END'",
             "Run `npm run ${task}` from C:\\work\\app",
@@ -63,7 +59,7 @@ pub(crate) fn execute_description(full: bool, repl: bool, wait: bool) -> String 
     .join("\n")
 }
 
-pub(crate) fn execute_tool_def(full: bool, repl: bool, wait: bool) -> ToolDef {
+pub(crate) fn execute_tool_def(full: bool, repl: bool) -> ToolDef {
     let parameters = if full {
         json!({
             "type": "object",
@@ -90,7 +86,7 @@ pub(crate) fn execute_tool_def(full: bool, repl: bool, wait: bool) -> ToolDef {
     };
     ToolDef {
         name: TOOL_NAME.to_string(),
-        description: execute_description(full, repl, wait),
+        description: execute_description(full, repl),
         parameters,
         freeform: Some(json!({"type": "text", "field": "code"})),
     }
@@ -114,10 +110,7 @@ pub(crate) fn catalog_instructions(directory: &str, full_codemode: bool, codemod
         }
     }
     let mut lines: Vec<String> = Vec::new();
-    for def in defs
-        .iter()
-        .filter(|def| def.name != TOOL_NAME && def.name != "wait" && def.name != "cancel")
-    {
+    for def in defs.iter().filter(|def| def.name != TOOL_NAME && def.name != "cancel") {
         let first = def.description.lines().next().unwrap_or("").trim();
         let sentence = first
             .split_once(". ")
@@ -413,9 +406,8 @@ struct PendingReplSnapshot {
     snapshot: String,
 }
 
-static PENDING_REPL_SNAPSHOTS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, PendingReplSnapshot>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static PENDING_REPL_SNAPSHOTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, PendingReplSnapshot>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 fn repl_kv_key(session_id: &str) -> String {
     format!("{REPL_KV_PREFIX}{session_id}")
@@ -433,13 +425,7 @@ fn read_persisted_repl(db: &crate::storage::Db, session_id: &str) -> Option<Pers
     })
 }
 
-fn write_persisted_repl(
-    db: &crate::storage::Db,
-    session_id: &str,
-    mode_key: &str,
-    visible_seq: i64,
-    snapshot: &str,
-) {
+fn write_persisted_repl(db: &crate::storage::Db, session_id: &str, mode_key: &str, visible_seq: i64, snapshot: &str) {
     let value = json!({
         "modeKey": mode_key,
         "visibleSeq": visible_seq,
@@ -492,11 +478,7 @@ pub(crate) fn record_repl_snapshot(
     if result_kind == "error" && existing.is_none() && !repl_snapshot_has_bindings(&snapshot) {
         return;
     }
-    let seq = engine
-        .db
-        .message_seq(session_id, assistant_id)
-        .ok()
-        .flatten();
+    let seq = engine.db.message_seq(session_id, assistant_id).ok().flatten();
     if let Some(seq) = seq {
         let visible_seq = existing
             .as_ref()
@@ -505,17 +487,14 @@ pub(crate) fn record_repl_snapshot(
             .unwrap_or(seq);
         write_persisted_repl(&engine.db, session_id, mode_key, visible_seq, &snapshot);
     } else {
-        PENDING_REPL_SNAPSHOTS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(
-                session_id.to_string(),
-                PendingReplSnapshot {
-                    assistant_id: assistant_id.to_string(),
-                    mode_key: mode_key.to_string(),
-                    snapshot,
-                },
-            );
+        PENDING_REPL_SNAPSHOTS.lock().unwrap_or_else(|error| error.into_inner()).insert(
+            session_id.to_string(),
+            PendingReplSnapshot {
+                assistant_id: assistant_id.to_string(),
+                mode_key: mode_key.to_string(),
+                snapshot,
+            },
+        );
     }
 }
 
@@ -534,35 +513,19 @@ pub(crate) fn flush_pending_repl_snapshot(engine: &Engine, session_id: &str) {
         .message_seq(session_id, &pending.assistant_id)
         .ok()
         .flatten()
-        .unwrap_or_else(|| {
-            engine
-                .db
-                .next_message_seq(session_id)
-                .unwrap_or(1)
-                .saturating_sub(1)
-        });
+        .unwrap_or_else(|| engine.db.next_message_seq(session_id).unwrap_or(1).saturating_sub(1));
     let visible_seq = existing
         .as_ref()
         .filter(|state| state.mode_key == pending.mode_key)
         .map(|state| state.visible_seq.max(seq))
         .unwrap_or(seq);
-    write_persisted_repl(
-        &engine.db,
-        session_id,
-        &pending.mode_key,
-        visible_seq,
-        &pending.snapshot,
-    );
+    write_persisted_repl(&engine.db, session_id, &pending.mode_key, visible_seq, &pending.snapshot);
 }
 
 /// Whether the session's REPL for `mode_key` has no warm or restorable state.
 pub(crate) fn repl_is_empty(db: &crate::storage::Db, session_id: &str, mode_key: &str) -> bool {
     let exact = format!("{session_id}\u{0}{mode_key}");
-    if REPL_HANDLES
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .contains_key(&exact)
-    {
+    if REPL_HANDLES.lock().unwrap_or_else(|error| error.into_inner()).contains_key(&exact) {
         return false;
     }
     match read_persisted_repl(db, session_id) {
@@ -589,12 +552,7 @@ pub(crate) fn repl_release_from(db: &crate::storage::Db, session_id: &str, bound
     }
 }
 
-pub(crate) fn repl_fork(
-    db: &crate::storage::Db,
-    source_id: &str,
-    target_id: &str,
-    through_seq: Option<i64>,
-) {
+pub(crate) fn repl_fork(db: &crate::storage::Db, source_id: &str, target_id: &str, through_seq: Option<i64>) {
     forget_repl_session(target_id);
     if source_id == target_id {
         return;
@@ -608,13 +566,7 @@ pub(crate) fn repl_fork(
     if state.visible_seq > through_seq {
         return;
     }
-    write_persisted_repl(
-        db,
-        target_id,
-        &state.mode_key,
-        state.visible_seq,
-        &state.snapshot,
-    );
+    write_persisted_repl(db, target_id, &state.mode_key, state.visible_seq, &state.snapshot);
 }
 
 pub(crate) const REPL_NOTICE_KIND: &str = "repl-reset";
@@ -626,28 +578,20 @@ pub(crate) const REPL_EMPTY_NOTICE: &str = "The Code Mode REPL is empty: variabl
 pub(crate) fn needs_empty_notice(messages: &[Value]) -> bool {
     for message in messages.iter().rev() {
         let ty = message.get("type").and_then(Value::as_str).unwrap_or("");
-        if ty == "synthetic"
-            && message
-                .pointer("/metadata/notice")
-                .and_then(Value::as_str)
-                == Some(REPL_NOTICE_KIND)
-        {
+        if ty == "synthetic" && message.pointer("/metadata/notice").and_then(Value::as_str) == Some(REPL_NOTICE_KIND) {
             return false;
         }
         if ty == "compaction" && message.get("status").and_then(Value::as_str) == Some("completed") {
             return true;
         }
         if ty == "assistant"
-            && message
-                .get("content")
-                .and_then(Value::as_array)
-                .is_some_and(|parts| {
-                    parts.iter().any(|part| {
-                        part.get("type").and_then(Value::as_str) == Some("tool")
-                            && part.get("name").and_then(Value::as_str) == Some(TOOL_NAME)
-                            && part.pointer("/state/status").and_then(Value::as_str) == Some("completed")
-                    })
+            && message.get("content").and_then(Value::as_array).is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part.get("type").and_then(Value::as_str) == Some("tool")
+                        && part.get("name").and_then(Value::as_str) == Some(TOOL_NAME)
+                        && part.pointer("/state/status").and_then(Value::as_str) == Some("completed")
                 })
+            })
         {
             return true;
         }
@@ -2014,7 +1958,7 @@ fn evaluate_program(code: &str, config: Value, bridge: HostBridge) -> JsProgramR
                 logs,
                 warnings,
                 snapshot: None,
-},
+            },
             Err((error, _parse)) => JsProgramResult {
                 kind: "error".into(),
                 raw: None,
@@ -2022,7 +1966,7 @@ fn evaluate_program(code: &str, config: Value, bridge: HostBridge) -> JsProgramR
                 logs,
                 warnings,
                 snapshot: None,
-},
+            },
         }
     })
 }
@@ -2606,7 +2550,7 @@ fn eval_program_in_ctx(ctx: &rquickjs::Ctx<'_>, code: &str) -> JsProgramResult {
             logs,
             warnings,
             snapshot: None,
-},
+        },
         Err(error) => JsProgramResult {
             kind: "error".into(),
             raw: None,
@@ -2614,7 +2558,7 @@ fn eval_program_in_ctx(ctx: &rquickjs::Ctx<'_>, code: &str) -> JsProgramResult {
             logs,
             warnings,
             snapshot: None,
-},
+        },
     }
 }
 
@@ -2671,9 +2615,7 @@ fn repl_thread_main(rx: std_mpsc::Receiver<ReplRequest>) {
                 }
                 if let Some(snapshot) = initial_snapshot.as_deref() {
                     let literal = serde_json::to_string(snapshot).unwrap_or_else(|_| "\"{}\"".to_string());
-                    let _ = ctx.eval::<rquickjs::Value, _>(format!(
-                        "globalThis.__opencode_restore_repl({literal})"
-                    ));
+                    let _ = ctx.eval::<rquickjs::Value, _>(format!("globalThis.__opencode_restore_repl({literal})"));
                 }
                 initialized = true;
             } else {
@@ -2749,10 +2691,7 @@ fn evaluate_repl_program(
     match tx.send(request.take().expect("request present")) {
         Ok(()) => {}
         Err(_) => {
-            REPL_HANDLES
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(key);
+            REPL_HANDLES.lock().unwrap_or_else(|error| error.into_inner()).remove(key);
             let tx = match repl_sender(key, location) {
                 Ok(tx) => tx,
                 Err(error) => return error_program_result(error),
@@ -2915,12 +2854,6 @@ fn cap_input(input: &Value, shown: &mut usize) -> Option<Value> {
     }
 }
 
-fn wait_offered(directory: &str) -> bool {
-    crate::config::feature_flag_enabled(directory, "full_codemode")
-        && crate::config::feature_flag_enabled(directory, "codemode_wait")
-        && !crate::config::feature_flag_enabled(directory, "subagent_join")
-}
-
 fn error_outcome(message: String) -> ExecuteOutcome {
     ExecuteOutcome {
         output_text: message.clone(),
@@ -3069,9 +3002,7 @@ async fn run_codemode_program(
             }
         }
     };
-    if repl_enabled
-        && let Some(snapshot) = js_result.snapshot.clone()
-    {
+    if repl_enabled && let Some(snapshot) = js_result.snapshot.clone() {
         record_repl_snapshot(&engine, &session_id, &message_id, &mode_key, snapshot, &js_result.kind);
     }
     let (output_text, error) = format_result(&js_result, &records);
@@ -3386,11 +3317,7 @@ pub(crate) async fn execute(
             time_updated: now,
         });
     }
-    let hint = if wait_offered(&directory) {
-        " Do other work meanwhile, or call `wait` when you have nothing else to do; don't poll, sleep, or run it again."
-    } else {
-        " You'll be notified when it finishes. Don't poll, sleep, or run it again."
-    };
+    let hint = " You'll be notified when it finishes. Don't poll, sleep, or run it again.";
     if background {
         tokio::spawn(deliver_codemode_job(
             engine.clone(),
@@ -4121,15 +4048,18 @@ mod tests {
     #[test]
     fn repl_fork_release_and_empty_notice_predicate() {
         let db = crate::storage::Db::in_memory().unwrap();
-        write_persisted_repl(&db, "ses_src", "full:plain", 5, r#"{"bindings":[{"name":"x","kind":"json","value":1}]}"#);
+        write_persisted_repl(
+            &db,
+            "ses_src",
+            "full:plain",
+            5,
+            r#"{"bindings":[{"name":"x","kind":"json","value":1}]}"#,
+        );
         assert!(!repl_is_empty(&db, "ses_src", "full:plain"));
         assert!(repl_is_empty(&db, "ses_src", "full:agents"));
         repl_fork(&db, "ses_src", "ses_fork", Some(5));
         assert!(!repl_is_empty(&db, "ses_fork", "full:plain"));
-        assert_eq!(
-            read_persisted_repl(&db, "ses_fork").unwrap().visible_seq,
-            5
-        );
+        assert_eq!(read_persisted_repl(&db, "ses_fork").unwrap().visible_seq, 5);
         // Mid-history fork before the latest cell leaves the fork empty.
         repl_fork(&db, "ses_src", "ses_early", Some(4));
         assert!(repl_is_empty(&db, "ses_early", "full:plain"));

@@ -16,8 +16,8 @@ route boundary, leaf-first (providers → session → tools → remaining tags).
   i64/f64 choice: tokens/costs i64), `null` vs missing (`Option` +
   `skip_serializing_if` decided per field in types.rs), JS sort order not
   reproduced where observed, exceptions → named Rust errors at boundaries.
-- Source of truth: upstream `anomalyco/opencode` @ v2.5.1, `/openapi.json`
-  (171 paths / 212 ops / 626 schemas locally).
+- Source of truth: upstream `anomalyco/opencode` @ v2.6.7, `/openapi.json`
+  (174 paths / 214 ops / 628 schemas locally).
 - Deliberately not ported (yet): plugin JS runtime execution, voice WebRTC,
   machine/push/space experimental surfaces — routes exist with parity shapes,
   implementations follow in later phases (recorded here, not silently).

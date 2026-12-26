@@ -5,7 +5,7 @@
 //! stub-vs-upstream divergences pinned here are documented in
 //! `docs/official-classification.md`. The four `*_stub_shape` tests
 //! below pin the earliest landed shapes; the five un-ignored ports
-//! after them (env-secret gating+CRUD, automation create/run,
+//! after them (automation create/run,
 //! heap-dump snapshots, push device CRUD, space SSE) assert the
 //! landed `src/routes_misc.rs` / `src/space.rs` / `src/main.rs`
 //! event-stream behaviour end to end, with the upstream assertions
@@ -567,25 +567,6 @@ fn ws_upgrade_status(port: u16, path: &str) -> u16 {
         .nth(1)
         .and_then(|token| token.parse().ok())
         .unwrap_or_else(|| panic!("ws upgrade probe got no status line: {text}"))
-}
-
-/// Upstream: `env-secret.test.ts:44-92` — gated list behind
-/// `experimental.env_secrets`, write-only CRUD, `EnvSecret.Summary`
-/// (`{name, scope}`) values never echoing the secret.
-/// Rust stub (`src/routes_misc.rs:699`, `accept_list`): ungated
-/// `GET /api/experimental/secret` → `{location, data:[]}`; the extra
-/// `location` envelope diverges from the spec `{data:[…]}` shape.
-#[test]
-fn env_secret_list_empty_stub_shape() {
-    let server = start_server();
-    let (status, body) = http_request("GET", server.port, "/api/experimental/secret?projectID=test-project", None);
-    // gated by default (experimental.env_secrets off): 403 ForbiddenError upstream
-    assert_eq!(status, 403, "env_secret gated body: {body}");
-    assert_contains(&body, "\"ForbiddenError\"", "env_secret gated tag");
-    assert!(
-        !body.contains("sk_"),
-        "env_secret_list_empty_stub_shape: no secret material may leak: {body}"
-    );
 }
 
 /// Upstream: `automation.test.ts:84-98,172-189` — list by session /
@@ -1360,17 +1341,10 @@ fn automation_workspace_closed_worker_and_missing_directory_gates() {
         assert_eq!(status, 200, "session create body: {response}");
         json_id_with_prefix(&response, "ses_")
     };
-    let create_automation = |payload: &str| -> (u16, String) {
-        http_request("POST", server.port, "/api/experimental/automation", Some(payload))
-    };
-    let run_automation = |id: &str| -> (u16, String) {
-        http_request(
-            "POST",
-            server.port,
-            &format!("/api/experimental/automation/{id}/run"),
-            Some(""),
-        )
-    };
+    let create_automation =
+        |payload: &str| -> (u16, String) { http_request("POST", server.port, "/api/experimental/automation", Some(payload)) };
+    let run_automation =
+        |id: &str| -> (u16, String) { http_request("POST", server.port, &format!("/api/experimental/automation/{id}/run"), Some("")) };
 
     // Every action type is refused when the owning session is confined to a
     // workspace environment.
@@ -1408,9 +1382,7 @@ fn automation_workspace_closed_worker_and_missing_directory_gates() {
         "POST",
         server.port,
         &format!("/api/session/{updating_session}/move"),
-        Some(&format!(
-            "{{\"directory\":\"{dir}\",\"workspaceID\":\"wrk_automation_update\"}}"
-        )),
+        Some(&format!("{{\"directory\":\"{dir}\",\"workspaceID\":\"wrk_automation_update\"}}")),
     );
     assert_eq!(status, 204, "move owner into workspace body: {body}");
     let (status, body) = http_request(
@@ -1437,9 +1409,7 @@ fn automation_workspace_closed_worker_and_missing_directory_gates() {
         "POST",
         server.port,
         &format!("/api/session/{shell_session}/move"),
-        Some(&format!(
-            "{{\"directory\":\"{dir}\",\"workspaceID\":\"wrk_automation_shell\"}}"
-        )),
+        Some(&format!("{{\"directory\":\"{dir}\",\"workspaceID\":\"wrk_automation_shell\"}}")),
     );
     assert_eq!(status, 204, "move shell owner into workspace body: {body}");
     let (status, body) = run_automation(&confined_shell_id);
@@ -1463,9 +1433,7 @@ fn automation_workspace_closed_worker_and_missing_directory_gates() {
         "POST",
         server.port,
         &format!("/api/session/{code_session}/move"),
-        Some(&format!(
-            "{{\"directory\":\"{dir}\",\"workspaceID\":\"wrk_automation_run\"}}"
-        )),
+        Some(&format!("{{\"directory\":\"{dir}\",\"workspaceID\":\"wrk_automation_run\"}}")),
     );
     assert_eq!(status, 204, "move code owner into workspace body: {body}");
     let (status, body) = run_automation(&confined_code_id);
@@ -1505,12 +1473,7 @@ fn automation_workspace_closed_worker_and_missing_directory_gates() {
         &format!("\"lastOutput\":\"Session is closed and read-only: {closed_session}\""),
         "closed target message",
     );
-    let (status, inbox) = http_request(
-        "GET",
-        server.port,
-        &format!("/api/session/{closed_session}/inbox"),
-        None,
-    );
+    let (status, inbox) = http_request("GET", server.port, &format!("/api/session/{closed_session}/inbox"), None);
     assert_eq!(status, 200, "closed target inbox body: {inbox}");
     assert_contains(&inbox, "\"data\":[]", "closed target admitted no prompt");
 
@@ -1544,9 +1507,7 @@ fn automation_workspace_closed_worker_and_missing_directory_gates() {
     let ephemeral = server.directory.join("ephemeral-automation-dir");
     std::fs::create_dir_all(&ephemeral).expect("create ephemeral dir");
     let ephemeral_string = ephemeral.display().to_string();
-    let ephemeral_session = create_session(&format!(
-        "{{\"location\":{{\"directory\":\"{ephemeral_string}\"}}}}"
-    ));
+    let ephemeral_session = create_session(&format!("{{\"location\":{{\"directory\":\"{ephemeral_string}\"}}}}"));
     let (status, body) = create_automation(&format!(
         "{{\"sessionID\":\"{ephemeral_session}\",\"name\":\"poll\",\"trigger\":{{\"type\":\"every\",\"every\":\"1 hour\"}},\"action\":{{\"type\":\"prompt\",\"prompt\":\"poll\"}}}}"
     ));
@@ -1583,137 +1544,6 @@ fn browser_tunnel_upgrade_refused_without_plugin() {
         status, 403,
         "browser tunnel upgrade without ticket/plugin must be refused 403, got {status}"
     );
-}
-
-/// A-class file, ported: gating + write-only CRUD —
-/// `env-secret.test.ts:44-106` (403 `ForbiddenError` while disabled,
-/// set/list/remove, values never echoed, rotation keeps the id,
-/// project scope without `projectID` is 400, re-disable re-locks).
-/// Upstream enables via `PATCH /api/experimental/config`
-/// (`experimental.config.update`); this port writes the served
-/// directory's `opencode.json` instead, which `env_secrets_enabled`
-/// (`src/routes_misc.rs:2254`) checks first — the PATCH overlay
-/// (l.2226-2231) would write the developer's real global config file.
-#[test]
-fn env_secret_gating_crud() {
-    let server = start_server();
-    let list_path = "/api/experimental/secret?projectID=test-project";
-    // Disabled by default: list and set are both 403 ForbiddenError.
-    let (status, body) = http_request("GET", server.port, list_path, None);
-    assert_eq!(status, 403, "env_secret gated list body: {body}");
-    assert_contains(&body, "\"ForbiddenError\"", "env_secret gated list tag");
-    let (status, body) = http_request(
-        "PUT",
-        server.port,
-        "/api/experimental/secret",
-        Some("{\"name\":\"ELEVENLABS_API_KEY\",\"value\":\"sk_global_top_secret_1234\",\"scope\":\"global\"}"),
-    );
-    assert_eq!(status, 403, "env_secret gated set body: {body}");
-    assert_contains(&body, "\"ForbiddenError\"", "env_secret gated set tag");
-
-    // Opt in via experimental.env_secrets in the served directory config.
-    write_dir_config(&server, "{\"experimental\":{\"env_secrets\":true}}");
-
-    let global_value = "sk_global_top_secret_1234";
-    let project_value = "sk_project_top_secret_5678";
-    let rotated_value = "sk_project_rotated_9999";
-    let (status, body) = http_request(
-        "PUT",
-        server.port,
-        "/api/experimental/secret",
-        Some(&format!(
-            "{{\"name\":\"ELEVENLABS_API_KEY\",\"value\":\"{global_value}\",\"scope\":\"global\"}}"
-        )),
-    );
-    assert_eq!(status, 200, "env_secret set global body: {body}");
-    assert_contains(&body, "\"name\":\"ELEVENLABS_API_KEY\"", "env_secret set global name");
-    assert_contains(&body, "\"scope\":\"global\"", "env_secret set global scope");
-    assert!(
-        !body.contains(global_value),
-        "env_secret set global must not echo the value: {body}"
-    );
-    let global_id = json_id_with_prefix(&body, "sec_");
-
-    let (status, body) = http_request(
-        "PUT",
-        server.port,
-        "/api/experimental/secret",
-        Some(&format!(
-            "{{\"name\":\"ELEVENLABS_API_KEY\",\"value\":\"{project_value}\",\"scope\":\"project\",\"projectID\":\"test-project\"}}"
-        )),
-    );
-    assert_eq!(status, 200, "env_secret set project body: {body}");
-    assert_contains(&body, "\"scope\":\"project\"", "env_secret set project scope");
-    assert_contains(&body, "\"projectID\":\"test-project\"", "env_secret set projectID");
-    assert!(
-        !body.contains(project_value),
-        "env_secret set project must not echo the value: {body}"
-    );
-    let project_id = json_id_with_prefix(&body, "sec_");
-    assert_ne!(project_id, global_id, "env_secret distinct scopes have distinct ids: {body}");
-
-    // Rotation updates in place: same id, new value never echoed.
-    let (status, body) = http_request(
-        "PUT",
-        server.port,
-        "/api/experimental/secret",
-        Some(&format!(
-            "{{\"name\":\"ELEVENLABS_API_KEY\",\"value\":\"{rotated_value}\",\"scope\":\"project\",\"projectID\":\"test-project\"}}"
-        )),
-    );
-    assert_eq!(status, 200, "env_secret rotate body: {body}");
-    assert_eq!(
-        json_id_with_prefix(&body, "sec_"),
-        project_id,
-        "env_secret rotation keeps id: {body}"
-    );
-    assert!(!body.contains(rotated_value), "env_secret rotation must not echo the value: {body}");
-
-    // List (global + project for this projectID): two summaries, no values.
-    let (status, body) = http_request("GET", server.port, list_path, None);
-    assert_eq!(status, 200, "env_secret list body: {body}");
-    assert_eq!(
-        body.matches("ELEVENLABS_API_KEY").count(),
-        2,
-        "env_secret list holds global+project summaries: {body}"
-    );
-    for leaked in [global_value, project_value, rotated_value] {
-        assert!(!body.contains(leaked), "env_secret list must not contain {leaked:?}: {body}");
-    }
-
-    // Remove the project secret: only the global summary remains.
-    let (status, body) = http_request(
-        "DELETE",
-        server.port,
-        "/api/experimental/secret?name=ELEVENLABS_API_KEY&scope=project&projectID=test-project",
-        None,
-    );
-    assert_eq!(status, 204, "env_secret remove body: {body}");
-    let (status, body) = http_request("GET", server.port, list_path, None);
-    assert_eq!(status, 200, "env_secret list after remove body: {body}");
-    assert_eq!(
-        body.matches("ELEVENLABS_API_KEY").count(),
-        1,
-        "env_secret list after remove: {body}"
-    );
-    assert_contains(&body, "\"scope\":\"global\"", "env_secret list after remove scope");
-    assert!(!body.contains("\"scope\":\"project\""), "env_secret project summary gone: {body}");
-
-    // Project scope without projectID is a 400 InvalidRequestError.
-    let (status, body) = http_request(
-        "PUT",
-        server.port,
-        "/api/experimental/secret",
-        Some("{\"name\":\"MISSING_PROJECT_KEY\",\"value\":\"some_value\",\"scope\":\"project\"}"),
-    );
-    assert_eq!(status, 400, "env_secret missing projectID body: {body}");
-    assert_contains(&body, "\"InvalidRequestError\"", "env_secret missing projectID tag");
-
-    // Turning the experiment back off immediately re-locks the endpoints.
-    write_dir_config(&server, "{\"experimental\":{\"env_secrets\":false}}");
-    let (status, body) = http_request("GET", server.port, list_path, None);
-    assert_eq!(status, 403, "env_secret relocked list body: {body}");
-    assert_contains(&body, "\"ForbiddenError\"", "env_secret relocked tag");
 }
 
 /// A-class file, ported: real snapshots —
