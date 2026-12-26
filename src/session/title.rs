@@ -340,7 +340,8 @@ fn resolve_title_models(engine: &Engine, info: &Value, agent: &Value) -> Option<
         model.model_type.eq_ignore_ascii_case("chat").then_some(model)
     };
     let primary_ref = info.get("model").and_then(resolve_ref).or_else(|| {
-        let (pid, mid) = engine.default_model();
+        let directory = session_location_directory(info).unwrap_or_else(|| engine.directory.clone());
+        let (pid, mid) = engine.default_model_for(&directory);
         Some((pid, mid, None))
     });
     let primary_base = primary_ref.as_ref().and_then(resolve_model)?;

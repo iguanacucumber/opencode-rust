@@ -568,7 +568,7 @@ pub(crate) fn machines_enabled(directory: &str) -> bool {
             return true;
         }
     }
-    let channel = std::env::var("OPENCODE_RUST_CHANNEL")
+    let channel = crate::types::env_var_compat("OPENCODE_RUST_CHANNEL")
         .ok()
         .filter(|v| !v.trim().is_empty())
         .or_else(|| std::env::var("RUST_SHIM_CHANNEL").ok().filter(|v| !v.trim().is_empty()));
@@ -592,7 +592,7 @@ pub(crate) fn machines_gate(s: &crate::AppState) -> Option<axum::response::Respo
 /// First non-empty server-password env var; empty/unset = no password
 /// (deliberately no heap shim `"secret"` default here).
 pub(crate) fn server_password() -> Option<String> {
-    for var in ["OPENCODE_RUST_PASSWORD", "OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"] {
+    for var in ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD", "OPENCODE_RUST_PASSWORD"] {
         if let Ok(pw) = std::env::var(var) {
             return if pw.is_empty() { None } else { Some(pw) };
         }

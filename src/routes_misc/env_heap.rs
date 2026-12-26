@@ -1,42 +1,9 @@
 use super::*;
-
-// --- heap dump (debug) ---
-// Upstream writes a V8 heap snapshot of the (Bun) server process. The Rust
-// server cannot serialize a V8 heap; it writes a V8-shaped snapshot JSON
-// document instead, with the upstream {path,pid,memory} response shape.
-
-pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut vals: Vec<u8> = Vec::new();
-    for c in s.bytes() {
-        if c == b'=' {
-            break;
-        }
-        if c.is_ascii_whitespace() {
-            continue;
-        }
-        vals.push(TABLE.iter().position(|t| *t == c)? as u8);
-    }
-    let mut out = Vec::new();
-    for chunk in vals.chunks(4) {
-        let mut n: u32 = 0;
-        for (i, v) in chunk.iter().enumerate() {
-            n |= (*v as u32) << (18 - 6 * i);
-        }
-        out.push((n >> 16) as u8);
-        if chunk.len() > 2 {
-            out.push((n >> 8) as u8);
-        }
-        if chunk.len() > 3 {
-            out.push(n as u8);
-        }
-    }
-    Some(out)
-}
+use crate::session::base64_decode;
 
 pub(crate) fn heap_authorized(headers: &HeaderMap) -> bool {
     // Explicit empty password env disables auth (escape hatch for local dev).
-    for var in ["OPENCODE_RUST_PASSWORD", "OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"] {
+    for var in ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD", "OPENCODE_RUST_PASSWORD"] {
         if let Ok(pw) = std::env::var(var) {
             if pw.is_empty() {
                 return true;

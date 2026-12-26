@@ -1335,7 +1335,7 @@ pub(crate) fn browser_stream_tunnel_enabled(directory: &str) -> bool {
     {
         return true;
     }
-    let channel = std::env::var("OPENCODE_RUST_CHANNEL")
+    let channel = crate::types::env_var_compat("OPENCODE_RUST_CHANNEL")
         .ok()
         .or_else(|| std::env::var("RUST_SHIM_CHANNEL").ok())
         .unwrap_or_else(|| "dev".to_owned());

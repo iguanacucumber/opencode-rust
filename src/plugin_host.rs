@@ -1438,7 +1438,7 @@ fn node_modules_roots(base: &Path) -> Vec<PathBuf> {
         out.push(home.join(".opencode/node_modules"));
     }
     for var in ["OPENCODE_RUST_GLOBAL_DIR", "OPENCODE_GLOBAL_DIRECTORY"] {
-        if let Ok(dir) = std::env::var(var)
+        if let Ok(dir) = crate::types::env_var_compat(var)
             && !dir.is_empty()
         {
             out.push(PathBuf::from(dir).join("node_modules"));
@@ -2011,6 +2011,7 @@ pub(crate) fn host_fs_exists(path: &str) -> bool {
 /// (`Bun.spawn`). Args/options arrive as JSON from the plugin host prelude;
 /// output is returned as JSON `{code, stdout, stderr}`.
 pub(crate) fn host_spawn(args_json: &str, options_json: &str) -> String {
+    use std::io::Read as _;
     let error_json = |message: String| serde_json::json!({"code": -1, "stdout": "", "stderr": message}).to_string();
     let args: Vec<String> = match serde_json::from_str(args_json) {
         Ok(value) => value,
@@ -2035,24 +2036,83 @@ pub(crate) fn host_spawn(args_json: &str, options_json: &str) -> String {
             }
         }
     }
-    match command.output() {
-        Ok(output) => {
-            let truncate = |bytes: &[u8]| -> String {
-                let text = String::from_utf8_lossy(bytes).into_owned();
-                if text.len() > 256 * 1024 {
-                    format!("{}... [truncated]", &text[..256 * 1024])
-                } else {
-                    text
-                }
-            };
-            serde_json::json!({
-                "code": output.status.code().unwrap_or(-1),
-                "stdout": truncate(&output.stdout),
-                "stderr": truncate(&output.stderr),
-            })
-            .to_string()
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    const OUTPUT_CAP_BYTES: usize = 256 * 1024;
+    let truncate = |bytes: &[u8]| -> String {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        if text.len() > OUTPUT_CAP_BYTES {
+            let mut end = OUTPUT_CAP_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}... [truncated]", &text[..end])
+        } else {
+            text
         }
-        Err(error) => error_json(format!("Bun.spawn failed: {error}")),
+    };
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return error_json(format!("Bun.spawn failed: {error}")),
+    };
+    let spawn_capped_reader = |reader: Option<Box<dyn std::io::Read + Send>>| {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let thread_buf = std::sync::Arc::clone(&buf);
+        let handle = std::thread::spawn(move || {
+            let Some(mut reader) = reader else { return };
+            let mut chunk = [0u8; 8192];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut out) = thread_buf.lock() {
+                            // Keep one extra byte so truncation is observable.
+                            let room = (OUTPUT_CAP_BYTES + 1).saturating_sub(out.len());
+                            if room > 0 {
+                                out.extend_from_slice(&chunk[..room.min(n)]);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        (buf, handle)
+    };
+    let (stdout_buf, stdout_reader) = spawn_capped_reader(child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>));
+    let (stderr_buf, stderr_reader) = spawn_capped_reader(child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                crate::tools::join_reader_grace(stdout_reader);
+                crate::tools::join_reader_grace(stderr_reader);
+                return error_json(format!("Bun.spawn wait failed: {error}"));
+            }
+        }
+    };
+    crate::tools::join_reader_grace(stdout_reader);
+    crate::tools::join_reader_grace(stderr_reader);
+    let stdout = stdout_buf.lock().map(|buf| buf.clone()).unwrap_or_default();
+    let stderr = stderr_buf.lock().map(|buf| buf.clone()).unwrap_or_default();
+    match status {
+        Some(status) => serde_json::json!({
+            "code": status.code().unwrap_or(-1),
+            "stdout": truncate(&stdout),
+            "stderr": truncate(&stderr),
+        })
+        .to_string(),
+        None => error_json(format!("Bun.spawn timed out after 30s: {}", truncate(&stderr))),
     }
 }
 

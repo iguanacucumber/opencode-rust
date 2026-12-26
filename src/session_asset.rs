@@ -362,7 +362,7 @@ fn percent_decode(input: &str) -> Option<String> {
 }
 
 fn file_url_path(mention: &str) -> Option<String> {
-    if mention.len() < 5 || !mention[..5].eq_ignore_ascii_case("file:") {
+    if !mention.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:")) {
         return None;
     }
     if mention.contains('#') {
@@ -623,7 +623,7 @@ fn push_span(out: &mut Vec<String>, span: &str, backtick: bool) {
 }
 
 fn decode_link_target(target: &str) -> String {
-    if target.len() >= 5 && target[..5].eq_ignore_ascii_case("file:") {
+    if target.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:")) {
         target.to_string()
     } else {
         percent_decode(target).unwrap_or_else(|| target.to_string())
@@ -756,7 +756,7 @@ fn mention_path(mention: &str, flavor: Flavor, home: Option<&str>) -> Option<Str
     if mention.contains('*') || mention.contains('?') || mention.starts_with('@') || mention.starts_with('-') {
         return None;
     }
-    let file = if mention.len() >= 5 && mention[..5].eq_ignore_ascii_case("file:") {
+    let file = if mention.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:")) {
         file_url_path(mention)?
     } else {
         mention.to_string()
@@ -1514,7 +1514,10 @@ fn publish_asset_diff(engine: &Engine, session_id: &str, diff: &SessionAssetDiff
 
 /// Re-index a session into `session_asset`, resolve files/blobs, persist
 /// row diffs, and publish visible `session.asset.*` events.
+static ASSET_SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(crate) fn sync_session_assets(engine: &Engine, session_id: &str) -> anyhow::Result<()> {
+    let _sync = ASSET_SYNC_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let Some((directory, workspace_id, _)) = engine.db.session_asset_context(session_id)? else {
         return Ok(());
     };
@@ -1929,5 +1932,11 @@ mod tests {
         let out = mentioned_assets(&["```sh\nopen fenced.png\n```\nReal `ok.png`".to_string()], "/root/project", None);
         let text: Vec<&str> = out[0].iter().map(|m| m.text.as_str()).collect();
         assert_eq!(text, vec!["ok.png"]);
+    }
+
+    #[test]
+    fn multibyte_mentions_do_not_panic() {
+        let out = mentioned_assets(&["`日本語.png` [x](ééé.png) file:`日本.png`".to_string()], "/root/project", None);
+        assert!(out.len() == 1);
     }
 }

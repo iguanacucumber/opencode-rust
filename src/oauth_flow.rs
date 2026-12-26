@@ -90,7 +90,7 @@ pub struct OAuthProviderConfig {
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name)
+    crate::types::env_var_compat(name)
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
@@ -526,6 +526,11 @@ fn parse_authorization_server_metadata(value: &Value) -> Result<Value, String> {
             return Err(format!("authorization server metadata is missing `{key}`"));
         }
     }
+    for key in ["authorization_endpoint", "token_endpoint", "registration_endpoint"] {
+        if let Some(endpoint) = object.get(key).and_then(Value::as_str) {
+            validate_oauth_endpoint(endpoint)?;
+        }
+    }
     Ok(value.clone())
 }
 
@@ -614,14 +619,122 @@ fn existing_client_for_issuer(existing: Option<&Value>, issuer: &str, registered
 }
 
 async fn discover_get_json(client: &reqwest::Client, provider: &OAuthProviderConfig, url: &str) -> Result<(u16, Option<Value>), String> {
+    validate_oauth_endpoint_resolved(url).await?;
     let mut request = client.get(url).header(reqwest::header::ACCEPT, "application/json");
     for (name, value) in oauth_request_headers(provider, url) {
         request = request.header(name, value);
     }
     let response = request.send().await.map_err(|_| format!("request failed for {url}"))?;
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    const MAX_OAUTH_METADATA_BYTES: usize = 1024 * 1024;
+    let bytes = crate::upload::read_response_bounded(response, MAX_OAUTH_METADATA_BYTES)
+        .await
+        .map_err(|error| format!("failed to read OAuth metadata from {url}: {error}"))?;
+    let text = String::from_utf8_lossy(&bytes);
     Ok((status, serde_json::from_str::<Value>(&text).ok()))
+}
+
+/// Validate OAuth discovery/authorization/token/registration endpoints:
+/// HTTPS only, except loopback HTTP for local servers/tests; reject
+/// credentials, fragments, link-local/private/metadata addresses.
+fn oauth_ip_disallowed(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 192 && b == 0)
+                || (a == 198 && (18..=19).contains(&b))
+                || (a == 198 && b == 51)
+                || (a == 203 && b == 0)
+                || a >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return oauth_ip_disallowed(std::net::IpAddr::V4(v4));
+            }
+            if let Some(v4) = v6.to_ipv4() {
+                return oauth_ip_disallowed(std::net::IpAddr::V4(v4));
+            }
+            let segments = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.is_multicast()
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+                || (segments[0] == 0x0064 && segments[1] == 0xff9b)
+                || segments[0] == 0x2002
+        }
+    }
+}
+
+fn validate_oauth_endpoint(raw: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(raw).map_err(|_| format!("Invalid OAuth endpoint URL: {raw}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return Err(format!("Invalid OAuth endpoint URL: {raw}"));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(format!("Invalid OAuth endpoint URL: {raw}"));
+    };
+    if host.ends_with('.') {
+        return Err(format!("Invalid OAuth endpoint URL: {raw}"));
+    }
+    let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let parsed_ip = host_lower.parse::<std::net::IpAddr>().ok();
+    let is_loopback = host_lower == "localhost"
+        || parsed_ip.is_some_and(|ip| match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        });
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        _ => return Err(format!("OAuth endpoint must use HTTPS: {raw}")),
+    }
+    if let Some(ip) = parsed_ip {
+        if !is_loopback && oauth_ip_disallowed(ip) {
+            return Err(format!("OAuth endpoint uses a disallowed address: {raw}"));
+        }
+    }
+    Ok(())
+}
+
+/// Like [`validate_oauth_endpoint`], also resolving non-literal hostnames
+/// and rejecting any answer that points at loopback/private/link-local/
+/// metadata addresses.
+async fn validate_oauth_endpoint_resolved(raw: &str) -> Result<(), String> {
+    validate_oauth_endpoint(raw)?;
+    let parsed = reqwest::Url::parse(raw).map_err(|_| format!("Invalid OAuth endpoint URL: {raw}"))?;
+    let Some(host) = parsed.host_str() else {
+        return Err(format!("Invalid OAuth endpoint URL: {raw}"));
+    };
+    let normalized = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if normalized == "localhost" || normalized.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addresses = tokio::net::lookup_host((normalized.as_str(), port))
+        .await
+        .map_err(|_| format!("OAuth endpoint host could not be resolved: {raw}"))?;
+    let mut resolved_any = false;
+    for address in addresses {
+        resolved_any = true;
+        let ip = address.ip();
+        if ip.is_loopback() || oauth_ip_disallowed(ip) {
+            return Err(format!("OAuth endpoint resolves to a disallowed address: {raw}"));
+        }
+    }
+    if !resolved_any {
+        return Err(format!("OAuth endpoint host could not be resolved: {raw}"));
+    }
+    Ok(())
 }
 
 async fn discover_authorization_server_metadata(
@@ -629,6 +742,7 @@ async fn discover_authorization_server_metadata(
     provider: &OAuthProviderConfig,
     auth_server_url: &str,
 ) -> Result<(Value, String), String> {
+    validate_oauth_endpoint(auth_server_url)?;
     let parsed = reqwest::Url::parse(auth_server_url).map_err(|_| format!("Invalid authorization server URL: {auth_server_url}"))?;
     let origin = parsed.origin().ascii_serialization();
     let path = parsed.path().trim_end_matches('/').to_string();
@@ -767,6 +881,7 @@ async fn register_mcp_client(
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "Authorization server does not support dynamic client registration".to_owned())?;
+    validate_oauth_endpoint_resolved(registration_endpoint).await?;
     let mut body = serde_json::json!({
         "client_name": "opencode",
         "client_uri": "https://opencode.ai",
@@ -792,7 +907,11 @@ async fn register_mcp_client(
         .await
         .map_err(|_| "dynamic client registration request failed".to_owned())?;
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    const MAX_REGISTRATION_RESPONSE_BYTES: usize = 1024 * 1024;
+    let bytes = crate::upload::read_response_bounded(response, MAX_REGISTRATION_RESPONSE_BYTES)
+        .await
+        .map_err(|error| format!("failed to read dynamic client registration response: {error}"))?;
+    let text = String::from_utf8_lossy(&bytes);
     if status != 200 && status != 201 {
         return Err(format!("dynamic client registration failed: HTTP {status}"));
     }
@@ -882,6 +1001,8 @@ impl OAuthProviderConfig {
                     parsed.scheme()
                 ));
             }
+            validate_oauth_endpoint(&authorize_url)?;
+            validate_oauth_endpoint(&token_url)?;
         } else {
             return Err(format!("MCP server \"{server_url}\" returned an invalid authorization URL"));
         }
@@ -1108,11 +1229,10 @@ pub fn build_refresh_form(provider: &OAuthProviderConfig, refresh_token: &str) -
 }
 
 fn random_bytes(count: usize) -> Vec<u8> {
+    use ring::rand::SecureRandom as _;
     let mut buffer = vec![0u8; count];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = file.read_exact(&mut buffer);
-    }
+    let rng = ring::rand::SystemRandom::new();
+    rng.fill(&mut buffer).expect("system RNG must provide OAuth entropy");
     buffer
 }
 
@@ -1418,6 +1538,7 @@ async fn post_token_form(
     if token_url.trim().is_empty() {
         return Err("token endpoint is not configured".to_owned());
     }
+    validate_oauth_endpoint_resolved(token_url).await?;
     let mut headers = reqwest::header::HeaderMap::new();
     for (name, value) in oauth_request_headers(provider, token_url) {
         if let (Ok(name), Ok(value)) = (
@@ -1443,7 +1564,17 @@ async fn post_token_form(
         .await
         .map_err(|_| "token request failed".to_owned())?;
     let status = response.status();
-    let text = response.text().await.map_err(|_| "token response could not be read".to_owned())?;
+    const MAX_TOKEN_RESPONSE_BYTES: usize = 1024 * 1024;
+    let bytes = crate::upload::read_response_bounded(response, MAX_TOKEN_RESPONSE_BYTES)
+        .await
+        .map_err(|error| {
+            if error.starts_with("response exceeded") {
+                error
+            } else {
+                "token response could not be read".to_owned()
+            }
+        })?;
+    let text = String::from_utf8_lossy(&bytes);
     if !status.is_success() {
         let message = match oauth_error_from_text(&text) {
             Some(detail) => format!("token endpoint returned status {}: {}", status.as_u16(), redact(&detail, secrets)),
@@ -2245,5 +2376,22 @@ mod tests {
             token_request.contains("resource=http%3A%2F%2F127.0.0.1"),
             "token request: {token_request}"
         );
+    }
+}
+
+#[cfg(test)]
+mod endpoint_security_tests {
+    use super::*;
+
+    #[test]
+    fn oauth_endpoint_rejects_mapped_metadata_private_and_trailing_dot_hosts() {
+        assert!(validate_oauth_endpoint("https://[::ffff:169.254.169.254]/token").is_err());
+        assert!(validate_oauth_endpoint("https://10.0.0.5/token").is_err());
+        assert!(validate_oauth_endpoint("https://169.254.169.254/token").is_err());
+        assert!(validate_oauth_endpoint("https://api.example.com./token").is_err());
+        assert!(validate_oauth_endpoint("http://api.example.com/token").is_err());
+        assert!(validate_oauth_endpoint("http://127.0.0.1:8080/token").is_ok());
+        assert!(validate_oauth_endpoint("http://localhost:8080/token").is_ok());
+        assert!(validate_oauth_endpoint("https://api.example.com/token").is_ok());
     }
 }

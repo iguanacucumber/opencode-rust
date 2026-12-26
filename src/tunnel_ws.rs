@@ -523,6 +523,22 @@ pub(crate) struct LegacyTunnel {
     write_ended: AtomicBool,
 }
 
+/// Removes a legacy tunnel slot if `open_legacy_tunnel` is cancelled before
+/// the connection is committed.
+struct TunnelReservation<'a> {
+    tunnels: &'a Mutex<HashMap<String, Option<Arc<LegacyTunnel>>>>,
+    id: String,
+    armed: bool,
+}
+
+impl Drop for TunnelReservation<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tunnels.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        }
+    }
+}
+
 pub(crate) struct BrowserAttachment {
     binding: BrowserTicketBinding,
     /// Snapshot of `experimental.browser_stream_tunnel` at
@@ -773,6 +789,11 @@ impl BrowserAttachment {
             }
             tunnels.insert(id.clone(), None);
         }
+        let mut reservation = TunnelReservation {
+            tunnels: &self.tunnels,
+            id: id.clone(),
+            armed: true,
+        };
         let connected = if self.stream_enabled {
             egress_connect_with_grants(host, port, &self.grants_snapshot())
                 .await
@@ -786,11 +807,9 @@ impl BrowserAttachment {
         };
         let tcp = match connected {
             Ok(tcp) => tcp,
-            Err(message) => {
-                self.tunnels.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-                return Err(message);
-            }
+            Err(message) => return Err(message),
         };
+        reservation.armed = false;
         let (read_half, write_half) = tcp.into_split();
         let tunnel = Arc::new(LegacyTunnel {
             read_half: tokio::sync::Mutex::new(read_half),
@@ -801,6 +820,7 @@ impl BrowserAttachment {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), Some(tunnel));
+        reservation.armed = false;
         Ok(id)
     }
 

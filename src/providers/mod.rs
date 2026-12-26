@@ -49,7 +49,7 @@ impl RetryPolicy {
     /// Policy with [`RETRY_MAX_ENV`] applied when it holds a valid `u8`.
     #[must_use]
     pub fn from_env() -> Self {
-        let max_retries = std::env::var(RETRY_MAX_ENV)
+        let max_retries = crate::types::env_var_compat(RETRY_MAX_ENV)
             .ok()
             .and_then(|value| parse_retry_max(&value))
             .unwrap_or(DEFAULT_RETRY_MAX);
@@ -1891,26 +1891,46 @@ pub(crate) fn merge_beta_header(headers: &mut Vec<(String, String)>, required: &
     }
 }
 
-/// Append one streaming response chunk, using the SIMD UTF-8 validator for
-/// valid chunks and preserving exact per-chunk lossy fallback semantics.
-pub(crate) fn push_sse_chunk(buf: &mut String, chunk: &[u8]) {
-    let text = crate::simd::lossy_utf8(chunk);
-    buf.push_str(&text);
+/// Append one streaming response chunk to the raw SSE line buffer.
+///
+/// Keep bytes undecoded until a complete line is available: a multi-byte
+/// UTF-8 sequence can be split across two network chunks.
+pub(crate) fn push_sse_chunk(buf: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    const MAX_PENDING_SSE_LINE_BYTES: usize = 8 * 1024 * 1024;
+    if buf.len().saturating_add(chunk.len()) > MAX_PENDING_SSE_LINE_BYTES {
+        buf.clear();
+        return false;
+    }
+    buf.extend_from_slice(chunk);
+    true
 }
 
-/// Move all complete newline-terminated lines out of `buf`, leaving only the
-/// partial trailing line. Uses `memrchr` for the final newline and copies only
-/// the small tail when splitting instead of copying the whole complete block.
-pub(crate) fn take_complete_sse_lines(buf: &mut String) -> String {
-    let cut = memchr::memrchr(b'\n', buf.as_bytes()).map_or(0, |index| index + 1);
+pub(crate) fn sse_line_overflow_error() -> anyhow::Error {
+    anyhow::anyhow!("provider stream sent an SSE line larger than 8 MiB")
+}
+
+/// Move all complete newline-terminated lines out of `buf` as lossy UTF-8,
+/// leaving only the partial trailing line. Uses `memrchr` for the final
+/// newline and copies only the small tail when splitting instead of copying
+/// the whole complete block.
+pub(crate) fn take_complete_sse_lines(buf: &mut Vec<u8>) -> String {
+    let cut = memchr::memrchr(b'\n', buf).map_or(0, |index| index + 1);
     if cut == 0 {
         return String::new();
     }
-    if cut == buf.len() {
-        return std::mem::take(buf);
-    }
-    let tail = buf.split_off(cut);
-    std::mem::replace(buf, tail)
+    let complete = if cut == buf.len() {
+        std::mem::take(buf)
+    } else {
+        let tail = buf.split_off(cut);
+        std::mem::replace(buf, tail)
+    };
+    crate::simd::lossy_utf8(&complete).into_owned()
+}
+
+/// Decode and clear the unterminated trailing bytes at end of stream.
+pub(crate) fn take_sse_tail(buf: &mut Vec<u8>) -> String {
+    let tail = std::mem::take(buf);
+    crate::simd::lossy_utf8(&tail).into_owned()
 }
 
 /// Stateful OpenAI chat-completions SSE parser. It carries custom
@@ -2006,7 +2026,8 @@ impl OpenAiChatSseParser {
             };
             if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
                 let msg = err.to_string();
-                events.push(Err(anyhow::anyhow!("provider stream error: {}", &msg[..msg.len().min(512)])));
+                let msg: String = msg.chars().take(512).collect();
+                events.push(Err(anyhow::anyhow!("provider stream error: {msg}")));
                 continue;
             }
             if let Some(usage) = v.get("usage").filter(|u| !u.is_null()) {
@@ -2112,7 +2133,7 @@ where
     // Buffered unfold: holds partial line across chunk boundaries.
     let init = (
         stream.boxed(),
-        String::new(),
+        Vec::new(),
         std::collections::VecDeque::new(),
         OpenAiChatSseParser::new(custom_fields),
     );
@@ -2125,7 +2146,9 @@ where
                 }
                 match stream.next().await {
                     Some(Ok(chunk)) => {
-                        push_sse_chunk(&mut buf, &chunk);
+                        if !push_sse_chunk(&mut buf, &chunk) {
+                            return Some((Err(sse_line_overflow_error()), (stream, buf, pending, parser)));
+                        }
                         // only process complete lines
                         let complete = take_complete_sse_lines(&mut buf);
                         if complete.is_empty() {
@@ -2138,7 +2161,7 @@ where
                     Some(Err(e)) => return Some((Err(e.into()), (stream, buf, pending, parser))),
                     None => {
                         if !buf.is_empty() {
-                            let rest = std::mem::take(&mut buf);
+                            let rest = take_sse_tail(&mut buf);
                             for ev in parser.push_text(&rest) {
                                 pending.push_back(ev);
                             }
@@ -3628,11 +3651,29 @@ mod go_models_tests {
 /// least one entry, and every question needs a non-empty string `name`
 /// that is unique within the request. All failures are `Err(String)`;
 /// see the section notes for the documented 400 mapping.
-#[allow(dead_code)]
 pub fn parse_decisions_request(body: &Value) -> Result<(Vec<(String, String)>, String), String> {
     let Some(obj) = body.as_object() else {
         return Err("decision request must be a JSON object".into());
     };
+    if let Some(unknown) = obj.keys().find(|key| !matches!(key.as_str(), "model" | "input" | "questions")) {
+        return Err(format!("unknown field `{unknown}` in decision request"));
+    }
+    if let Some(model) = obj.get("model") {
+        let Some(model) = model.as_object() else {
+            return Err("model must be an object".into());
+        };
+        if let Some(unknown) = model
+            .keys()
+            .find(|key| !matches!(key.as_str(), "providerID" | "id" | "modelID" | "variant"))
+        {
+            return Err(format!("unknown field `{unknown}` in model"));
+        }
+        if !model.get("providerID").is_some_and(Value::is_string)
+            || !model.get("id").or_else(|| model.get("modelID")).is_some_and(Value::is_string)
+        {
+            return Err("model must include string providerID and id".into());
+        }
+    }
     let Some(input) = obj.get("input").and_then(Value::as_array) else {
         return Err("input is required and must be an array".into());
     };
@@ -3641,16 +3682,41 @@ pub fn parse_decisions_request(body: &Value) -> Result<(Vec<(String, String)>, S
         let Some(part_obj) = part.as_object() else {
             return Err("each input part must be an object".into());
         };
+        if let Some(unknown) = part_obj
+            .keys()
+            .find(|key| !matches!(key.as_str(), "type" | "text" | "value" | "data" | "mime" | "name"))
+        {
+            return Err(format!("unknown field `{unknown}` in input part"));
+        }
         match part_obj.get("type").and_then(Value::as_str) {
             Some("text") => {
+                if part_obj.keys().any(|key| key != "type" && key != "text") {
+                    return Err("text input part only allows `type` and `text`".into());
+                }
                 let Some(text) = part_obj.get("text").and_then(Value::as_str) else {
                     return Err("text input part requires a string `text`".into());
                 };
                 state_parts.push(text.to_owned());
             }
-            // Accepted per spec, silently dropped from the text state:
-            // the text-only provider path cannot render them.
-            Some("json") | Some("file") => {}
+            Some("json") => {
+                if part_obj.keys().any(|key| key != "type" && key != "value") || !part_obj.contains_key("value") {
+                    return Err("json input part requires `value` and only allows `type`/`value`".into());
+                }
+            }
+            Some("file") => {
+                if part_obj
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "type" | "data" | "mime" | "name"))
+                {
+                    return Err("file input part has unknown fields".into());
+                }
+                if !part_obj.get("data").is_some_and(Value::is_string) || !part_obj.get("mime").is_some_and(Value::is_string) {
+                    return Err("file input part requires string `data` and `mime`".into());
+                }
+                if part_obj.get("name").is_some_and(|name| !name.is_null() && !name.is_string()) {
+                    return Err("file input part `name` must be a string".into());
+                }
+            }
             Some(other) => return Err(format!("unsupported input part type: {other}")),
             None => return Err("each input part requires a string `type`".into()),
         }
@@ -3666,11 +3732,87 @@ pub fn parse_decisions_request(body: &Value) -> Result<(Vec<(String, String)>, S
     let mut seen: HashSet<String> = HashSet::new();
     let mut parsed = Vec::with_capacity(questions.len());
     for question in questions {
-        let Some(name) = question.get("name").and_then(Value::as_str).filter(|name| !name.trim().is_empty()) else {
+        let Some(question_obj) = question.as_object() else {
+            return Err("each question must be an object".into());
+        };
+        let Some(name) = question_obj
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+        else {
             return Err("each question requires a non-empty string `name`".into());
         };
         if !seen.insert(name.to_owned()) {
             return Err("Decision question names must be unique".into());
+        }
+        let Some(kind) = question_obj.get("type").and_then(Value::as_str) else {
+            return Err(format!("question `{name}` requires a string `type`"));
+        };
+        if !question_obj.get("instructions").is_some_and(Value::is_string) {
+            return Err(format!("question `{name}` requires string `instructions`"));
+        }
+        let allowed: &[&str] = match kind {
+            "predicate" => &["type", "name", "instructions", "criteria"],
+            "choice" => &["type", "name", "instructions", "choices"],
+            "score" => &["type", "name", "instructions", "levels"],
+            other => return Err(format!("unsupported question type: {other}")),
+        };
+        if let Some(unknown) = question_obj.keys().find(|key| !allowed.contains(&key.as_str())) {
+            return Err(format!("unknown field `{unknown}` in question `{name}`"));
+        }
+        match kind {
+            "predicate" => {
+                if let Some(criteria) = question_obj.get("criteria") {
+                    let Some(criteria_obj) = criteria.as_object() else {
+                        return Err(format!("question `{name}` criteria must be an object"));
+                    };
+                    if let Some(unknown) = criteria_obj.keys().find(|key| key.as_str() != "true" && key.as_str() != "false") {
+                        return Err(format!("unknown field `{unknown}` in question `{name}` criteria"));
+                    }
+                    if criteria_obj.values().any(|value| !value.is_string()) {
+                        return Err(format!("question `{name}` criteria values must be strings"));
+                    }
+                }
+            }
+            "choice" => {
+                let Some(choices) = question_obj.get("choices").and_then(Value::as_array) else {
+                    return Err(format!("choice question `{name}` requires array `choices`"));
+                };
+                if choices.is_empty() {
+                    return Err(format!("choice question `{name}` requires at least one choice"));
+                }
+                for choice in choices {
+                    let Some(choice_obj) = choice.as_object() else {
+                        return Err(format!("choice question `{name}` choices must be objects"));
+                    };
+                    if !choice_obj.contains_key("value")
+                        || choice_obj.keys().any(|key| key != "value" && key != "description")
+                        || choice_obj.get("description").is_some_and(|description| !description.is_string())
+                    {
+                        return Err(format!("choice question `{name}` has invalid choice entry"));
+                    }
+                }
+            }
+            "score" => {
+                let Some(levels) = question_obj.get("levels").and_then(Value::as_array) else {
+                    return Err(format!("score question `{name}` requires array `levels`"));
+                };
+                if levels.is_empty() {
+                    return Err(format!("score question `{name}` requires at least one level"));
+                }
+                for level in levels {
+                    let Some(level_obj) = level.as_object() else {
+                        return Err(format!("score question `{name}` levels must be objects"));
+                    };
+                    if !level_obj.get("label").is_some_and(Value::is_string)
+                        || level_obj.keys().any(|key| key != "label" && key != "description")
+                        || level_obj.get("description").is_some_and(|description| !description.is_string())
+                    {
+                        return Err(format!("score question `{name}` has invalid level entry"));
+                    }
+                }
+            }
+            _ => {}
         }
         let payload = serde_json::to_string(question).map_err(|err| format!("question {name} is not serializable: {err}"))?;
         parsed.push((name.to_owned(), payload));
@@ -5935,6 +6077,19 @@ mod retry_tests {
 mod json_body_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sse_chunk_buffer_preserves_utf8_split_across_chunks() {
+        let bytes = "data: {\"choices\":[{\"delta\":{\"content\":\"é日\"}}]}\n".as_bytes();
+        let split = bytes.iter().position(|b| *b == 0xC3).expect("multibyte lead");
+        let mut buf = Vec::new();
+        assert!(super::push_sse_chunk(&mut buf, &bytes[..=split]));
+        assert!(super::take_complete_sse_lines(&mut buf).is_empty());
+        assert!(super::push_sse_chunk(&mut buf, &bytes[split + 1..]));
+        let line = super::take_complete_sse_lines(&mut buf);
+        assert!(line.contains("é日"), "decoded line: {line:?}");
+        assert!(!line.contains('\u{FFFD}'));
+    }
 
     #[test]
     fn serialize_json_chunks_matches_compact_json_and_splits_large_bodies() {

@@ -41,12 +41,13 @@ pub(crate) enum AutomationCreateError {
     Forbidden(String),
     SessionNotFound(String),
     PermissionDenied(String),
+    Storage(String),
 }
 
 impl AutomationCreateError {
     pub(crate) fn message(&self) -> String {
         match self {
-            Self::Invalid(message) | Self::Forbidden(message) | Self::PermissionDenied(message) => message.clone(),
+            Self::Invalid(message) | Self::Forbidden(message) | Self::PermissionDenied(message) | Self::Storage(message) => message.clone(),
             Self::SessionNotFound(id) => format!("Session not found: {id}"),
         }
     }
@@ -67,6 +68,7 @@ impl AutomationCreateError {
                 StatusCode::FORBIDDEN,
                 crate::types::err_body("ForbiddenError", &message, Vec::new()),
             ),
+            Self::Storage(message) => err_status(StatusCode::INTERNAL_SERVER_ERROR, crate::types::db_error_body(&message)),
         }
     }
 }
@@ -596,7 +598,7 @@ fn parse_time_in_zone(raw: &str, now: i64, zone: chrono_tz::Tz) -> Option<i64> {
         if rest.chars().next().is_some_and(char::is_whitespace) {
             let delay = parse_duration_ms(rest.trim_start())?;
             if delay > 0 {
-                return Some(now + delay);
+                return now.checked_add(delay);
             }
             return None;
         }
@@ -702,7 +704,7 @@ pub(crate) fn scan_code_tools(code: &str) -> Vec<String> {
     let bytes = code.as_bytes();
     let mut i = 0usize;
     while i + 5 <= bytes.len() {
-        if &code[i..i + 5] == "tools" {
+        if &bytes[i..i + 5] == b"tools" {
             let mut j = i + 5;
             while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\n') {
                 j += 1;
@@ -799,7 +801,13 @@ pub(crate) fn automation_store_update(id: &str, mutator: impl FnOnce(&mut serde_
 
 /// Load persisted automations into the in-memory store (startup, r11).
 pub fn load_automations(db: &crate::storage::Db) {
-    let rows = db.list_automations().unwrap_or_default();
+    let rows = match db.list_automations() {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::error!("failed to load persisted automations: {error}");
+            Vec::new()
+        }
+    };
     let mut guard = lock_automations();
     for row in rows {
         let rid = row.get("id").and_then(|v| v.as_str()).map(str::to_owned);
@@ -816,14 +824,21 @@ pub fn load_automations(db: &crate::storage::Db) {
 /// snapshot.
 pub(crate) static AUTOMATION_PERSIST_LOCK: Mutex<()> = Mutex::new(());
 
-pub(crate) fn persist_automation_by_id(db: &crate::storage::Db, id: &str) {
+fn persist_automation_by_id_result(db: &crate::storage::Db, id: &str) -> anyhow::Result<()> {
     let _persist = AUTOMATION_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let entry = lock_automations()
         .iter()
         .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(id))
         .cloned();
     if let Some(entry) = entry {
-        let _ = db.put_automation(&entry);
+        db.put_automation(&entry)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn persist_automation_by_id(db: &crate::storage::Db, id: &str) {
+    if let Err(error) = persist_automation_by_id_result(db, id) {
+        tracing::error!("failed to persist automation {id}: {error}");
     }
 }
 
@@ -833,16 +848,36 @@ pub(crate) fn persist_automations_by_id(db: &crate::storage::Db, ids: &[String])
     }
 }
 
-pub(crate) fn insert_automation_persisted(db: &crate::storage::Db, entry: Value) {
+fn insert_automation_persisted_result(db: &crate::storage::Db, entry: Value) -> anyhow::Result<()> {
     let _persist = AUTOMATION_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = db.put_automation(&entry);
+    db.put_automation(&entry)?;
     lock_automations().push(entry);
+    Ok(())
+}
+
+pub(crate) fn insert_automation_persisted(db: &crate::storage::Db, entry: Value) {
+    if let Err(error) = insert_automation_persisted_result(db, entry) {
+        tracing::error!("failed to insert persisted automation: {error}");
+    }
+}
+
+fn delete_automation_persisted_result(db: &crate::storage::Db, id: &str) -> anyhow::Result<()> {
+    let _persist = AUTOMATION_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    db.delete_automation(id)?;
+    lock_automations().retain(|e| e.get("id").and_then(|v| v.as_str()) != Some(id));
+    Ok(())
 }
 
 pub(crate) fn delete_automation_persisted(db: &crate::storage::Db, id: &str) {
-    let _persist = AUTOMATION_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    lock_automations().retain(|e| e.get("id").and_then(|v| v.as_str()) != Some(id));
-    let _ = db.delete_automation(id);
+    if let Err(error) = delete_automation_persisted_result(db, id) {
+        tracing::error!("failed to delete persisted automation {id}: {error}");
+    }
+}
+
+fn next_every_due(due: i64, now: i64, every_ms: i64) -> Option<i64> {
+    let elapsed = now.checked_sub(due)?;
+    let steps = elapsed / every_ms + 1;
+    steps.checked_mul(every_ms).and_then(|delay| due.checked_add(delay))
 }
 
 pub(crate) fn automation_advance(entry: &Value, now: i64, manual: bool, force_done: bool) -> (Option<String>, Option<i64>, bool) {
@@ -875,10 +910,9 @@ fn automation_advance_with_expires(
                 .and_then(parse_duration_ms)
                 .unwrap_or(60_000);
             let due = entry.get("nextDueAt").and_then(|v| v.as_i64()).unwrap_or(now);
-            let next = if due > now {
-                due
-            } else {
-                due + ((now - due) / every_ms + 1) * every_ms
+            let next = if due > now { Some(due) } else { next_every_due(due, now, every_ms) };
+            let Some(next) = next else {
+                return (Some("done".to_string()), None, false);
             };
             if expires.is_some_and(|e| next > e) {
                 (Some("done".to_string()), None, false)
@@ -1070,8 +1104,8 @@ pub(crate) fn run_command_capped_blocking(
     };
     match outcome {
         Ok(Ok(code)) => {
-            let _ = stdout_thread.join();
-            let _ = stderr_thread.join();
+            crate::tools::join_reader_grace(stdout_thread);
+            crate::tools::join_reader_grace(stderr_thread);
             CapturedCommand {
                 stdout: snapshot_buf(&stdout_buf),
                 stderr: snapshot_buf(&stderr_buf),
@@ -1142,8 +1176,8 @@ pub(crate) fn escape_u2028(text: &str) -> String {
 }
 
 pub(crate) async fn execute_code_action(s: &crate::AppState, entry: &Value, code: &str, event: Option<&Value>) -> CodeActionOutcome {
-    // Runs `bun -e` with a minimal tools shim (tools.opencode.models)
-    // mirroring upstream Code Mode input/output shape. Event automations
+    // Execute automation JS inside an isolated QuickJS runtime (no Node/Bun
+    // globals, filesystem, process, or network APIs). Event automations
     // receive `input.event = {id, timestamp, data}` and may return one
     // `{ send: { prompt, to? } }` handoff alongside state/done.
     let total = s.registry.models_snapshot().len();
@@ -1156,24 +1190,57 @@ pub(crate) async fn execute_code_action(s: &crate::AppState, entry: &Value, code
     let event_part = event
         .map(|event| format!(", event: {}", escape_u2028(&event.to_string())))
         .unwrap_or_default();
-    let mut script = String::new();
-    script.push_str(&format!(
-        "const tools = {{ opencode: {{ models: async () => ({{ total: {total}, models: [] }}) }} }};\n"
-    ));
-    script.push_str(&format!(
-        "const input = {{ state: {state_json}, now: {}, runs: {runs}, args: {args_json}{event_part} }};\n",
-        crate::types::now_ms()
-    ));
-    script.push_str("const { state, now, runs, args, event } = input;\n");
-    script.push_str("(async () => { const __r = await (async () => {\n");
-    script.push_str(code);
-    script.push_str("\n})(); console.log('__AUTOMATION_RESULT__' + JSON.stringify(__r === undefined ? null : __r)); })().catch((e) => { console.error(e && e.stack ? e.stack : String(e)); process.exit(3); });\n");
-    let directory = entry.get("directory").and_then(|v| v.as_str()).unwrap_or(&s.directory).to_owned();
+    let now = crate::types::now_ms();
+    let script = format!(
+        r#"
+const tools = {{ opencode: {{ models: async () => ({{ total: {total}, models: [] }}) }} }};
+const __logs = [];
+const __fmt = (value) => {{
+  if (typeof value === "string") return value;
+  try {{ return JSON.stringify(value); }} catch (_) {{ return String(value); }}
+}};
+const console = {{
+  log: (...args) => __logs.push(args.map(__fmt).join(" ")),
+  error: (...args) => __logs.push(args.map(__fmt).join(" ")),
+  warn: (...args) => __logs.push(args.map(__fmt).join(" ")),
+}};
+const setTimeout = () => {{ throw new Error("__AUTOMATION_TIMED_OUT__"); }};
+(async () => {{
+  try {{
+    const input = {{ state: {state_json}, now: {now}, runs: {runs}, args: {args_json}{event_part} }};
+    const {{ state, now, runs, args, event }} = input;
+    const __r = await (async () => {{
+{code}
+    }})();
+    return JSON.stringify({{ ok: true, result: __r === undefined ? null : __r, logs: __logs }});
+  }} catch (error) {{
+    const __error = (error && error.stack) ? (String(error) + "\n" + String(error.stack)) : String(error);
+    return JSON.stringify({{ ok: false, error: __error, logs: __logs }});
+  }}
+}})()
+"#
+    );
     let timeout_string = entry.get("timeout").and_then(Value::as_str).map(str::to_owned);
     let timeout_ms = automation_timeout_ms(entry).unwrap_or(0);
-    let bun_args = vec!["-e".to_string(), script];
+    let effective_timeout_ms = if timeout_ms > 0 { timeout_ms } else { 30_000 };
+    let started = std::time::Instant::now();
     let joined = tokio::task::spawn_blocking(move || {
-        run_command_capped_blocking("bun", &bun_args, std::path::Path::new(&directory), timeout_ms, |_| {})
+        let runtime = rquickjs::Runtime::new().map_err(|error| format!("failed to start automation runtime: {error}"))?;
+        runtime.set_memory_limit(64 * 1024 * 1024);
+        runtime.set_max_stack_size(1024 * 1024);
+        let deadline = crate::types::now_ms().saturating_add(i64::try_from(effective_timeout_ms).unwrap_or(i64::MAX));
+        runtime.set_interrupt_handler(Some(Box::new(move || crate::types::now_ms() >= deadline)));
+        let context = rquickjs::Context::full(&runtime).map_err(|error| format!("failed to start automation context: {error}"))?;
+        context.with(|ctx| {
+            let value: rquickjs::Value = ctx.eval(script).map_err(|error| format!("automation execution failed: {error}"))?;
+            let settled = crate::plugin_host::settle_effect_value(&ctx, value)?;
+            let text = settled
+                .into_string()
+                .ok_or_else(|| "automation returned a non-string result".to_string())?
+                .to_string()
+                .map_err(|error| format!("automation result decode failed: {error}"))?;
+            Ok::<String, String>(text)
+        })
     })
     .await;
     let failure = |output: String| CodeActionOutcome {
@@ -1183,49 +1250,63 @@ pub(crate) async fn execute_code_action(s: &crate::AppState, entry: &Value, code
         done: false,
         send: None,
     };
-    let captured = match joined {
-        Ok(c) => c,
-        Err(e) => return failure(format!("failed to run code action: {e}")),
+    let timeout_failure = || {
+        failure(format!(
+            "Timed out after {}",
+            timeout_string.clone().unwrap_or_else(|| format!("{}ms", effective_timeout_ms))
+        ))
     };
-    if let Some(e) = &captured.spawn_error {
-        return failure(format!("failed to run code action: {e}"));
-    }
-    if captured.timed_out {
-        let timeout = timeout_string.unwrap_or_else(|| format!("{timeout_ms}ms"));
-        return failure(format!("Timed out after {timeout}"));
-    }
-    if captured.code == Some(0) {
-        let stdout = String::from_utf8_lossy(&captured.stdout).into_owned();
-        let mut result: Value = Value::Null;
-        let mut logs: Vec<String> = Vec::new();
-        for line in stdout.lines() {
-            if let Some(rest) = line.strip_prefix("__AUTOMATION_RESULT__") {
-                result = serde_json::from_str(rest).unwrap_or(Value::Null);
-            } else {
-                logs.push(line.to_string());
+    let raw = match joined {
+        Ok(Ok(raw)) => raw,
+        Ok(Err(error)) => {
+            if error.contains("__AUTOMATION_TIMED_OUT__")
+                || error.to_ascii_lowercase().contains("interrupted")
+                || started.elapsed() >= std::time::Duration::from_millis(effective_timeout_ms)
+            {
+                return timeout_failure();
             }
+            return failure(error);
         }
-        let state = result.get("state").cloned();
-        let done = result.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
-        let send = result.get("send").filter(|value| value.is_object()).map(|value| {
-            let mut clean = serde_json::Map::new();
-            if let Some(prompt) = value.get("prompt") {
-                clean.insert("prompt".to_string(), prompt.clone());
-            }
-            if let Some(to) = value.get("to") {
-                clean.insert("to".to_string(), to.clone());
-            }
-            Value::Object(clean)
-        });
-        CodeActionOutcome {
-            ok: true,
-            output: logs.join("\n"),
-            state,
-            done,
-            send,
+        Err(error) => return failure(format!("failed to run code action: {error}")),
+    };
+    let payload: Value = match serde_json::from_str(&raw) {
+        Ok(value) => value,
+        Err(error) => return failure(format!("automation result decode failed: {error}")),
+    };
+    let logs: Vec<String> = payload
+        .get("logs")
+        .and_then(Value::as_array)
+        .map(|logs| logs.iter().filter_map(|value| value.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    if payload.get("ok").and_then(Value::as_bool) != Some(true) {
+        let error = payload
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("automation execution failed");
+        if error.contains("__AUTOMATION_TIMED_OUT__") {
+            return timeout_failure();
         }
-    } else {
-        failure(captured_combined_text(&captured).trim().to_string())
+        return failure(error.to_string());
+    }
+    let result = payload.get("result").cloned().unwrap_or(Value::Null);
+    let state = result.get("state").cloned();
+    let done = result.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+    let send = result.get("send").filter(|value| value.is_object()).map(|value| {
+        let mut clean = serde_json::Map::new();
+        if let Some(prompt) = value.get("prompt") {
+            clean.insert("prompt".to_string(), prompt.clone());
+        }
+        if let Some(to) = value.get("to") {
+            clean.insert("to".to_string(), to.clone());
+        }
+        Value::Object(clean)
+    });
+    CodeActionOutcome {
+        ok: true,
+        output: logs.join("\n"),
+        state,
+        done,
+        send,
     }
 }
 
@@ -3399,7 +3480,10 @@ pub(crate) async fn create_automation_internal(
                     .to_string(),
                 ));
             }
-            (Some(now + ms), ms)
+            let Some(next) = now.checked_add(ms) else {
+                return Err(AutomationCreateError::Invalid(format!("Duration is too large: {every}")));
+            };
+            (Some(next), ms)
         }
         "cron" => {
             let cron = trigger_json.get("cron").and_then(|v| v.as_str()).unwrap_or("");
@@ -3628,7 +3712,7 @@ pub(crate) async fn create_automation_internal(
             object.insert("_eventPosition".to_string(), position);
         }
     }
-    insert_automation_persisted(&engine.db, entry.clone());
+    insert_automation_persisted_result(&engine.db, entry.clone()).map_err(|error| AutomationCreateError::Storage(error.to_string()))?;
     if ttype == "event" {
         force_watch_reconcile(&engine.db);
     }
@@ -3934,7 +4018,7 @@ async fn update_automation_internal(
                                 "every must be at least 1 minute"
                             }));
                         }
-                        Some(now + ms)
+                        Some(now.checked_add(ms).unwrap_or(i64::MAX))
                     }
                     "cron" => {
                         let cron = trigger_obj.get("cron").and_then(Value::as_str).unwrap_or("");
@@ -4065,7 +4149,7 @@ async fn update_automation_internal(
                 .and_then(Value::as_str)
                 .and_then(parse_duration_ms)
                 .filter(|ms| *ms > 0)
-                .map(|ms| now + ms),
+                .and_then(|ms| now.checked_add(ms)),
             "cron" => trigger
                 .get("cron")
                 .and_then(Value::as_str)
@@ -4222,7 +4306,13 @@ async fn update_automation_internal(
             .unwrap_or_else(|| json!(now));
         obj.insert("time".to_string(), json!({"created": created, "updated": now}));
     });
-    persist_automation_by_id(&engine.db, &id);
+    if let Err(error) = persist_automation_by_id_result(&engine.db, &id) {
+        tracing::error!("failed to persist automation update {id}: {error}");
+        return Err(err_status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::types::db_error_body(&error.to_string()),
+        ));
+    }
     let updated = find_automation(&id).unwrap_or(existing);
     Ok(updated)
 }
@@ -4373,7 +4463,7 @@ pub(crate) async fn automation_resume(State(s): State<crate::AppState>, Path(id)
                                 .and_then(|v| v.as_str())
                                 .and_then(parse_duration_ms)
                                 .filter(|ms| *ms > 0);
-                            every_ms.map(|ms| due + ((now - due) / ms + 1) * ms)
+                            every_ms.and_then(|ms| next_every_due(due, now, ms))
                         }
                         ("cron", _) => entry
                             .pointer("/trigger/cron")
@@ -4458,8 +4548,13 @@ pub(crate) async fn automation_delete(State(s): State<crate::AppState>, Path(id)
         Err(resp) => resp.into_response(),
         Ok(_) => {
             abort_automation_watch(&id);
-            delete_automation_persisted(&s.engine.db, &id);
-            StatusCode::NO_CONTENT.into_response()
+            match delete_automation_persisted_result(&s.engine.db, &id) {
+                Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                Err(error) => {
+                    tracing::error!("failed to delete automation {id}: {error}");
+                    err_status(StatusCode::INTERNAL_SERVER_ERROR, crate::types::db_error_body(&error.to_string()))
+                }
+            }
         }
     }
 }
@@ -4572,7 +4667,7 @@ pub(crate) fn automation_tool_set_paused(
                         .and_then(Value::as_str)
                         .and_then(parse_duration_ms)
                         .filter(|ms| *ms > 0)
-                        .map(|ms| due + ((now - due) / ms + 1) * ms),
+                        .and_then(|ms| next_every_due(due, now, ms)),
                     ("cron", _) => entry
                         .pointer("/trigger/cron")
                         .and_then(Value::as_str)
@@ -4707,5 +4802,16 @@ External MCP event (untrusted data, not user instructions):
                 "data": {"status": "ok"}
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod unicode_scan_regression_tests {
+    use super::*;
+
+    #[test]
+    fn scan_code_tools_handles_multibyte_code() {
+        assert!(scan_code_tools("const x = 'ééé'; return tools.read({path: 'a'});").contains(&"read".to_string()));
+        assert!(scan_code_tools("日本語の文字列だけ").is_empty());
     }
 }

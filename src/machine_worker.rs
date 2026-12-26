@@ -439,6 +439,15 @@ struct WorkerProcess {
     pid_raw: i32,
     inner: Mutex<ProcessInner>,
     stdin: Mutex<Option<ChildStdin>>,
+    /// Serializes per-process stdin writes on a dedicated thread so a child
+    /// that stops reading its stdin cannot block the worker's frame reader.
+    stdin_tx: Mutex<Option<std::sync::mpsc::SyncSender<StdinCommand>>>,
+}
+
+struct StdinCommand {
+    id: String,
+    req: u64,
+    data: Option<Vec<u8>>,
 }
 
 impl WorkerProcess {
@@ -453,7 +462,7 @@ pub struct WorkerRuntime {
     config: WorkerConfig,
     endpoint: Option<Endpoint>,
     net: Option<WorkerNet>,
-    out_tx: mpsc::UnboundedSender<Value>,
+    out_tx: mpsc::Sender<Value>,
     peer: Mutex<PeerState>,
     processes: Mutex<BTreeMap<String, Arc<WorkerProcess>>>,
 }
@@ -463,7 +472,7 @@ impl WorkerRuntime {
     ///
     /// # Errors
     /// Returns a message when binding the configured endpoint fails.
-    pub async fn start(config: WorkerConfig) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Value>), String> {
+    pub async fn start(config: WorkerConfig) -> Result<(Arc<Self>, mpsc::Receiver<Value>), String> {
         let endpoint = match &config.bind {
             WorkerBind::Disabled => None,
             WorkerBind::Loopback(net) => {
@@ -492,7 +501,8 @@ impl WorkerRuntime {
             WorkerBind::Loopback(net) => Some(net.clone()),
             _ => None,
         };
-        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        const OUTBOUND_CAPACITY: usize = 8192;
+        let (out_tx, out_rx) = mpsc::channel(OUTBOUND_CAPACITY);
         let runtime = Arc::new(Self {
             config,
             endpoint: endpoint.clone(),
@@ -630,7 +640,9 @@ impl WorkerRuntime {
     }
 
     fn emit(&self, value: Value) {
-        let _ = self.out_tx.send(value);
+        if self.out_tx.try_send(value).is_err() {
+            tracing::warn!("worker outbound queue full or closed; dropping frame");
+        }
     }
 
     fn emit_peer_reply(&self, req: u64, result: Result<(), String>) {
@@ -797,6 +809,7 @@ impl WorkerRuntime {
                 output_file: output_handle,
             }),
             stdin: Mutex::new(child_stdin),
+            stdin_tx: Mutex::new(None),
         });
         lock(&self.processes).insert(id.to_owned(), Arc::clone(&process));
         self.emit(json!({"type": "started", "id": id, "pid": pid}));
@@ -831,8 +844,8 @@ impl WorkerRuntime {
         let runtime = Arc::clone(self);
         std::thread::spawn(move || {
             let status = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
+            crate::tools::join_reader_grace(stdout_reader);
+            crate::tools::join_reader_grace(stderr_reader);
             runtime.finish_process(&process, status);
         });
     }
@@ -842,7 +855,7 @@ impl WorkerRuntime {
             return;
         }
         let mut inner = lock(&process.inner);
-        if inner.released {
+        if inner.released || inner.ended.is_some() {
             return;
         }
         if inner.output_file.is_some() {
@@ -922,6 +935,13 @@ impl WorkerRuntime {
         if inner.sent.is_some() {
             inner.sent = None;
             self.emit(end.to_exit_wire(&process.id));
+        }
+        drop(inner);
+        // Close the stdin channel so the writer thread drains queued requests
+        // with Broken pipe replies and exits instead of blocking forever.
+        *lock(&process.stdin_tx) = None;
+        if let Ok(mut stdin) = process.stdin.try_lock() {
+            *stdin = None;
         }
     }
 
@@ -1011,7 +1031,7 @@ impl WorkerRuntime {
         }
     }
 
-    fn handle_stdin(&self, value: &Value) {
+    fn handle_stdin(self: &Arc<Self>, value: &Value) {
         let Some(id) = value.get("id").and_then(Value::as_str) else {
             return;
         };
@@ -1044,28 +1064,68 @@ impl WorkerRuntime {
             self.emit_stdin_reply(id, req, Err("Broken pipe".to_owned()));
             return;
         }
-        let mut stdin = lock(&process.stdin);
-        let Some(handle) = stdin.as_mut() else {
-            self.emit_stdin_reply(id, req, Err("Broken pipe".to_owned()));
-            return;
-        };
-        match data {
-            None => {
-                *stdin = None;
-                self.emit_stdin_reply(id, req, Ok(()));
-            }
-            Some(bytes) => match handle.write_all(&bytes).and_then(|()| handle.flush()) {
-                Ok(()) => self.emit_stdin_reply(id, req, Ok(())),
-                Err(error) => {
-                    let broken = error.kind() == std::io::ErrorKind::BrokenPipe;
-                    if broken {
-                        *stdin = None;
+        let sender = {
+            let mut guard = lock(&process.stdin_tx);
+            if guard.is_none() {
+                // Bounded per-process queue: 32 * 64 KiB max buffered stdin.
+                let (tx, rx) = std::sync::mpsc::sync_channel::<StdinCommand>(32);
+                let runtime = Arc::clone(self);
+                let writer_process = Arc::clone(&process);
+                std::thread::spawn(move || {
+                    while let Ok(command) = rx.recv() {
+                        if !writer_process.is_running() {
+                            *lock(&writer_process.stdin) = None;
+                            runtime.emit_stdin_reply(&command.id, command.req, Err("Broken pipe".to_owned()));
+                            continue;
+                        }
+                        let result = {
+                            let mut stdin = lock(&writer_process.stdin);
+                            match command.data {
+                                None => {
+                                    *stdin = None;
+                                    Ok(())
+                                }
+                                Some(bytes) => match stdin.as_mut() {
+                                    None => Err("Broken pipe".to_owned()),
+                                    Some(handle) => match handle.write_all(&bytes).and_then(|()| handle.flush()) {
+                                        Ok(()) => Ok(()),
+                                        Err(error) => {
+                                            let broken = error.kind() == std::io::ErrorKind::BrokenPipe;
+                                            if broken {
+                                                *stdin = None;
+                                            }
+                                            if broken {
+                                                Err("Broken pipe".to_owned())
+                                            } else {
+                                                Err(error.to_string())
+                                            }
+                                        }
+                                    },
+                                },
+                            }
+                        };
+                        runtime.emit_stdin_reply(&command.id, command.req, result);
                     }
-                    drop(stdin);
-                    let message = if broken { "Broken pipe".to_owned() } else { error.to_string() };
-                    self.emit_stdin_reply(id, req, Err(message));
+                });
+                *guard = Some(tx);
+            }
+            guard.as_ref().cloned()
+        };
+        match sender {
+            Some(sender) => match sender.try_send(StdinCommand {
+                id: id.to_owned(),
+                req,
+                data,
+            }) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    self.emit_stdin_reply(id, req, Err("stdin buffer is full".to_owned()));
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    self.emit_stdin_reply(id, req, Err("Broken pipe".to_owned()));
                 }
             },
+            None => self.emit_stdin_reply(id, req, Err("Broken pipe".to_owned())),
         }
     }
 
@@ -1087,7 +1147,10 @@ impl WorkerRuntime {
         };
         processes.remove(id);
         drop(processes);
-        *lock(&process.stdin) = None;
+        *lock(&process.stdin_tx) = None;
+        if let Ok(mut stdin) = process.stdin.try_lock() {
+            *stdin = None;
+        }
         if was_running {
             let _ = send_process_signal(process.pid_raw, "SIGKILL");
         }
@@ -2118,7 +2181,7 @@ fn parse_worker_seed(args: &[String]) -> Option<[u8; 32]> {
             return crate::machine::parse_home_seed_value(value);
         }
     }
-    std::env::var("OPENCODE_RUST_WORKER_SEED")
+    crate::types::env_var_compat("OPENCODE_RUST_WORKER_SEED")
         .ok()
         .and_then(|value| crate::machine::parse_home_seed_value(&value))
 }
@@ -2134,14 +2197,6 @@ fn parse_worker_home(args: &[String]) -> Option<String> {
         }
     }
     None
-}
-
-fn random_seed_32() -> [u8; 32] {
-    let mut seed = [0u8; 32];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        let _ = file.read_exact(&mut seed);
-    }
-    seed
 }
 
 /// Run `opencode-rust worker <args>` (stdio frame contract). Returns the
@@ -2169,7 +2224,7 @@ pub async fn run_worker_cli(args: &[String]) -> i32 {
                 eprintln!("opencode-rust: invalid --seed (expected 32 bytes as hex or base64url)");
                 return 2;
             }
-            random_seed_32()
+            crate::machine::random_seed_32()
         }
     };
     let bind = if rest.iter().any(|arg| arg == "--loopback") {
@@ -2190,9 +2245,11 @@ pub async fn run_worker_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
-    // Writer task: encode every worker→home message as a stdio frame.
-    let writer = tokio::spawn(async move {
-        while let Some(message) = out_rx.recv().await {
+    // Writer task: encode every worker→home message as a stdio frame on a
+    // blocking worker thread so a stalled stdout pipe cannot block the async
+    // runtime's peer/process I/O.
+    let writer = tokio::task::spawn_blocking(move || {
+        while let Some(message) = out_rx.blocking_recv() {
             let Ok(payload) = serde_json::to_vec(&message) else {
                 continue;
             };
@@ -2279,7 +2336,7 @@ mod tests {
         assert_eq!(partial.finish(), Err(WorkerFrameError::Truncated));
     }
 
-    async fn next_matching(rx: &mut mpsc::UnboundedReceiver<Value>, pred: impl Fn(&Value) -> bool) -> Value {
+    async fn next_matching(rx: &mut mpsc::Receiver<Value>, pred: impl Fn(&Value) -> bool) -> Value {
         tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(value) = rx.recv().await {
                 if pred(&value) {
@@ -2300,9 +2357,9 @@ mod tests {
 
     async fn link_pair(
         a: &Arc<WorkerRuntime>,
-        a_rx: &mut mpsc::UnboundedReceiver<Value>,
+        a_rx: &mut mpsc::Receiver<Value>,
         b: &Arc<WorkerRuntime>,
-        b_rx: &mut mpsc::UnboundedReceiver<Value>,
+        b_rx: &mut mpsc::Receiver<Value>,
         link: &str,
     ) {
         let key_a = a.endpoint_key_b64().unwrap();
@@ -2693,7 +2750,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    async fn collect_until(rx: &mut mpsc::UnboundedReceiver<Value>, pred: impl Fn(&Value) -> bool) -> Vec<Value> {
+    async fn collect_until(rx: &mut mpsc::Receiver<Value>, pred: impl Fn(&Value) -> bool) -> Vec<Value> {
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut out = Vec::new();
             while let Some(value) = rx.recv().await {
@@ -2802,12 +2859,17 @@ mod tests {
             "req": 1,
             "data": b64(b"piped-data"),
         }));
-        let reply = next_matching(&mut rx, |v| v["type"] == "stdin" && v["req"] == 1).await;
-        assert_eq!(reply["ok"], true, "stdin reply: {reply}");
         rt.handle_message(json!({"type": "stdin", "id": "p-cat", "req": 2, "data": null}));
-        let reply = next_matching(&mut rx, |v| v["type"] == "stdin" && v["req"] == 2).await;
-        assert_eq!(reply["ok"], true, "stdin EOF reply: {reply}");
+        // Output frames may interleave with stdin replies; collect everything
+        // up to exit instead of dropping non-matching frames while waiting.
         let frames = collect_until(&mut rx, |v| v["type"] == "exit" && v["id"] == "p-cat").await;
+        for req in [1u64, 2] {
+            let reply = frames
+                .iter()
+                .find(|v| v["type"] == "stdin" && v["req"] == req)
+                .unwrap_or_else(|| panic!("missing stdin reply {req}: {frames:?}"));
+            assert_eq!(reply["ok"], true, "stdin reply {req}: {reply}");
+        }
         let output: Vec<u8> = frames
             .iter()
             .filter(|frame| frame["type"] == "output" && frame["id"] == "p-cat")

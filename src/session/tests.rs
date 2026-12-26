@@ -2636,7 +2636,8 @@ fn context_raw_indexes_prompt_and_epoch_messages() {
     );
 }
 
-/// `is_running` is the running set minus the cancelled set.
+/// `is_running` tracks the running set only; cancellation is a stop request
+/// that settles when the active run unwinds.
 #[test]
 fn is_running_tracks_running_and_cancelled_sets() {
     let engine = engine_at(".");
@@ -2646,7 +2647,7 @@ fn is_running_tracks_running_and_cancelled_sets() {
     engine.running.lock().unwrap().insert(id.clone());
     assert!(engine.is_running(&id));
     engine.cancelled.lock().unwrap().insert(id.clone());
-    assert!(!engine.is_running(&id));
+    assert!(engine.is_running(&id));
     engine.cancelled.lock().unwrap().remove(&id);
     assert!(engine.is_running(&id));
     engine.running.lock().unwrap().remove(&id);

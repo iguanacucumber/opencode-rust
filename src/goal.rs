@@ -145,10 +145,7 @@ fn goal_lock() -> std::sync::MutexGuard<'static, ()> {
 static GOAL_SESSIONS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 fn goal_session_known(session_id: &str) -> bool {
-    GOAL_SESSIONS
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .contains(session_id)
+    GOAL_SESSIONS.lock().unwrap_or_else(|err| err.into_inner()).contains(session_id)
 }
 
 fn set_goal_session_known(session_id: &str, known: bool) {
@@ -178,7 +175,7 @@ fn watches() -> std::sync::MutexGuard<'static, HashMap<String, u64>> {
 }
 
 fn wait_limit() -> Duration {
-    if let Ok(raw) = std::env::var("OPENCODE_RUST_GOAL_WAIT_LIMIT_MS")
+    if let Ok(raw) = crate::types::env_var_compat("OPENCODE_RUST_GOAL_WAIT_LIMIT_MS")
         && let Ok(ms) = raw.parse::<u64>()
     {
         return Duration::from_millis(ms);
@@ -1082,10 +1079,7 @@ pub(crate) fn place_reminder_in_chat(messages: &mut Vec<crate::types::ChatMessag
 
 /// Place the reminder and return `(from, to)` when the message positions
 /// actually changed, so parallel per-message caches can stay aligned.
-pub(crate) fn place_reminder_in_chat_indices(
-    messages: &mut Vec<crate::types::ChatMessage>,
-    reminder: &str,
-) -> Option<(usize, usize)> {
+pub(crate) fn place_reminder_in_chat_indices(messages: &mut Vec<crate::types::ChatMessage>, reminder: &str) -> Option<(usize, usize)> {
     let position = messages.iter().rposition(|message| {
         message.role == "user"
             && message

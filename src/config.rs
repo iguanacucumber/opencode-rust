@@ -14,7 +14,8 @@ pub struct LoadedConfig {
     pub model: Option<String>,
 }
 
-/// Strip // and /* */ comments outside strings (good-enough JSONC).
+/// Strip // and /* */ comments and trailing commas outside strings
+/// (good-enough JSONC).
 pub fn strip_jsonc(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -59,7 +60,40 @@ pub fn strip_jsonc(input: &str) -> String {
             _ => out.push(c),
         }
     }
-    out
+    // Remove trailing commas before `}`/`]`, ignoring commas inside strings.
+    let chars: Vec<char> = out.chars().collect();
+    let mut result = String::with_capacity(out.len());
+    let mut in_str = false;
+    let mut esc = false;
+    for (index, c) in chars.iter().copied().enumerate() {
+        if in_str {
+            result.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            result.push(c);
+            continue;
+        }
+        if c == ',' {
+            let mut next = index + 1;
+            while next < chars.len() && chars[next].is_whitespace() {
+                next += 1;
+            }
+            if next < chars.len() && matches!(chars[next], '}' | ']') {
+                continue;
+            }
+        }
+        result.push(c);
+    }
+    result
 }
 
 /// JSON-string-escaped content (no surrounding quotes), matching
@@ -95,11 +129,14 @@ fn replace_env_templates(text: &str, escape: bool, lookup: &dyn Fn(&str) -> Opti
     out
 }
 
-fn substitute_file_references(text: &str, config_dir: &Path) -> String {
+/// All active `{file:...}` references in config text: `(start, end, path)`.
+/// Comment-line tokens are ignored. Shared by substitution and cache
+/// signature hashing so both always agree on include discovery.
+fn config_file_references(text: &str, config_dir: &Path) -> Vec<(usize, usize, PathBuf)> {
+    let mut refs = Vec::new();
     if !text.contains("{file:") {
-        return text.to_string();
+        return refs;
     }
-    let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     while let Some(rel_start) = text[cursor..].find("{file:") {
         let start = cursor + rel_start;
@@ -108,21 +145,32 @@ fn substitute_file_references(text: &str, config_dir: &Path) -> String {
             break;
         };
         let end = start + 6 + rel_end + 1;
-        let token = &text[start..end];
-        out.push_str(&text[cursor..start]);
         let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
-        if text[line_start..start].trim_start().starts_with("//") {
-            out.push_str(token);
-        } else {
+        if !text[line_start..start].trim_start().starts_with("//") {
             let raw = &after[..rel_end];
             let expanded = if let Some(rest) = raw.strip_prefix("~/") {
                 std::env::var("HOME").map_or_else(|_| PathBuf::from(raw), |home| PathBuf::from(home).join(rest))
             } else {
                 config_dir.join(raw)
             };
-            let content = std::fs::read_to_string(&expanded).unwrap_or_default();
-            out.push_str(&json_escape_content(content.trim()));
+            refs.push((start, end, expanded));
         }
+        cursor = end;
+    }
+    refs
+}
+
+fn substitute_file_references(text: &str, config_dir: &Path) -> String {
+    let refs = config_file_references(text, config_dir);
+    if refs.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end, expanded) in refs {
+        out.push_str(&text[cursor..start]);
+        let content = std::fs::read_to_string(&expanded).unwrap_or_default();
+        out.push_str(&json_escape_content(content.trim()));
         cursor = end;
     }
     out.push_str(&text[cursor..]);
@@ -199,6 +247,81 @@ fn hash_file_meta(hash: &mut u64, path: &Path) {
     }
 }
 
+/// Hash config file metadata plus the metadata of any `{file:...}` targets it
+/// references. Include paths are cached by the top-level file's metadata so
+/// hot-path signature checks only stat includes instead of rereading configs.
+fn hash_config_file(hash: &mut u64, path: &Path) {
+    hash_file_meta(hash, path);
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return;
+    };
+    if !metadata.is_file() {
+        return;
+    }
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_nanos());
+    struct IncludeCacheEntry {
+        len: u64,
+        modified: u128,
+        includes: Vec<PathBuf>,
+    }
+    static INCLUDE_CACHE: Mutex<Option<HashMap<PathBuf, IncludeCacheEntry>>> = Mutex::new(None);
+    let cached = {
+        let guard = INCLUDE_CACHE.lock().unwrap_or_else(|err| err.into_inner());
+        guard
+            .as_ref()
+            .and_then(|map| map.get(path))
+            .and_then(|entry| (entry.len == metadata.len() && entry.modified == modified).then(|| entry.includes.clone()))
+    };
+    let includes = if let Some(includes) = cached {
+        includes
+    } else {
+        const MAX_CONFIG_SIGNATURE_BYTES: u64 = 4 * 1024 * 1024;
+        if metadata.len() > MAX_CONFIG_SIGNATURE_BYTES {
+            return;
+        }
+        let mut text = String::new();
+        if let Ok(file) = std::fs::File::open(path) {
+            use std::io::Read as _;
+            if file.take(MAX_CONFIG_SIGNATURE_BYTES).read_to_string(&mut text).is_err() {
+                return;
+            }
+        } else {
+            return;
+        }
+        // Apply env templates before scanning `{file:...}` so nested forms
+        // like `{file:{env:DIR}/x}` hash the same path substitution loads.
+        let text = replace_env_templates(&text, false, &|name| std::env::var(name).ok());
+        let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut seen = HashSet::new();
+        let includes: Vec<PathBuf> = config_file_references(&text, config_dir)
+            .into_iter()
+            .map(|(_, _, path)| path)
+            .filter(|path| seen.insert(path.clone()))
+            .collect();
+        let mut guard = INCLUDE_CACHE.lock().unwrap_or_else(|err| err.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() >= 128 {
+            map.clear();
+        }
+        map.insert(
+            path.to_path_buf(),
+            IncludeCacheEntry {
+                len: metadata.len(),
+                modified,
+                includes: includes.clone(),
+            },
+        );
+        includes
+    };
+    for include in includes {
+        hash_file_meta(hash, &include);
+    }
+}
+
 fn env_signature() -> u64 {
     // `#![forbid(unsafe_code)]` plus edition 2024 rules out in-process
     // `set_var`; env is immutable for this process, so hash it once.
@@ -217,14 +340,14 @@ fn chain_files_signature(chain: &[PathBuf], include_env: bool) -> u64 {
     let mut hash = if include_env { env_signature() } else { 0xcbf2_9ce4_8422_2325u64 };
     for dir in chain {
         for name in ["opencode.jsonc", "opencode.json"] {
-            hash_file_meta(&mut hash, &dir.join(name));
+            hash_config_file(&mut hash, &dir.join(name));
         }
     }
     for dir in chain {
         let project_dir = dir.join(".opencode");
         hash_file_meta(&mut hash, &project_dir);
         for name in ["opencode.jsonc", "opencode.json"] {
-            hash_file_meta(&mut hash, &project_dir.join(name));
+            hash_config_file(&mut hash, &project_dir.join(name));
         }
     }
     hash
@@ -237,7 +360,7 @@ fn config_files_signature(directory: &str, global_dir: &Path) -> u64 {
         hash_str(&mut hash, &system.to_string_lossy());
         hash_file_meta(&mut hash, &system);
         for name in ["opencode.jsonc", "opencode.json"] {
-            hash_file_meta(&mut hash, &system.join(name));
+            hash_config_file(&mut hash, &system.join(name));
         }
     } else {
         hash_u64_update(&mut hash, &[0]);
@@ -245,17 +368,17 @@ fn config_files_signature(directory: &str, global_dir: &Path) -> u64 {
     hash_str(&mut hash, &global_dir.to_string_lossy());
     hash_file_meta(&mut hash, global_dir);
     for name in ["opencode.jsonc", "opencode.json"] {
-        hash_file_meta(&mut hash, &global_dir.join(name));
+        hash_config_file(&mut hash, &global_dir.join(name));
     }
     let start = absolutize_path(Path::new(directory));
     let chain = ancestor_chain(&start.display().to_string());
     for dir in &chain {
         for name in ["opencode.jsonc", "opencode.json"] {
-            hash_file_meta(&mut hash, &dir.join(name));
+            hash_config_file(&mut hash, &dir.join(name));
         }
         hash_file_meta(&mut hash, &dir.join(".opencode"));
         for name in ["opencode.jsonc", "opencode.json"] {
-            hash_file_meta(&mut hash, &dir.join(".opencode").join(name));
+            hash_config_file(&mut hash, &dir.join(".opencode").join(name));
         }
     }
     hash
@@ -268,7 +391,7 @@ pub(crate) fn tools_config_signature(directory: &str) -> u64 {
     let mut hash = config_files_signature(directory, &global_dir);
     let legacy_global = config_home().join("opencode");
     for name in ["opencode.jsonc", "opencode.json"] {
-        hash_file_meta(&mut hash, &legacy_global.join(name));
+        hash_config_file(&mut hash, &legacy_global.join(name));
     }
     hash
 }
@@ -369,8 +492,9 @@ pub(crate) fn load_shared_with_sig(directory: &str) -> (Arc<Value>, Option<Strin
     for f in files {
         if let Ok(text) = std::fs::read_to_string(&f) {
             let text = substitute_config_text(&text, f.parent().unwrap_or_else(|| Path::new(".")));
-            if let Ok(v) = serde_json::from_str::<Value>(&strip_jsonc(&text)) {
-                merge(&mut merged, v);
+            match serde_json::from_str::<Value>(&strip_jsonc(&text)) {
+                Ok(v) => merge(&mut merged, v),
+                Err(error) => tracing::warn!(path = %f.display(), %error, "ignoring invalid config document"),
             }
         }
     }
@@ -687,7 +811,7 @@ mod shim_global_tests {
 /// the (cached) shim heuristic above, else `$XDG_CONFIG_HOME/opencode` (or
 /// `~/.config/opencode`). Matches the PATCH target choice in routes_misc.
 pub(crate) fn resolved_global_config_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("OPENCODE_RUST_GLOBAL_CONFIG_DIR") {
+    if let Ok(dir) = crate::types::env_var_compat("OPENCODE_RUST_GLOBAL_CONFIG_DIR") {
         if !dir.is_empty() {
             return absolutize_path(Path::new(&dir));
         }
@@ -738,7 +862,7 @@ fn push_config_directory(out: &mut Vec<Value>, seen: &mut HashSet<PathBuf>, dir:
 /// `C:\ProgramData\opencode` on Windows. `OPENCODE_RUST_SYSTEM_CONFIG_DIR`
 /// overrides it (tests, embedded deployments).
 pub fn system_config_dir() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("OPENCODE_RUST_SYSTEM_CONFIG_DIR") {
+    if let Ok(dir) = crate::types::env_var_compat("OPENCODE_RUST_SYSTEM_CONFIG_DIR") {
         if !dir.is_empty() {
             return Some(absolutize_path(Path::new(&dir)));
         }
@@ -961,7 +1085,7 @@ fn flag_channel_from(rust_channel: Option<&str>, shim_channel: Option<&str>) -> 
 }
 
 fn flag_channel() -> String {
-    let rust_channel = std::env::var("OPENCODE_RUST_CHANNEL").ok();
+    let rust_channel = crate::types::env_var_compat("OPENCODE_RUST_CHANNEL").ok();
     let shim_channel = std::env::var("RUST_SHIM_CHANNEL").ok();
     flag_channel_from(rust_channel.as_deref(), shim_channel.as_deref())
 }
@@ -4236,6 +4360,15 @@ mod tests {
     }
 
     #[test]
+    fn strip_jsonc_removes_trailing_commas_outside_strings() {
+        let stripped = strip_jsonc("{\n  \"a\": 1,\n  \"b\": [2, 3,],\n  \"s\": \"keep, } literal\",\n}");
+        let parsed: Value = serde_json::from_str(&stripped).unwrap();
+        assert_eq!(parsed["a"], serde_json::json!(1));
+        assert_eq!(parsed["b"], serde_json::json!([2, 3]));
+        assert_eq!(parsed["s"], serde_json::json!("keep, } literal"));
+    }
+
+    #[test]
     fn strip_jsonc_keeps_comment_markers_inside_strings() {
         let stripped = strip_jsonc(r#"{"url":"http://example.test/*keep*/","q":"a \" // keep"}"#);
         let parsed: Value = serde_json::from_str(&stripped).unwrap();
@@ -4975,8 +5108,8 @@ mod tests {
             return;
         };
         let project = std::env::var("R19_LAYER_PROJECT").expect("R19_LAYER_PROJECT");
-        let system = std::env::var("OPENCODE_RUST_SYSTEM_CONFIG_DIR").expect("system config dir");
-        let global = std::env::var("OPENCODE_RUST_GLOBAL_CONFIG_DIR").expect("global config dir");
+        let system = crate::types::env_var_compat("OPENCODE_RUST_SYSTEM_CONFIG_DIR").expect("system config dir");
+        let global = crate::types::env_var_compat("OPENCODE_RUST_GLOBAL_CONFIG_DIR").expect("global config dir");
         let effect = |action: &str, resource: &str| crate::routes_misc::policy_match_effect(&project, action, resource);
         let shaped = |entries: &[Value]| -> Vec<(String, String)> {
             entries
@@ -6088,7 +6221,7 @@ pub fn experimental_media_blob(directory: &str) -> bool {
     // experimental.media_blob): authoritative over on-disk config, since
     // a second instance over the same directory must not inherit a
     // previous instance's materialized content file.
-    if let Some(v) = media_blob_env_override(std::env::var("OPENCODE_RUST_MEDIA_BLOB").ok().as_deref()) {
+    if let Some(v) = media_blob_env_override(crate::types::env_var_compat("OPENCODE_RUST_MEDIA_BLOB").ok().as_deref()) {
         return v;
     }
     let channel = flag_channel();
@@ -6829,6 +6962,35 @@ mod round12_artifact_tests {
         let providers = artifact_providers_in(&enabled_with_plugin.display().to_string(), &global);
         assert_eq!(providers.len(), 1, "providers: {providers:?}");
         assert_eq!(providers[0]["id"], json!("local"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn config_signature_tracks_file_include_changes() {
+        let base = r12_temp_root("file-include-signature");
+        let config_path = base.join("opencode.json");
+        let include_path = base.join("included.json");
+        r12_write(&config_path, r#"{"model":"{file:included.json}"}"#);
+        r12_write(&include_path, r#"{"provider":"first"}"#);
+        let mut first = 0u64;
+        hash_config_file(&mut first, &config_path);
+        let mut second = 0u64;
+        hash_config_file(&mut second, &config_path);
+        assert_eq!(first, second, "unchanged config+include keeps signature");
+
+        r12_write(&include_path, r#"{"provider":"second-longer"}"#);
+        let mut changed = 0u64;
+        hash_config_file(&mut changed, &config_path);
+        assert_ne!(first, changed, "include content change must invalidate cache signature");
+
+        // Commented-out `{file:}` tokens are not active includes and do not
+        // contribute to the signature.
+        r12_write(&config_path, "// {file:missing.json}\n{\"model\":\"ok\"}");
+        let mut commented = 0u64;
+        hash_config_file(&mut commented, &config_path);
+        let mut commented_again = 0u64;
+        hash_config_file(&mut commented_again, &config_path);
+        assert_eq!(commented, commented_again);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -97,7 +97,8 @@ fn normalize_lexically(path: &Path) -> PathBuf {
 }
 
 /// Resolve `rel` inside `root`; reject `..`/absolute/symlink escapes.
-/// Adapted from `confine` in `routes_misc.rs` (which takes strings).
+/// Walks ancestors with `symlink_metadata` so dangling symlinks cannot be
+/// mistaken for not-yet-existing path components.
 fn confine_workspace(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let base_abs = if root.is_absolute() {
         root.to_path_buf()
@@ -105,8 +106,28 @@ fn confine_workspace(root: &Path, rel: &str) -> Result<PathBuf, String> {
         std::env::current_dir().unwrap_or_default().join(root)
     };
     let base = normalize_lexically(&base_abs);
-    let base_canon = base.canonicalize().unwrap_or_else(|_| base.clone());
-
+    let canonicalize_nearest = |path: &Path| -> Result<PathBuf, String> {
+        let mut ancestor = path.to_path_buf();
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            match std::fs::symlink_metadata(&ancestor) {
+                Ok(_) => break,
+                Err(_) => match ancestor.file_name().map(|n| n.to_os_string()) {
+                    Some(name) => {
+                        suffix.push(name);
+                        ancestor.pop();
+                    }
+                    None => return Err(format!("path escapes directory: {rel}")),
+                },
+            }
+        }
+        let mut resolved = ancestor.canonicalize().map_err(|_| format!("path escapes directory: {rel}"))?;
+        for part in suffix.iter().rev() {
+            resolved.push(part);
+        }
+        Ok(normalize_lexically(&resolved))
+    };
+    let base_canon = canonicalize_nearest(&base)?;
     let input_path = Path::new(rel.trim());
     let candidate_raw = if input_path.is_absolute() {
         input_path.to_path_buf()
@@ -117,31 +138,11 @@ fn confine_workspace(root: &Path, rel: &str) -> Result<PathBuf, String> {
     if !candidate.starts_with(&base) && !candidate.starts_with(&base_canon) {
         return Err(format!("path escapes directory: {rel}"));
     }
-
-    // Symlink check via nearest existing ancestor.
-    let mut ancestor = candidate.clone();
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    while !ancestor.exists() {
-        match ancestor.file_name().map(|n| n.to_os_string()) {
-            Some(name) => {
-                suffix.push(name);
-                ancestor.pop();
-            }
-            None => break,
-        }
+    let resolved = canonicalize_nearest(&candidate)?;
+    if !resolved.starts_with(&base_canon) && !resolved.starts_with(&base) {
+        return Err(format!("path escapes directory: {rel}"));
     }
-    if let Ok(canon_ancestor) = ancestor.canonicalize() {
-        let mut resolved = canon_ancestor;
-        for part in suffix.iter().rev() {
-            resolved.push(part);
-        }
-        let resolved = normalize_lexically(&resolved);
-        if !resolved.starts_with(&base_canon) && !resolved.starts_with(&base) {
-            return Err(format!("path escapes directory: {rel}"));
-        }
-        return Ok(resolved);
-    }
-    Ok(candidate)
+    Ok(resolved)
 }
 
 /// Outcome of [`WorkspaceRegistry::read_workspace_file`]: raw bytes on

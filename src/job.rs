@@ -348,7 +348,10 @@ impl JobStore {
         let mut inner = self.lock();
         let now = crate::types::now_ms();
         let updated = {
-            let entry = inner.entries.iter_mut().find(|entry| entry.info.id == id && entry.info.kind == kind)?;
+            let entry = inner
+                .entries
+                .iter_mut()
+                .find(|entry| entry.info.id == id && entry.info.kind == kind)?;
             if entry.info.status != JobStatus::Running {
                 return None;
             }

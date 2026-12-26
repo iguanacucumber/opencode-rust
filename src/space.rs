@@ -182,9 +182,15 @@ struct SpaceState {
     deletes_since_check: Option<usize>,
 }
 
+/// Max queued space frames per attached stream. A client that stops reading
+/// is disconnected once this fills instead of growing memory without bound.
+const SPACE_STREAM_CAPACITY: usize = 4096;
+
 struct Attached {
-    tx: mpsc::UnboundedSender<Value>,
+    tx: mpsc::Sender<Value>,
     covered: HashMap<String, u64>,
+    /// Cancellation signal for an `attach_bus_stream` forwarding task.
+    forward_stop: Option<Arc<tokio::sync::Notify>>,
     /// Set by [`SpaceStore::attach_bus_stream`]: live frames arrive
     /// via the bus-forwarding task, so `write_batch` must not also
     /// deliver them directly on this channel (duplicates). Catch-up
@@ -215,7 +221,7 @@ fn prune_closed_streams(streams: &mut HashMap<String, Attached>) {
 /// write/reset before memory is swapped or events are delivered; lock
 /// order is always `SpaceStore.inner` -> `Db.conn`, never the reverse.
 pub struct SpaceStore {
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
     /// Durable SQLite backend (`None` = purely in-memory).
     db: Option<Arc<crate::storage::Db>>,
 }
@@ -262,12 +268,12 @@ impl SpaceStore {
     pub fn with_db(db: Arc<crate::storage::Db>) -> Self {
         let (epoch, spaces, db) = load_or_migrate_db(db);
         Self {
-            inner: Mutex::new(Inner {
+            inner: Arc::new(Mutex::new(Inner {
                 epoch,
                 spaces,
                 streams: HashMap::new(),
                 bus: None,
-            }),
+            })),
             db,
         }
     }
@@ -289,12 +295,12 @@ impl SpaceStore {
 
     fn in_memory() -> Self {
         Self {
-            inner: Mutex::new(Inner {
+            inner: Arc::new(Mutex::new(Inner {
                 epoch: new_epoch(),
                 spaces: BTreeMap::new(),
                 streams: HashMap::new(),
                 bus: None,
-            }),
+            })),
             db: None,
         }
     }
@@ -371,7 +377,7 @@ impl SpaceStore {
     /// receiver the `GET /api/event` stream should merge in. The
     /// caller seeds `server.connected` with this id and calls
     /// [`Self::detach`] on disconnect.
-    pub fn attach(&self) -> (String, mpsc::UnboundedReceiver<Value>) {
+    pub fn attach(&self) -> (String, mpsc::Receiver<Value>) {
         let id = crate::events::stream_id();
         let rx = self.register_stream(&id);
         (id, rx)
@@ -380,14 +386,15 @@ impl SpaceStore {
     /// Register an explicit stream id (one the caller generated for
     /// its `server.connected` seed) and return its receiver.
     /// Re-registering replaces the previous sender.
-    pub fn register_stream(&self, stream_id: &str) -> mpsc::UnboundedReceiver<Value> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub fn register_stream(&self, stream_id: &str) -> mpsc::Receiver<Value> {
+        let (tx, rx) = mpsc::channel(SPACE_STREAM_CAPACITY);
         let mut inner = self.lock_inner();
         inner.streams.insert(
             stream_id.to_string(),
             Attached {
                 tx,
                 covered: HashMap::new(),
+                forward_stop: None,
                 bus_forwarded: false,
             },
         );
@@ -398,7 +405,11 @@ impl SpaceStore {
     /// existed. Later subscribes to it fail with
     /// [`STREAM_NOT_FOUND`].
     pub fn detach(&self, stream_id: &str) -> bool {
-        self.lock_inner().streams.remove(stream_id).is_some()
+        let removed = self.lock_inner().streams.remove(stream_id);
+        if let Some(stop) = removed.as_ref().and_then(|att| att.forward_stop.clone()) {
+            stop.notify_waiters();
+        }
+        removed.is_some()
     }
 
     /// Like [`Self::attach`], plus a spawned task forwarding every
@@ -421,26 +432,41 @@ impl SpaceStore {
     /// space via the top-level `space` tag (see
     /// `crate::events::matches_space`). Lagged bus frames are
     /// skipped, not fatal.
-    pub fn attach_bus_stream(&self, bus: &crate::events::SpaceBus) -> (String, mpsc::UnboundedReceiver<Value>) {
+    pub fn attach_bus_stream(&self, bus: &crate::events::SpaceBus) -> (String, mpsc::Receiver<Value>) {
         let id = crate::events::stream_id();
         let rx = self.register_stream(&id);
+        let stop = Arc::new(tokio::sync::Notify::new());
         let tx = {
             let mut inner = self.lock_inner();
             let att = inner.streams.get_mut(&id).expect("stream just registered");
             att.bus_forwarded = true;
+            att.forward_stop = Some(Arc::clone(&stop));
             att.tx.clone()
         };
+        let inner = Arc::clone(&self.inner);
+        let stream_id = id.clone();
         let mut bus_rx = bus.subscribe_space();
         let _ = tokio::spawn(async move {
             loop {
-                match bus_rx.recv().await {
-                    Ok(v) => {
-                        if tx.send(v).is_err() {
-                            break;
-                        }
+                let frame = tokio::select! {
+                    biased;
+                    _ = stop.notified() => break,
+                    msg = bus_rx.recv() => match msg {
+                        Ok(v) => v,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                };
+                match tx.try_send(frame) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) | Err(mpsc::error::TrySendError::Closed(_)) => {
+                        // Bounded queue overflow (or receiver closed): disconnect
+                        // by removing the stream so the sender is dropped and the
+                        // client receiver observes EOF.
+                        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.streams.remove(&stream_id);
+                        break;
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -568,14 +594,26 @@ impl SpaceStore {
         // Bus-forwarded streams are skipped when a bus is set: they
         // receive the same change once via the publish below.
         let has_bus = inner.bus.is_some();
+        let mut overflowed: HashSet<String> = HashSet::new();
         for w in &written {
-            for att in inner.streams.values_mut() {
-                if has_bus && att.bus_forwarded {
+            let mut frame: Option<Value> = None;
+            for (stream_id, att) in &mut inner.streams {
+                if overflowed.contains(stream_id) || (has_bus && att.bus_forwarded) {
                     continue;
                 }
                 if att.covered.get(&w.space).is_some_and(|&c| w.revision > c) {
-                    let _ = att.tx.send(change_frame(&w.space, &w.key, w.value.as_deref(), w.revision));
+                    let frame = frame.get_or_insert_with(|| change_frame(&w.space, &w.key, w.value.as_deref(), w.revision));
+                    if att.tx.try_send(frame.clone()).is_err() {
+                        overflowed.insert(stream_id.clone());
+                    }
                 }
+            }
+        }
+        for stream_id in overflowed {
+            if let Some(att) = inner.streams.remove(&stream_id)
+                && let Some(stop) = att.forward_stop
+            {
+                stop.notify_waiters();
             }
         }
 
@@ -708,19 +746,44 @@ impl SpaceStore {
         }
 
         let att = inner.streams.get_mut(stream).expect("stream checked above");
+        let mut overflowed = false;
         for plan in plans {
             match plan {
                 Plan::Rows { space, rows, covered_to } => {
                     for row in &rows {
-                        let _ = att.tx.send(change_frame(&space, &row.key, row.value.as_deref(), row.revision));
+                        if att
+                            .tx
+                            .try_send(change_frame(&space, &row.key, row.value.as_deref(), row.revision))
+                            .is_err()
+                        {
+                            overflowed = true;
+                            break;
+                        }
                     }
                     att.covered.insert(space, covered_to);
                 }
                 Plan::Resync { space, covered_to } => {
-                    let _ = att.tx.send(frame("experimental.space.resync", json!({"space": space})));
+                    if att
+                        .tx
+                        .try_send(frame("experimental.space.resync", json!({"space": space})))
+                        .is_err()
+                    {
+                        overflowed = true;
+                    }
                     att.covered.insert(space, covered_to);
                 }
             }
+            if overflowed {
+                break;
+            }
+        }
+        if overflowed {
+            if let Some(att) = inner.streams.remove(stream)
+                && let Some(stop) = att.forward_stop
+            {
+                stop.notify_waiters();
+            }
+            return Err(STREAM_NOT_FOUND.to_string());
         }
         Ok(())
     }
@@ -771,7 +834,7 @@ fn db_path_from_sidecar(path: &Path) -> Option<PathBuf> {
 /// into each other via a shared DB/sidecar.
 #[cfg(not(test))]
 fn persist_path_from_env() -> Option<PathBuf> {
-    let db = std::env::var_os("OPENCODE_RUST_DB")?;
+    let db = crate::types::env_var_os_compat("OPENCODE_RUST_DB")?;
     if db.is_empty() {
         return None;
     }
@@ -1234,7 +1297,7 @@ mod tests {
         ks
     }
 
-    fn drain(rx: &mut mpsc::UnboundedReceiver<Value>) -> Vec<Value> {
+    fn drain(rx: &mut mpsc::Receiver<Value>) -> Vec<Value> {
         let mut out = Vec::new();
         while let Ok(v) = rx.try_recv() {
             out.push(v);
@@ -3595,7 +3658,7 @@ mod handle_space_request_tests {
         Vec::new()
     }
 
-    fn drain(rx: &mut mpsc::UnboundedReceiver<Value>) -> Vec<Value> {
+    fn drain(rx: &mut mpsc::Receiver<Value>) -> Vec<Value> {
         let mut out = Vec::new();
         while let Ok(v) = rx.try_recv() {
             out.push(v);

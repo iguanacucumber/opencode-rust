@@ -2011,8 +2011,7 @@ fn inbox_survives_server_restart_active() {
         &format!("/api/session/{session_id}/inbox/{item_id}"),
         Some("{\"delivery\":\"queue\"}"),
     );
-    assert_eq!(status, 200, "PATCH inbox body: {body}");
-    assert_contains(&body, "\"delivery\":\"queue\"", "patched delivery");
+    assert_eq!(status, 204, "PATCH inbox body: {body}");
     let (status, body) = http_request("DELETE", port, &format!("/api/session/{session_id}/inbox/{cancelled_id}"), None);
     assert_eq!(status, 204, "DELETE inbox body: {body}");
 
@@ -2073,7 +2072,10 @@ fn scratch_sessions_have_independent_roots_and_move_to_listed_project() {
         let (status, body) = http_request("POST", port, "/api/experimental/location/scratch", None);
         assert_eq!(status, 200, "POST scratch body: {body}");
         let directory = extract_str_field(&body, "directory");
-        assert!(std::path::Path::new(&directory).is_dir(), "scratch directory must exist: {directory}");
+        assert!(
+            std::path::Path::new(&directory).is_dir(),
+            "scratch directory must exist: {directory}"
+        );
         directory
     };
     let first_location = create_scratch();
@@ -2102,7 +2104,10 @@ fn scratch_sessions_have_independent_roots_and_move_to_listed_project() {
     let (status, projects) = http_get(port, "/api/project?archived=true");
     assert_eq!(status, 200, "project list body: {projects}");
     assert!(!projects.contains(&first_project), "scratch project must not be listed: {projects}");
-    assert!(!projects.contains(&second_project), "scratch project must not be listed: {projects}");
+    assert!(
+        !projects.contains(&second_project),
+        "scratch project must not be listed: {projects}"
+    );
 
     let target = temp_subdir("scratch-target");
     let target_path = target.display().to_string();
@@ -2126,7 +2131,10 @@ fn scratch_sessions_have_independent_roots_and_move_to_listed_project() {
     }
     assert_contains(&moved_body, &format!("\"directory\":\"{target_path}\""), "moved location");
     let moved_project = extract_str_field(&moved_body, "projectID");
-    assert!(!moved_project.starts_with("scratch-"), "moved projectID must leave scratch namespace: {moved_body}");
+    assert!(
+        !moved_project.starts_with("scratch-"),
+        "moved projectID must leave scratch namespace: {moved_body}"
+    );
 
     let (status, second) = http_get(port, &format!("/api/session/{second_id}"));
     assert_eq!(status, 200, "GET second scratch session body: {second}");
@@ -2135,7 +2143,11 @@ fn scratch_sessions_have_independent_roots_and_move_to_listed_project() {
         &format!("\"directory\":\"{second_location}\""),
         "second scratch session unchanged",
     );
-    assert_eq!(extract_str_field(&second, "projectID"), second_project, "second projectID unchanged");
+    assert_eq!(
+        extract_str_field(&second, "projectID"),
+        second_project,
+        "second projectID unchanged"
+    );
 
     let (status, projects) = http_get(port, "/api/project");
     assert_eq!(status, 200, "project list after move body: {projects}");

@@ -44,7 +44,11 @@ use serde_json::{Value as JsonValue, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, atomic::{AtomicU64, Ordering}, mpsc},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
 };
 
 /// Outcome of one plugin RPC execution, mapped to HTTP by `routes_misc`
@@ -247,7 +251,7 @@ fn find_loaded_location(location: &str) -> Option<Arc<LocationHandle>> {
 }
 
 fn plugin_version() -> String {
-    std::env::var("OPENCODE_RUST_VERSION")
+    crate::types::env_var_compat("OPENCODE_RUST_VERSION")
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
@@ -261,7 +265,6 @@ fn plugin_version() -> String {
 fn ensure_loaded(location: &str) -> Arc<LocationHandle> {
     ensure_loaded_with_boot(location, None)
 }
-
 
 fn ensure_loaded_with_boot(location: &str, boot: Option<JsonValue>) -> Arc<LocationHandle> {
     if let Some(handle) = find_loaded_location(location) {
@@ -390,9 +393,10 @@ fn send_host_request(handle: &Arc<LocationHandle>, op: &str, payload: JsonValue)
     if sent.is_err() {
         return Err("plugin host thread unavailable".to_string());
     }
-    let result = match reply_rx.recv() {
+    let result = match reply_rx.recv_timeout(std::time::Duration::from_secs(35)) {
         Ok(result) => result,
-        Err(_) => Err("plugin host thread unavailable".to_string()),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("plugin host request timed out".to_string()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("plugin host thread unavailable".to_string()),
     };
     if op == "tools"
         && let Ok(value) = &result
@@ -455,7 +459,7 @@ fn spawn_location(location: &str, targets: Vec<PluginTarget>, boot: Option<JsonV
     match spawned {
         Ok(_) => {
             // Load-to-settlement before any lookup proceeds (§6.2).
-            let _ = ready_rx.recv();
+            let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(35));
             Arc::new(LocationHandle {
                 tx: Some(Mutex::new(tx)),
                 location_key: key,
@@ -524,10 +528,7 @@ pub(crate) fn publish_bus_event(event: &JsonValue) {
     if !has_bus_subscribers() {
         return;
     }
-    let event_location = event
-        .pointer("/location/directory")
-        .and_then(JsonValue::as_str)
-        .map(location_key);
+    let event_location = event.pointer("/location/directory").and_then(JsonValue::as_str).map(location_key);
     let handles: Vec<Arc<LocationHandle>> = locations()
         .lock()
         .unwrap_or_else(|err| err.into_inner())
@@ -545,12 +546,9 @@ pub(crate) fn publish_bus_event(event: &JsonValue) {
             let subs = handle.bus_subs.lock().unwrap_or_else(|err| err.into_inner());
             subs.values().any(|types| match types {
                 None => true,
-                Some(types) => types.iter().any(|wanted| {
-                    wanted == event_type
-                        || wanted
-                            .strip_suffix(".*")
-                            .is_some_and(|prefix| event_type.starts_with(prefix))
-                }),
+                Some(types) => types
+                    .iter()
+                    .any(|wanted| wanted == event_type || wanted.strip_suffix(".*").is_some_and(|prefix| event_type.starts_with(prefix))),
             })
         })
         .collect();
@@ -594,7 +592,7 @@ fn deliver_bus_event(ctx: &Ctx<'_>, event_json: &str) {
 /// discovered local plugin target root (including helper files).
 fn watched_plugin_roots(location: &str) -> Vec<PathBuf> {
     let location_key = normalize_lexical(&absolutize_path(Path::new(location)));
-    let explicit_global = std::env::var("OPENCODE_RUST_GLOBAL_CONFIG_DIR")
+    let explicit_global = crate::types::env_var_compat("OPENCODE_RUST_GLOBAL_CONFIG_DIR")
         .ok()
         .filter(|value| !value.is_empty())
         .map(|value| normalize_lexical(&absolutize_path(Path::new(&value))));
@@ -605,13 +603,8 @@ fn watched_plugin_roots(location: &str) -> Vec<PathBuf> {
         // explicitly configured global config dir. Heuristic (`/tmp`) global
         // config discovery can resolve to another parallel test's temp dir
         // between polls; ignoring those roots keeps the fingerprint stable.
-        let local = key.starts_with(&location_key)
-            || key
-                .parent()
-                .is_some_and(|parent| location_key.starts_with(parent));
-        let global = explicit_global
-            .as_ref()
-            .is_some_and(|global| key.starts_with(global));
+        let local = key.starts_with(&location_key) || key.parent().is_some_and(|parent| location_key.starts_with(parent));
+        let global = explicit_global.as_ref().is_some_and(|global| key.starts_with(global));
         if (local || global) && !roots.contains(&key) {
             roots.push(key);
         }
@@ -713,11 +706,7 @@ pub(crate) fn reload_location(location: &str) -> bool {
     };
     let targets = discover(location);
     let candidate = spawn_location(location, targets, None);
-    let candidate_failures = candidate
-        .failures
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .clone();
+    let candidate_failures = candidate.failures.lock().unwrap_or_else(|err| err.into_inner()).clone();
     // A reload attempt that fails to load/activate an already running target
     // keeps the previous generation in place while reporting the new failure.
     let keep_previous = previous.as_ref().is_some_and(|handle| {
@@ -725,11 +714,9 @@ pub(crate) fn reload_location(location: &str) -> bool {
             return false;
         }
         let active = handle.plugins.lock().unwrap_or_else(|err| err.into_inner());
-        active.iter().any(|plugin| {
-            candidate_failures
-                .iter()
-                .any(|failure| failure.source_path == plugin.source_path)
-        })
+        active
+            .iter()
+            .any(|plugin| candidate_failures.iter().any(|failure| failure.source_path == plugin.source_path))
     });
     let chosen = if keep_previous {
         let old = previous.expect("checked above");
@@ -751,10 +738,7 @@ pub(crate) fn failed_plugins(location: &str) -> Vec<FailedPlugin> {
         return Vec::new();
     };
     let mut failures = handle.failures.lock().unwrap_or_else(|err| err.into_inner()).clone();
-    failures.sort_by(|a, b| {
-        a.id.cmp(&b.id)
-            .then_with(|| a.source_path.cmp(&b.source_path))
-    });
+    failures.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.source_path.cmp(&b.source_path)));
     failures
 }
 
@@ -1059,9 +1043,14 @@ pub(crate) fn dispatch(location: &str, rpc_id: &str, method: &str, body: &[u8]) 
     if sent.is_err() {
         return PluginDispatch::Outcome(PluginOutcome::Defect("plugin rpc thread unavailable".to_string()));
     }
-    match reply_rx.recv() {
+    match reply_rx.recv_timeout(std::time::Duration::from_secs(35)) {
         Ok(outcome) => PluginDispatch::Outcome(outcome),
-        Err(_) => PluginDispatch::Outcome(PluginOutcome::Defect("plugin rpc thread unavailable".to_string())),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            PluginDispatch::Outcome(PluginOutcome::Defect("plugin rpc call timed out".to_string()))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            PluginDispatch::Outcome(PluginOutcome::Defect("plugin rpc thread unavailable".to_string()))
+        }
     }
 }
 
@@ -1093,6 +1082,21 @@ fn thread_main(
             return;
         }
     };
+    // Bound plugin JS memory/stack and interrupt runaway scripts. The deadline
+    // is refreshed around each request; 0 disables interruption between calls.
+    runtime.set_memory_limit(256 * 1024 * 1024);
+    runtime.set_max_stack_size(2 * 1024 * 1024);
+    let deadline = Arc::new(AtomicU64::new(0));
+    let handler_deadline = Arc::clone(&deadline);
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        let value = handler_deadline.load(Ordering::Relaxed);
+        value != 0 && u64::try_from(crate::types::now_ms()).unwrap_or(0) >= value
+    })));
+    let plugin_timeout_ms: u64 = crate::types::env_var_compat("OPENCODE_RUST_PLUGIN_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(10_000);
     runtime.set_loader(PluginResolver { roots }, PluginLoader);
     let context = match Context::full(&runtime) {
         Ok(context) => context,
@@ -1132,11 +1136,17 @@ fn thread_main(
             load_plugin(&ctx, target, index, &location, &mut seen_plugin_ids, &plugins, &failures);
         }
         let _ = ready.send(());
+        let arm_deadline = |deadline: &Arc<AtomicU64>| {
+            let now = u64::try_from(crate::types::now_ms()).unwrap_or(0);
+            deadline.store(now.saturating_add(plugin_timeout_ms), Ordering::Relaxed);
+        };
         while let Ok(request) = rx.recv() {
+            arm_deadline(&deadline);
             match request {
                 Request::Call { id, method, input, reply } => {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute_call(&ctx, &id, &method, &input)))
                         .unwrap_or_else(|_| PluginOutcome::Defect("plugin rpc engine panic".to_string()));
+                    deadline.store(0, Ordering::Relaxed);
                     let _ = reply.send(outcome);
                 }
                 Request::Host { op, payload, reply } => {
@@ -1144,12 +1154,14 @@ fn thread_main(
                         crate::plugin_host::handle_host_request(&ctx, &op, &payload)
                     }))
                     .unwrap_or_else(|_| Err("plugin host engine panic".to_string()));
+                    deadline.store(0, Ordering::Relaxed);
                     let _ = reply.send(result);
                 }
                 Request::BusEvent { event_json } => {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         deliver_bus_event(&ctx, &event_json);
                     }));
+                    deadline.store(0, Ordering::Relaxed);
                 }
             }
         }
@@ -1659,9 +1671,12 @@ async fn plugin_session_op_async(state: crate::AppState, op: &str, payload: Json
             if !engine.exists(&session_id) {
                 return Err(format!("Session not found: {session_id}"));
             }
-            engine.mark_cancelled(&session_id);
-            let _ = engine.db.set_doorbell(&session_id, false);
-            Ok(json!({"interrupted": true}))
+            let interrupted = engine.is_running(&session_id);
+            if interrupted {
+                engine.mark_cancelled(&session_id);
+                let _ = engine.db.set_doorbell(&session_id, false);
+            }
+            Ok(json!({"interrupted": interrupted}))
         }
         "command" => {
             let name = payload
@@ -1736,12 +1751,7 @@ fn target_source_path(target: &PluginTarget) -> PathBuf {
     }
 }
 
-fn record_failed_plugin(
-    failures: &Arc<Mutex<Vec<FailedPlugin>>>,
-    target: &PluginTarget,
-    id: Option<String>,
-    message: String,
-) {
+fn record_failed_plugin(failures: &Arc<Mutex<Vec<FailedPlugin>>>, target: &PluginTarget, id: Option<String>, message: String) {
     let entrypoint = target.entrypoint.display().to_string();
     let (error, ref_id) = plugin_failure_message(&message, &entrypoint);
     failures.lock().unwrap_or_else(|err| err.into_inner()).push(FailedPlugin {
@@ -1768,7 +1778,15 @@ fn plugin_failure_message(message: &str, entrypoint: &str) -> (String, Option<St
     // setup text (upstream reports setup failure causes); otherwise trim huge
     // engine traces to the first line.
     let trimmed = message.trim();
-    let text = if trimmed.len() > 2000 { trimmed[..2000].to_string() } else { trimmed.to_string() };
+    let text = if trimmed.len() > 2000 {
+        let mut end = 2000;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        trimmed[..end].to_string()
+    } else {
+        trimmed.to_string()
+    };
     (text, None)
 }
 
@@ -1871,7 +1889,12 @@ fn load_plugin(
         let id: Option<String> = object.get::<_, String>("id").ok().filter(|value| !value.is_empty());
         if setup.is_none() {
             tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, "plugin rpc: module has no setup/effect export, plugin skipped");
-            record_failed_plugin(failures, target, id, "Plugin failed to load: module has no setup/effect export".to_string());
+            record_failed_plugin(
+                failures,
+                target,
+                id,
+                "Plugin failed to load: module has no setup/effect export".to_string(),
+            );
             rollback_plugin(ctx, index);
             set_current_plugin(ctx, -1);
             return;
@@ -1920,7 +1943,12 @@ fn load_plugin(
         Ok(value) => value,
         Err(message) => {
             tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %message, "plugin rpc: options encode failed, plugin skipped");
-            record_failed_plugin(failures, target, Some(plugin_id.clone()), format!("Plugin failed to load: {message}"));
+            record_failed_plugin(
+                failures,
+                target,
+                Some(plugin_id.clone()),
+                format!("Plugin failed to load: {message}"),
+            );
             rollback_plugin(ctx, index);
             set_current_plugin(ctx, -1);
             return;
@@ -1932,7 +1960,12 @@ fn load_plugin(
         Err(error) => {
             let message = err_message(ctx, &error);
             tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %message, "plugin rpc: ctx factory missing, plugin skipped");
-            record_failed_plugin(failures, target, Some(plugin_id.clone()), format!("Plugin failed to load: {message}"));
+            record_failed_plugin(
+                failures,
+                target,
+                Some(plugin_id.clone()),
+                format!("Plugin failed to load: {message}"),
+            );
             rollback_plugin(ctx, index);
             set_current_plugin(ctx, -1);
             return;
@@ -1943,7 +1976,12 @@ fn load_plugin(
         Err(error) => {
             let message = err_message(ctx, &error);
             tracing::warn!(target: "plugin_rpc", plugin = %entrypoint, error = %message, "plugin rpc: ctx creation failed, plugin skipped");
-            record_failed_plugin(failures, target, Some(plugin_id.clone()), format!("Plugin failed to load: {message}"));
+            record_failed_plugin(
+                failures,
+                target,
+                Some(plugin_id.clone()),
+                format!("Plugin failed to load: {message}"),
+            );
             rollback_plugin(ctx, index);
             set_current_plugin(ctx, -1);
             return;
@@ -4269,9 +4307,7 @@ export default Plugin.define({
         let write = |body: &str| {
             std::fs::write(
                 plugin_dir.join("index.js"),
-                format!(
-                    "export default {{ id: \"retain-plugin\", setup: async (ctx) => {{ {body} }} }};\n"
-                ),
+                format!("export default {{ id: \"retain-plugin\", setup: async (ctx) => {{ {body} }} }};\n"),
             )
             .expect("write plugin");
         };

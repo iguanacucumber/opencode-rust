@@ -386,7 +386,7 @@ fn compaction_model(engine: &Engine, info: &Value, directory: &str) -> Option<(M
                     .map(str::to_string),
             )
         } else {
-            let (pid, mid) = engine.default_model();
+            let (pid, mid) = engine.default_model_for(directory);
             (pid, mid, None)
         };
         if !pid.is_empty()
@@ -640,7 +640,9 @@ impl Engine {
                 msg["metadata"] = metadata;
             }
             let _ = self.push_message_checked(id, msg.clone());
-            self.ensure_compaction_inbox(id, &compaction_id, delivery);
+            if reason == "manual" {
+                self.ensure_compaction_inbox(id, &compaction_id, delivery);
+            }
             return Ok(msg);
         }
 
@@ -675,7 +677,9 @@ impl Engine {
         }
         self.emit_session_event(id, "session.compaction.ended", ended_data);
         self.emit_session_event(id, "session.compaction", msg.clone());
-        self.ensure_compaction_inbox(id, &compaction_id, delivery);
+        if reason == "manual" {
+            self.ensure_compaction_inbox(id, &compaction_id, delivery);
+        }
         Ok(msg)
     }
 
@@ -717,7 +721,9 @@ impl Engine {
             "time": {"created": now},
         });
         let _ = self.push_message_checked(id, msg.clone());
-        self.ensure_compaction_inbox(id, &compaction_id, delivery);
+        if reason == "manual" {
+            self.ensure_compaction_inbox(id, &compaction_id, delivery);
+        }
         Ok(msg)
     }
 
@@ -808,8 +814,12 @@ impl Engine {
             }
             text.parse::<f64>().ok()
         });
-        let reserve = buffer.unwrap_or_else(|| (context_window * 0.15).max(16_000.0));
+        let default_reserve = (context_window * 0.15).max(16_000.0_f64.min(context_window * 0.25));
+        let reserve = buffer.unwrap_or(default_reserve);
         let ceiling = (context_window - reserve).max(0.0);
+        if ceiling <= 0.0 {
+            return false;
+        }
         let (last_is_compaction, estimated) = match self.cached_context_token_estimate(id) {
             Some(cached) => cached,
             None => {

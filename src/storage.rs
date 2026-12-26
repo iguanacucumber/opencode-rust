@@ -129,6 +129,38 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     if let Some(subpath) = row.get::<_, Option<String>>(22)? {
         v["subpath"] = Value::String(subpath);
     }
+    if let Some(compacting) = row.get::<_, Option<i64>>(23)? {
+        v["time"]["compacting"] = Value::from(compacting);
+    }
+    if let Some(slug) = row.get::<_, Option<String>>(26)? {
+        v["slug"] = Value::String(slug);
+    }
+    if let Some(version) = row.get::<_, Option<String>>(27)? {
+        v["version"] = Value::String(version);
+    }
+    if let Some(share_url) = row.get::<_, Option<String>>(28)? {
+        v["shareURL"] = Value::String(share_url);
+    }
+    let additions: Option<i64> = row.get(29)?;
+    let deletions: Option<i64> = row.get(30)?;
+    let files: Option<i64> = row.get(31)?;
+    let summary_diffs = parse(32);
+    if additions.is_some() || deletions.is_some() || files.is_some() || summary_diffs.is_some() {
+        let mut summary = serde_json::Map::new();
+        if let Some(additions) = additions {
+            summary.insert("additions".into(), Value::from(additions));
+        }
+        if let Some(deletions) = deletions {
+            summary.insert("deletions".into(), Value::from(deletions));
+        }
+        if let Some(files) = files {
+            summary.insert("files".into(), Value::from(files));
+        }
+        if let Some(diffs) = summary_diffs {
+            summary.insert("diffs".into(), diffs);
+        }
+        v["summary"] = Value::Object(summary);
+    }
     Ok(v)
 }
 
@@ -860,47 +892,51 @@ fn session_upsert_on(conn: &Connection, s: &Value) -> rusqlite::Result<usize> {
 fn session_upsert_prepared_on(conn: &Connection, s: &Value, prepared: &PreparedSessionJson) -> rusqlite::Result<usize> {
     let mut stmt = conn.prepare_cached(
         "INSERT INTO sessions(id,project_id,directory,agent,model_json,title,cost,tokens_json,time_created,time_updated,parent_id,location_json,metadata_json,permissions_json,time_archived,revert_json,workspace_id,idle_outcome,time_busy,time_idle,time_viewed,fork_session_id,fork_boundary,path,time_compacting,time_suspended,resume_attempts,slug,version,share_url,summary_additions,summary_deletions,summary_files,summary_diffs)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)
-         ON CONFLICT(id) DO UPDATE SET directory=COALESCE(excluded.directory, sessions.directory), agent=excluded.agent, model_json=excluded.model_json, title=excluded.title, cost=excluded.cost, tokens_json=excluded.tokens_json, time_updated=excluded.time_updated, parent_id=excluded.parent_id, location_json=excluded.location_json, metadata_json=excluded.metadata_json, permissions_json=excluded.permissions_json, time_archived=excluded.time_archived, revert_json=COALESCE(excluded.revert_json, sessions.revert_json), workspace_id=excluded.workspace_id, idle_outcome=excluded.idle_outcome, time_busy=excluded.time_busy, time_idle=excluded.time_idle, time_viewed=excluded.time_viewed, fork_session_id=excluded.fork_session_id, fork_boundary=excluded.fork_boundary, path=excluded.path, time_compacting=excluded.time_compacting, time_suspended=CASE WHEN excluded.time_suspended IS NOT NULL THEN excluded.time_suspended ELSE sessions.time_suspended END, resume_attempts=COALESCE(excluded.resume_attempts, sessions.resume_attempts), slug=excluded.slug, version=excluded.version, share_url=excluded.share_url, summary_additions=excluded.summary_additions, summary_deletions=excluded.summary_deletions, summary_files=excluded.summary_files, summary_diffs=excluded.summary_diffs",
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,COALESCE(?27,0),?28,?29,?30,?31,?32,?33,?34)
+         ON CONFLICT(id) DO UPDATE SET directory=COALESCE(excluded.directory, sessions.directory), agent=excluded.agent, model_json=excluded.model_json, title=excluded.title, cost=excluded.cost, tokens_json=excluded.tokens_json, time_updated=excluded.time_updated, parent_id=excluded.parent_id, location_json=excluded.location_json, metadata_json=excluded.metadata_json, permissions_json=excluded.permissions_json, time_archived=excluded.time_archived, revert_json=COALESCE(excluded.revert_json, sessions.revert_json), workspace_id=excluded.workspace_id, idle_outcome=excluded.idle_outcome, time_busy=excluded.time_busy, time_idle=excluded.time_idle, time_viewed=excluded.time_viewed, fork_session_id=excluded.fork_session_id, fork_boundary=excluded.fork_boundary, path=excluded.path, time_compacting=COALESCE(excluded.time_compacting, sessions.time_compacting), slug=COALESCE(excluded.slug, sessions.slug), version=COALESCE(excluded.version, sessions.version), share_url=COALESCE(excluded.share_url, sessions.share_url), summary_additions=COALESCE(excluded.summary_additions, sessions.summary_additions), summary_deletions=COALESCE(excluded.summary_deletions, sessions.summary_deletions), summary_files=COALESCE(excluded.summary_files, sessions.summary_files), summary_diffs=COALESCE(excluded.summary_diffs, sessions.summary_diffs)",
     )?;
     stmt.execute(rusqlite::params![
-            s.get("id").and_then(|v| v.as_str()),
-            s.get("projectID").and_then(|v| v.as_str()),
+        s.get("id").and_then(|v| v.as_str()),
+        s.get("projectID").and_then(|v| v.as_str()),
         s.get("directory")
             .and_then(|v| v.as_str())
             .or_else(|| s.pointer("/location/directory").and_then(|v| v.as_str())),
-            s.get("agent").and_then(|v| v.as_str()),
+        s.get("agent").and_then(|v| v.as_str()),
         prepared.model.as_deref(),
-            s.get("title").and_then(|v| v.as_str()),
-            s.get("cost").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        s.get("title").and_then(|v| v.as_str()),
+        s.get("cost").and_then(|v| v.as_f64()).unwrap_or(0.0),
         prepared.tokens.as_deref(),
-            s.pointer("/time/created").and_then(|v| v.as_i64()).unwrap_or(0),
-            s.pointer("/time/updated").and_then(|v| v.as_i64()).unwrap_or(0),
-            s.get("parentID").and_then(|v| v.as_str()),
+        s.pointer("/time/created").and_then(|v| v.as_i64()).unwrap_or(0),
+        s.pointer("/time/updated").and_then(|v| v.as_i64()).unwrap_or(0),
+        s.get("parentID").and_then(|v| v.as_str()),
         prepared.location.as_deref(),
         prepared.metadata.as_deref(),
         prepared.permissions.as_deref(),
-            s.pointer("/time/archived").and_then(|v| v.as_i64()),
-            // Absent/null `revert` leaves any stored revert state intact
-            // (COALESCE above); clearing is `Db::set_revert(None)`.
+        s.pointer("/time/archived").and_then(|v| v.as_i64()),
+        // Absent/null `revert` leaves any stored revert state intact
+        // (COALESCE above); clearing is `Db::set_revert(None)`.
         prepared.revert.as_deref(),
-            s.pointer("/location/workspaceID").and_then(|v| v.as_str()),
-            s.get("outcome").and_then(|v| v.as_str()),
-            s.pointer("/time/busy").and_then(|v| v.as_i64()),
-            s.pointer("/time/idle").and_then(|v| v.as_i64()),
-            s.pointer("/time/viewed").and_then(|v| v.as_i64()),
-            s.pointer("/fork/sessionID").and_then(|v| v.as_str()),
+        s.pointer("/location/workspaceID").and_then(|v| v.as_str()),
+        s.get("outcome").and_then(|v| v.as_str()),
+        s.pointer("/time/busy").and_then(|v| v.as_i64()),
+        s.pointer("/time/idle").and_then(|v| v.as_i64()),
+        s.pointer("/time/viewed").and_then(|v| v.as_i64()),
+        s.pointer("/fork/sessionID").and_then(|v| v.as_str()),
         prepared.fork_boundary.as_deref(),
-            s.get("subpath").and_then(|v| v.as_str()),
-            s.pointer("/time/compacting").and_then(|v| v.as_i64()),
-            s.get("time_suspended").and_then(|v| v.as_i64()),
-            s.get("resume_attempts").and_then(|v| v.as_i64()).unwrap_or(0),
-            s.get("slug").and_then(|v| v.as_str()),
-            s.get("version").and_then(|v| v.as_str()),
-            s.get("shareURL").and_then(|v| v.as_str()),
-            s.get("summary").and_then(|v| v.pointer("/additions")).and_then(|v| v.as_i64()),
-            s.get("summary").and_then(|v| v.pointer("/deletions")).and_then(|v| v.as_i64()),
-            s.get("summary").and_then(|v| v.pointer("/files")).and_then(|v| v.as_i64()),
+        s.get("subpath").and_then(|v| v.as_str()),
+        s.pointer("/time/compacting").and_then(|v| v.as_i64()),
+        // Claim/attempt columns are owned by the dedicated execution-claim
+        // SQL methods and must never be overwritten by session projections.
+        // `resume_attempts` is NULL on insert (COALESCE to 0) and the conflict
+        // clause leaves it untouched, so recovery retries are never reset.
+        Option::<i64>::None,
+        Option::<i64>::None,
+        s.get("slug").and_then(|v| v.as_str()),
+        s.get("version").and_then(|v| v.as_str()),
+        s.get("shareURL").and_then(|v| v.as_str()),
+        s.get("summary").and_then(|v| v.pointer("/additions")).and_then(|v| v.as_i64()),
+        s.get("summary").and_then(|v| v.pointer("/deletions")).and_then(|v| v.as_i64()),
+        s.get("summary").and_then(|v| v.pointer("/files")).and_then(|v| v.as_i64()),
         prepared.summary_diffs.as_deref(),
     ])
 }
@@ -1142,6 +1178,18 @@ fn blob_catalog_wire_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value
     Ok(v)
 }
 
+/// Add an additive column, tolerating only SQLite's duplicate-column error
+/// (fresh DBs already carry the column). Any other storage failure aborts
+/// open instead of leaving a half-migrated schema.
+fn add_column_if_missing(conn: &Connection, table: &str, column_def: &str) -> anyhow::Result<()> {
+    if let Err(error) = conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column_def}"), []) {
+        if !error.to_string().to_ascii_lowercase().contains("duplicate column name") {
+            return Err(anyhow::Error::new(error).context(format!("migrate {table}: add column {column_def}")));
+        }
+    }
+    Ok(())
+}
+
 /// Additive `messages` migration (G4): real `seq` + `time_updated` columns
 /// so the compat view stops discarding the values upstream-shaped inserts
 /// provide. Duplicate-column errors are ignored (fresh DBs already carry
@@ -1160,16 +1208,25 @@ fn blob_catalog_wire_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value
 /// writers. The durable listings order by the stored `seq` (NULLs last,
 /// for any such residue), and the insert trigger's duplicate check
 /// compares against that same coalesced value.
-fn migrate_messages(conn: &Connection) {
+fn migrate_messages(conn: &Connection) -> anyhow::Result<()> {
     for col in ["seq INTEGER", "time_updated INTEGER"] {
-        let _ = conn.execute(&format!("ALTER TABLE messages ADD COLUMN {col}"), []);
+        add_column_if_missing(conn, "messages", col)?;
     }
-    let _ = conn.execute("UPDATE messages SET seq = rowid WHERE seq IS NULL", []);
-    let _ = conn.execute("UPDATE messages SET time_updated = time_created WHERE time_updated IS NULL", []);
-    let _ = conn.execute(
+    conn.execute("UPDATE messages SET seq = rowid WHERE seq IS NULL", [])?;
+    conn.execute("UPDATE messages SET time_updated = time_created WHERE time_updated IS NULL", [])?;
+    if let Err(error) = conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_session_seq ON messages(session_id, seq)",
         [],
-    );
+    ) {
+        // Preserve the documented tolerance for a hand-edited legacy DB whose
+        // stored seq collides with a later row's rowid; unrelated failures
+        // still abort open.
+        if !error.to_string().to_ascii_lowercase().contains("unique constraint failed") {
+            return Err(anyhow::Error::new(error).context("migrate messages: unique seq index"));
+        }
+        tracing::warn!(%error, "legacy messages seq conflict; keeping rows with NULL seq for view coalescing");
+    }
+    Ok(())
 }
 
 /// Upstream-schema compatibility views (`blob`, `session_message`) with
@@ -1293,10 +1350,11 @@ fn compat_views(conn: &Connection) {
 /// errors ignored, same guard pattern as the `sessions` ALTERs in `open`).
 /// Legacy rows keep NULLs; the wire mapper derives `type` from `mime` and
 /// `updated` from `created` for them.
-fn migrate_blob_catalog(conn: &Connection) {
+fn migrate_blob_catalog(conn: &Connection) -> anyhow::Result<()> {
     for col in ["name TEXT", "session_id TEXT", "type TEXT", "updated INTEGER"] {
-        let _ = conn.execute(&format!("ALTER TABLE blob_catalog ADD COLUMN {col}"), []);
+        add_column_if_missing(conn, "blob_catalog", col)?;
     }
+    Ok(())
 }
 
 /// Current schema version, stamped into both `PRAGMA user_version` and the
@@ -1347,7 +1405,7 @@ fn apply_pragmas(conn: &Connection, file_backed: bool) -> anyhow::Result<()> {
 /// limit below the current size). Unset, unparsable, zero or negative
 /// values are a no-op: default behaviour is byte-identical.
 fn apply_env_max_page_count(conn: &Connection) -> anyhow::Result<()> {
-    let Some(limit) = std::env::var("OPENCODE_RUST_MAX_PAGE_COUNT")
+    let Some(limit) = crate::types::env_var_compat("OPENCODE_RUST_MAX_PAGE_COUNT")
         .ok()
         .and_then(|value| value.trim().parse::<i64>().ok())
         .filter(|limit| *limit > 0)
@@ -1841,13 +1899,21 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
          CREATE INDEX IF NOT EXISTS blob_v2_session_idx ON blob_v2(session_id, time_created) WHERE session_id IS NOT NULL;",
     )?;
     // DBs created before `archived` existed: add the column (no-op if present).
-    let _ = conn.execute("ALTER TABLE sessions ADD COLUMN archived INTEGER DEFAULT 0", []);
-    let _ = conn.execute("ALTER TABLE sessions ADD COLUMN doorbell INTEGER DEFAULT 0 NOT NULL", []);
-    let _ = conn.execute(
+    add_column_if_missing(conn, "sessions", "archived INTEGER DEFAULT 0")?;
+    add_column_if_missing(conn, "sessions", "doorbell INTEGER DEFAULT 0 NOT NULL")?;
+    conn.execute(
         "CREATE INDEX IF NOT EXISTS session_v2_doorbell_idx ON sessions(id) WHERE doorbell = 1",
         [],
-    );
+    )?;
     for col in [
+        "project_id TEXT",
+        "directory TEXT",
+        "agent TEXT",
+        "model_json TEXT",
+        "cost REAL DEFAULT 0",
+        "tokens_json TEXT DEFAULT '{}'",
+        "time_created INTEGER",
+        "time_updated INTEGER",
         "parent_id TEXT",
         "location_json TEXT",
         "metadata_json TEXT",
@@ -1873,34 +1939,34 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
         "summary_files INTEGER",
         "summary_diffs TEXT",
     ] {
-        let _ = conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {col}"), []);
+        add_column_if_missing(conn, "sessions", col)?;
     }
     // DBs created before revert inbox truncation: track the enqueue sequence
     // so `session.revert.committed` can drop pending items from the boundary
     // onward (upstream `SessionInbox.enqueued_seq`). Legacy rows keep 0.
-    let _ = conn.execute("ALTER TABLE inbox_items ADD COLUMN enqueued_seq INTEGER DEFAULT 0", []);
-    let _ = conn.execute("ALTER TABLE inbox_items ADD COLUMN wake_on_restart INTEGER NOT NULL DEFAULT 0", []);
+    add_column_if_missing(conn, "inbox_items", "enqueued_seq INTEGER DEFAULT 0")?;
+    add_column_if_missing(conn, "inbox_items", "wake_on_restart INTEGER NOT NULL DEFAULT 0")?;
     // v2.6.6 `20261218030000_session_doorbell`: transfer legacy
     // `wake_on_restart` inbox marks onto the session doorbell (pinning the
     // session sort order) and clear the marks.
-    let _ = conn.execute(
+    conn.execute(
         "UPDATE sessions SET doorbell = 1, time_updated = time_updated
          WHERE id IN (SELECT session_id FROM inbox_items WHERE wake_on_restart = 1)",
         [],
-    );
-    let _ = conn.execute("UPDATE inbox_items SET wake_on_restart = 0 WHERE wake_on_restart = 1", []);
+    )?;
+    conn.execute("UPDATE inbox_items SET wake_on_restart = 0 WHERE wake_on_restart = 1", [])?;
     // Durable event per-aggregate sequences (upstream bus.ts event_sequences):
     // events keep their global autoincrement `seq` for storage ordering, and
     // carry the per-aggregate `aggregate_seq` used by `/api/event` durable
     // envelopes and `/log`. Backfill pre-existing rows once per session.
     for col in ["aggregate_id TEXT", "aggregate_seq INTEGER"] {
-        let _ = conn.execute(&format!("ALTER TABLE events ADD COLUMN {col}"), []);
+        add_column_if_missing(conn, "events", col)?;
     }
-    let _ = conn.execute(
+    conn.execute(
         "CREATE TABLE IF NOT EXISTS event_sequences (aggregate_id TEXT PRIMARY KEY, seq INTEGER NOT NULL)",
         [],
-    );
-    let _ = conn.execute_batch(
+    )?;
+    conn.execute_batch(
         "WITH ordered AS (
              SELECT seq, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY seq) AS rn
              FROM events WHERE session_id IS NOT NULL AND aggregate_seq IS NULL
@@ -1913,14 +1979,14 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
              WHERE aggregate_id IS NOT NULL AND aggregate_seq IS NOT NULL
              GROUP BY aggregate_id
              ON CONFLICT(aggregate_id) DO UPDATE SET seq = MAX(event_sequences.seq, excluded.seq);",
-    );
+    )?;
     // DBs created before the r10 blob wire columns: add them (no-op if
     // present, incl. fresh DBs whose CREATE above already has them).
-    migrate_blob_catalog(conn);
+    migrate_blob_catalog(conn)?;
     // DBs created before the G4 `seq`/`time_updated` columns: add +
     // backfill them (must precede `compat_views`, whose view/trigger
     // reference the new columns).
-    migrate_messages(conn);
+    migrate_messages(conn)?;
     compat_views(conn);
     ensure_credential_schema(conn)?;
     create_indexes(conn)?;
@@ -1959,6 +2025,8 @@ pub struct Db {
     /// preserving exact explicit sequence numbers and ordering. Reads flush
     /// first so `/log` and test queries observe every queued event.
     event_buffer: std::sync::Mutex<EventBuffer>,
+    /// Serializes event-log flushes so batches commit in sequence order.
+    event_flush: std::sync::Mutex<()>,
 }
 
 /// Result of [`Db::delete_catalog_if_unreferenced`].
@@ -2175,6 +2243,7 @@ impl Db {
             path: Some(path.to_path_buf()),
             durable_seq_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             event_buffer: std::sync::Mutex::new(EventBuffer::default()),
+            event_flush: std::sync::Mutex::new(()),
         })
     }
 
@@ -2187,6 +2256,7 @@ impl Db {
             path: None,
             durable_seq_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             event_buffer: std::sync::Mutex::new(EventBuffer::default()),
+            event_flush: std::sync::Mutex::new(()),
         })
     }
 
@@ -2205,6 +2275,7 @@ impl Db {
             path: None,
             durable_seq_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             event_buffer: std::sync::Mutex::new(EventBuffer::default()),
+            event_flush: std::sync::Mutex::new(()),
         })
     }
 
@@ -2598,12 +2669,12 @@ impl Db {
     /// can hydrate pending items with their revert-truncation position.
     pub fn list_inbox_with_seq(&self, session_id: &str) -> anyhow::Result<Vec<(Value, i64)>> {
         let raw = {
-        let c = self.conn.lock().unwrap();
+            let c = self.conn.lock().unwrap();
             let mut stmt = c.prepare_cached(
-            "SELECT id, session_id, kind, payload_json, delivery, time_created, enqueued_seq FROM inbox_items \
+                "SELECT id, session_id, kind, payload_json, delivery, time_created, enqueued_seq FROM inbox_items \
              WHERE session_id = ?1 AND COALESCE(consumed, 0) = 0 ORDER BY time_created ASC, rowid ASC",
-        )?;
-        let rows = stmt.query_map([session_id], |r| {
+            )?;
+            let rows = stmt.query_map([session_id], |r| {
                 Ok((
                     r.get::<_, Option<String>>(0)?,
                     r.get::<_, Option<String>>(1)?,
@@ -2620,14 +2691,14 @@ impl Db {
             .into_iter()
             .map(|(id, session_id, kind, payload_json, delivery, created, enqueued_seq)| {
                 let payload: Value = payload_json
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .unwrap_or(Value::Null);
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .unwrap_or(Value::Null);
                 (
-                serde_json::json!({
-                    "id": id, "sessionID": session_id, "type": kind, "payload": payload,
-                    "delivery": delivery, "time": {"created": created}
-                }),
-                enqueued_seq,
+                    serde_json::json!({
+                        "id": id, "sessionID": session_id, "type": kind, "payload": payload,
+                        "delivery": delivery, "time": {"created": created}
+                    }),
+                    enqueued_seq,
                 )
             })
             .collect())
@@ -2668,10 +2739,45 @@ impl Db {
         .map_err(Into::into)
     }
 
+    /// Full stored inbox item wire shape by id, including consumed rows
+    /// (used for idempotent retry detection). `None` when absent.
+    pub fn get_inbox_item(&self, id: &str) -> anyhow::Result<Option<Value>> {
+        let c = self.conn.lock().unwrap();
+        let row = c
+            .query_row(
+                "SELECT id, session_id, kind, payload_json, delivery, time_created FROM inbox_items WHERE id = ?1 LIMIT 1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.map(|(id, session_id, kind, payload_json, delivery, created)| {
+            let payload: Value = payload_json
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .unwrap_or(Value::Null);
+            serde_json::json!({
+                "id": id,
+                "sessionID": session_id,
+                "type": kind,
+                "payload": payload,
+                "delivery": delivery,
+                "time": {"created": created}
+            })
+        }))
+    }
+
     /// One persisted message row by id, with its session id.
     pub fn message_by_id(&self, id: &str) -> anyhow::Result<Option<(String, Value)>> {
         let row: Option<(String, String)> = {
-        let c = self.conn.lock().unwrap();
+            let c = self.conn.lock().unwrap();
             let mut stmt = c.prepare_cached("SELECT session_id, data_json FROM messages WHERE id = ?1 LIMIT 1")?;
             stmt.query_row([id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?
         };
@@ -2796,11 +2902,7 @@ impl Db {
     /// First message row after `after_rowid` whose compact JSON contains a
     /// tool-result data URI. Used by the lazy inline-media migration to scan
     /// old sessions one row at a time instead of loading the whole transcript.
-    pub fn first_message_row_with_data_uri(
-        &self,
-        session_id: &str,
-        after_rowid: i64,
-    ) -> anyhow::Result<Option<(i64, String, String)>> {
+    pub fn first_message_row_with_data_uri(&self, session_id: &str, after_rowid: i64) -> anyhow::Result<Option<(i64, String, String)>> {
         let c = self.conn.lock().unwrap();
         let row = c
             .query_row(
@@ -2827,22 +2929,22 @@ impl Db {
 
     pub fn list_messages(&self, session_id: &str) -> anyhow::Result<Vec<Value>> {
         let rows = {
-        let c = self.conn.lock().unwrap();
+            let c = self.conn.lock().unwrap();
             let mut stmt = c.prepare_cached("SELECT id, data_json FROM messages WHERE session_id=?1 ORDER BY time_created, id")?;
-        let rows = stmt.query_map([session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let rows = stmt.query_map([session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         Ok(rows
             .into_iter()
             .map(|(id, s)| {
-                    let mut v: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
-                    if v.get("id").is_none() {
-                        if let Some(o) = v.as_object_mut() {
-                            o.insert("id".to_string(), Value::String(id));
-                        }
+                let mut v: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
+                if v.get("id").is_none() {
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("id".to_string(), Value::String(id));
                     }
-                    v
-                })
+                }
+                v
+            })
             .collect())
     }
 
@@ -2910,9 +3012,9 @@ impl Db {
 
     pub fn list_messages_durable(&self, session_id: &str) -> anyhow::Result<Vec<Value>> {
         let raw = {
-        let c = self.conn.lock().unwrap();
+            let c = self.conn.lock().unwrap();
             let mut stmt = c.prepare_cached("SELECT data_json FROM messages WHERE session_id=?1 ORDER BY seq NULLS LAST, rowid")?;
-        let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         Ok(raw
@@ -3055,6 +3157,12 @@ impl Db {
     ) -> anyhow::Result<SessionAssetDiff> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let session_exists: Option<i64> = tx
+            .query_row("SELECT 1 FROM sessions WHERE id = ?1", [session_id], |r| r.get(0))
+            .optional()?;
+        if session_exists.is_none() {
+            return Ok(SessionAssetDiff::default());
+        }
         let existing = load_session_asset_rows_on(&tx, session_id)?;
         let mut existing_by_id: HashMap<String, SessionAssetRow> = existing.iter().cloned().map(|row| (row.id.clone(), row)).collect();
         let wanted: std::collections::HashSet<String> = next.iter().map(|row| row.id.clone()).collect();
@@ -3155,9 +3263,7 @@ impl Db {
     pub fn message_seq(&self, session_id: &str, message_id: &str) -> anyhow::Result<Option<i64>> {
         let c = self.conn.lock().unwrap();
         let mut stmt = c.prepare_cached("SELECT COALESCE(seq, rowid) FROM messages WHERE session_id = ?1 AND id = ?2")?;
-        let seq: Option<i64> = stmt
-            .query_row(rusqlite::params![session_id, message_id], |r| r.get(0))
-            .optional()?;
+        let seq: Option<i64> = stmt.query_row(rusqlite::params![session_id, message_id], |r| r.get(0)).optional()?;
         Ok(seq)
     }
 
@@ -3199,15 +3305,15 @@ impl Db {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let (raw, reverse) = {
             let c = self.conn.lock().unwrap();
-        // Backward page: fetch the `limit` rows nearest the cursor in DESC
-        // seq order, then flip back to ASC presentation (as
-        // `list_messages_page` does for its `before` cursor).
-        if after_seq.is_none() {
-            if let Some(before) = before_seq {
+            // Backward page: fetch the `limit` rows nearest the cursor in DESC
+            // seq order, then flip back to ASC presentation (as
+            // `list_messages_page` does for its `before` cursor).
+            if after_seq.is_none() {
+                if let Some(before) = before_seq {
                     let mut stmt = c.prepare_cached(
                     "SELECT data_json FROM messages WHERE session_id = ?1 AND seq < ?2 ORDER BY seq DESC NULLS LAST, rowid DESC LIMIT ?3",
                 )?;
-                let rows = stmt.query_map(rusqlite::params![session_id, before, limit], |r| r.get::<_, String>(0))?;
+                    let rows = stmt.query_map(rusqlite::params![session_id, before, limit], |r| r.get::<_, String>(0))?;
                     (rows.collect::<rusqlite::Result<Vec<_>>>()?, true)
                 } else {
                     let mut stmt = c.prepare_cached(
@@ -3221,18 +3327,18 @@ impl Db {
                         r.get::<_, String>(0)
                     })?;
                     (rows.collect::<rusqlite::Result<Vec<_>>>()?, false)
-        }
+                }
             } else {
                 let mut stmt = c.prepare_cached(
-            "SELECT data_json FROM messages \
+                    "SELECT data_json FROM messages \
              WHERE session_id = ?1 \
              AND (?2 IS NULL OR seq > ?2) \
              AND (?3 IS NULL OR seq < ?3) \
              ORDER BY seq ASC NULLS LAST, rowid LIMIT ?4",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![session_id, after_seq, before_seq, limit], |r| {
-            r.get::<_, String>(0)
-        })?;
+                )?;
+                let rows = stmt.query_map(rusqlite::params![session_id, after_seq, before_seq, limit], |r| {
+                    r.get::<_, String>(0)
+                })?;
                 (rows.collect::<rusqlite::Result<Vec<_>>>()?, false)
             }
         };
@@ -3398,6 +3504,7 @@ impl Db {
     /// Flush queued event rows to SQLite in one transaction. Called on reads
     /// and when the in-memory batch fills up.
     pub fn flush_events(&self) -> anyhow::Result<()> {
+        let _flush_guard = self.event_flush.lock().unwrap_or_else(|err| err.into_inner());
         let rows = {
             let mut buffer = self.event_buffer.lock().unwrap_or_else(|err| err.into_inner());
             if buffer.rows.is_empty() {
@@ -3405,40 +3512,50 @@ impl Db {
             }
             std::mem::take(&mut buffer.rows)
         };
-        let mut c = self.conn.lock().unwrap();
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        {
-            let mut seq_stmt = tx.prepare_cached(
-                "INSERT INTO event_sequences(aggregate_id, seq) VALUES(?1, ?2) \
-                 ON CONFLICT(aggregate_id) DO UPDATE SET seq = MAX(event_sequences.seq, excluded.seq)",
-            )?;
-            let mut event_stmt = tx.prepare_cached(
-                "INSERT INTO events(seq, session_id, type, data_json, time_created, aggregate_id, aggregate_seq) \
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?;
-            let mut aggregate_seqs: BTreeMap<&str, i64> = BTreeMap::new();
-            for row in &rows {
-                if let (Some(aggregate_id), Some(aggregate_seq)) = (&row.aggregate_id, row.aggregate_seq) {
-                    aggregate_seqs
-                        .entry(aggregate_id.as_str())
-                        .and_modify(|max| *max = (*max).max(aggregate_seq))
-                        .or_insert(aggregate_seq);
+        let result = (|| -> anyhow::Result<()> {
+            let mut c = self.conn.lock().unwrap();
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                let mut seq_stmt = tx.prepare_cached(
+                    "INSERT INTO event_sequences(aggregate_id, seq) VALUES(?1, ?2) \
+                     ON CONFLICT(aggregate_id) DO UPDATE SET seq = MAX(event_sequences.seq, excluded.seq)",
+                )?;
+                let mut event_stmt = tx.prepare_cached(
+                    "INSERT INTO events(seq, session_id, type, data_json, time_created, aggregate_id, aggregate_seq) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )?;
+                let mut aggregate_seqs: BTreeMap<&str, i64> = BTreeMap::new();
+                for row in &rows {
+                    if let (Some(aggregate_id), Some(aggregate_seq)) = (&row.aggregate_id, row.aggregate_seq) {
+                        aggregate_seqs
+                            .entry(aggregate_id.as_str())
+                            .and_modify(|max| *max = (*max).max(aggregate_seq))
+                            .or_insert(aggregate_seq);
+                    }
+                    event_stmt.execute(rusqlite::params![
+                        row.seq,
+                        row.session_id,
+                        row.ty,
+                        row.data_json,
+                        row.created,
+                        row.aggregate_id,
+                        row.aggregate_seq
+                    ])?;
                 }
-                event_stmt.execute(rusqlite::params![
-                    row.seq,
-                    row.session_id,
-                    row.ty,
-                    row.data_json,
-                    row.created,
-                    row.aggregate_id,
-                    row.aggregate_seq
-                ])?;
+                for (aggregate_id, aggregate_seq) in aggregate_seqs {
+                    seq_stmt.execute(rusqlite::params![aggregate_id, aggregate_seq])?;
+                }
             }
-            for (aggregate_id, aggregate_seq) in aggregate_seqs {
-                seq_stmt.execute(rusqlite::params![aggregate_id, aggregate_seq])?;
-            }
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let mut buffer = self.event_buffer.lock().unwrap_or_else(|err| err.into_inner());
+            let newer = std::mem::take(&mut buffer.rows);
+            buffer.rows = rows;
+            buffer.rows.extend(newer);
+            return Err(error);
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -3614,12 +3731,12 @@ impl Db {
         self.flush_events()?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let raw = {
-        let c = self.conn.lock().unwrap();
+            let c = self.conn.lock().unwrap();
             let mut stmt = c.prepare_cached(
-            "SELECT seq, session_id, type, data_json, time_created, aggregate_seq FROM events \
+                "SELECT seq, session_id, type, data_json, time_created, aggregate_seq FROM events \
              WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![since_seq, limit], |r| {
+            )?;
+            let rows = stmt.query_map(rusqlite::params![since_seq, limit], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, Option<String>>(1)?,
@@ -3635,8 +3752,8 @@ impl Db {
             .into_iter()
             .map(|(seq, session_id, ty, data_json, created, aggregate_seq)| {
                 let data: Value = data_json
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .unwrap_or(Value::Null);
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .unwrap_or(Value::Null);
                 serde_json::json!({
                 "seq": seq, "logSeq": aggregate_seq.unwrap_or(seq),
                 "sessionID": session_id, "type": ty, "data": data,
@@ -3667,7 +3784,7 @@ impl Db {
                     r.get::<_, Option<i64>>(4)?.unwrap_or(0),
                     r.get::<_, Option<i64>>(5)?,
                 ))
-        })?;
+            })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         Ok(raw
@@ -3691,12 +3808,12 @@ impl Db {
         self.flush_events()?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let raw = {
-        let c = self.conn.lock().unwrap();
+            let c = self.conn.lock().unwrap();
             let mut stmt = c.prepare_cached(
-            "SELECT seq, session_id, type, data_json, time_created FROM events \
+                "SELECT seq, session_id, type, data_json, time_created FROM events \
              WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![since_seq, limit], |r| {
+            )?;
+            let rows = stmt.query_map(rusqlite::params![since_seq, limit], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, Option<String>>(1)?,
@@ -3711,8 +3828,8 @@ impl Db {
             .into_iter()
             .map(|(seq, session_id, ty, data_json, created)| {
                 let data: Value = data_json
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .unwrap_or(Value::Null);
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .unwrap_or(Value::Null);
                 serde_json::json!({
                 "seq": seq, "sessionID": session_id, "type": ty, "data": data,
                 "time": {"created": created}
@@ -3729,12 +3846,12 @@ impl Db {
         self.flush_events()?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let raw = {
-        let c = self.conn.lock().unwrap();
+            let c = self.conn.lock().unwrap();
             let mut stmt = c.prepare_cached(
-            "SELECT seq, session_id, type, data_json, time_created FROM events \
+                "SELECT seq, session_id, type, data_json, time_created FROM events \
              WHERE session_id = ?1 ORDER BY seq ASC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![session_id, limit], |r| {
+            )?;
+            let rows = stmt.query_map(rusqlite::params![session_id, limit], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, Option<String>>(1)?,
@@ -3749,8 +3866,8 @@ impl Db {
             .into_iter()
             .map(|(seq, session_id, ty, data_json, created)| {
                 let data: Value = data_json
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .unwrap_or(Value::Null);
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .unwrap_or(Value::Null);
                 serde_json::json!({
                 "seq": seq, "sessionID": session_id, "type": ty, "data": data,
                 "time": {"created": created}
@@ -3850,12 +3967,7 @@ impl Db {
     /// externalizing a message's inline tool media: avoids one WAL commit per
     /// image while preserving INSERT OR IGNORE semantics vs. the old
     /// get_blob/put_blob/add_ref sequence.
-    pub fn put_blobs_and_refs(
-        &self,
-        session_id: &str,
-        message_id: &str,
-        entries: &[(&str, &[u8], &str)],
-    ) -> anyhow::Result<()> {
+    pub fn put_blobs_and_refs(&self, session_id: &str, message_id: &str, entries: &[(&str, &[u8], &str)]) -> anyhow::Result<()> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
@@ -3869,6 +3981,35 @@ impl Db {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Actual byte length stored under `hash`, or `None` when absent.
+    pub fn get_blob_len(&self, hash: &str) -> anyhow::Result<Option<u64>> {
+        let c = self.conn.lock().unwrap();
+        let row: Option<Option<i64>> = c
+            .query_row("SELECT length(data) FROM blobs WHERE hash = ?1", [hash], |r| r.get(0))
+            .optional()?;
+        Ok(row.flatten().and_then(|len| u64::try_from(len).ok()))
+    }
+
+    /// Read only a byte range from the content-addressed bytes under `hash`
+    /// (offset 0-based, length in bytes). SQLite's `substr` slices the blob
+    /// without materializing the whole row in Rust.
+    pub fn get_blob_range(&self, hash: &str, offset: u64, length: u64) -> anyhow::Result<Option<Vec<u8>>> {
+        let c = self.conn.lock().unwrap();
+        let offset = i64::try_from(offset)
+            .ok()
+            .and_then(|value| value.checked_add(1))
+            .unwrap_or(i64::MAX);
+        let length = i64::try_from(length).unwrap_or(i64::MAX);
+        let row: Option<Option<Vec<u8>>> = c
+            .query_row(
+                "SELECT substr(data, ?2, ?3) FROM blobs WHERE hash = ?1",
+                rusqlite::params![hash, offset, length],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.flatten())
     }
 
     /// `(data, mime)` stored under `hash`, or `None` if absent. A stored
@@ -4806,29 +4947,141 @@ impl Db {
         Ok(hash)
     }
 
+    /// Apply `name`/`metadata` patches to catalog and `blob_v2` mirrors for
+    /// `id` atomically in one transaction. Returns `(catalog_existed,
+    /// blob_v2_existed)`.
+    pub fn patch_blob_mirrors(
+        &self,
+        id: &str,
+        name: Option<Option<&str>>,
+        metadata: Option<Option<&Value>>,
+        now: i64,
+    ) -> anyhow::Result<(bool, bool)> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let catalog_exists = tx
+            .query_row("SELECT 1 FROM blob_catalog WHERE id = ?1", [id], |r| r.get::<_, i64>(0))
+            .optional()?
+            .is_some();
+        let v2_exists = tx
+            .query_row("SELECT 1 FROM blob_v2 WHERE id = ?1", [id], |r| r.get::<_, i64>(0))
+            .optional()?
+            .is_some();
+        if !catalog_exists && !v2_exists {
+            return Ok((false, false));
+        }
+        if name.is_some() || metadata.is_some() {
+            if catalog_exists {
+                if let Some(name_patch) = name {
+                    let stored_name = name_patch.map(str::to_owned);
+                    tx.execute(
+                        "UPDATE blob_catalog SET name = ?1 WHERE id = ?2",
+                        rusqlite::params![stored_name, id],
+                    )?;
+                }
+                if let Some(metadata_patch) = metadata {
+                    let metadata_json = metadata_patch.filter(|v| !v.is_null()).map(|v| v.to_string());
+                    tx.execute(
+                        "UPDATE blob_catalog SET metadata_json = ?1 WHERE id = ?2",
+                        rusqlite::params![metadata_json, id],
+                    )?;
+                }
+                tx.execute("UPDATE blob_catalog SET updated = ?1 WHERE id = ?2", rusqlite::params![now, id])?;
+            }
+            if v2_exists {
+                if let Some(name_patch) = name {
+                    tx.execute(
+                        "UPDATE blob_v2 SET name = ?2, time_updated = ?3 WHERE id = ?1",
+                        rusqlite::params![id, name_patch, now],
+                    )?;
+                }
+                if let Some(metadata_patch) = metadata {
+                    let text = metadata_patch.filter(|v| !v.is_null()).map(|v| v.to_string());
+                    tx.execute(
+                        "UPDATE blob_v2 SET metadata = ?2, time_updated = ?3 WHERE id = ?1",
+                        rusqlite::params![id, text, now],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok((catalog_exists, v2_exists))
+    }
+
     pub fn patch_blob_v2(&self, id: &str, name: Option<Option<&str>>, metadata: Option<Option<&Value>>) -> anyhow::Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let exists: Option<i64> = conn
-            .query_row("SELECT 1 FROM blob_v2 WHERE id = ?1", [id], |row| row.get(0))
-            .optional()?;
-        if exists.is_none() {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists = tx
+            .query_row("SELECT 1 FROM blob_v2 WHERE id = ?1", [id], |row| row.get::<_, i64>(0))
+            .optional()?
+            .is_some();
+        if !exists {
             return Ok(false);
         }
         let now = now_ms();
         if let Some(name) = name {
-            conn.execute(
+            tx.execute(
                 "UPDATE blob_v2 SET name = ?2, time_updated = ?3 WHERE id = ?1",
                 rusqlite::params![id, name, now],
             )?;
         }
         if let Some(metadata) = metadata {
             let text = metadata.filter(|v| !v.is_null()).map(|v| v.to_string());
-            conn.execute(
+            tx.execute(
                 "UPDATE blob_v2 SET metadata = ?2, time_updated = ?3 WHERE id = ?1",
                 rusqlite::params![id, text, now],
             )?;
         }
+        tx.commit()?;
         Ok(true)
+    }
+
+    /// Delete catalog and/or `blob_v2` rows for `id` only when no session
+    /// references them, in one transaction. Shared bytes are reported for
+    /// file unlink only when no catalog row, `blob_v2` row, or hash-keyed
+    /// ref still references the hash.
+    pub fn delete_blob_mirrors_if_unreferenced(&self, id: &str) -> anyhow::Result<DeleteCatalogOutcome> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let catalog_hash: Option<String> = tx
+            .query_row("SELECT hash FROM blob_catalog WHERE id = ?1", [id], |row| row.get(0))
+            .optional()?;
+        let hash = match catalog_hash {
+            Some(hash) => Some(hash),
+            None => tx
+                .query_row("SELECT hash FROM blob_v2 WHERE id = ?1", [id], |row| row.get(0))
+                .optional()?,
+        };
+        let Some(hash) = hash else {
+            return Ok(DeleteCatalogOutcome::NotFound);
+        };
+        let referenced: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM blob_refs WHERE blob_id = ?1 OR blob_id = ?2 LIMIT 1",
+                rusqlite::params![id, hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if referenced.is_some() {
+            return Ok(DeleteCatalogOutcome::InUse);
+        }
+        tx.execute("DELETE FROM blob_catalog WHERE id = ?1", [id])?;
+        tx.execute("DELETE FROM blob_v2 WHERE id = ?1", [id])?;
+        let remaining_catalog: i64 = tx.query_row("SELECT COUNT(*) FROM blob_catalog WHERE hash = ?1", [&hash], |row| row.get(0))?;
+        let remaining_v2: i64 = tx.query_row("SELECT COUNT(*) FROM blob_v2 WHERE hash = ?1", [&hash], |row| row.get(0))?;
+        let remaining_refs: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM blob_refs \
+             WHERE blob_id = ?1 OR blob_id IN (SELECT id FROM blob_catalog WHERE hash = ?1) \
+             OR blob_id IN (SELECT id FROM blob_v2 WHERE hash = ?1)",
+            [&hash],
+            |row| row.get(0),
+        )?;
+        let unreferenced = remaining_catalog == 0 && remaining_v2 == 0 && remaining_refs == 0;
+        if unreferenced {
+            tx.execute("DELETE FROM blobs WHERE hash = ?1", [&hash])?;
+        }
+        tx.commit()?;
+        Ok(DeleteCatalogOutcome::Deleted(unreferenced.then_some(hash)))
     }
 
     /// Remove a `blob_v2` row after the same reference check as
@@ -4864,9 +5117,10 @@ impl Db {
             .and_then(|v| v.as_str())
             .filter(|id| !id.is_empty())
             .ok_or_else(|| anyhow::anyhow!("automation missing string `id`"))?;
-        let c = self.conn.lock().unwrap();
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_ms();
-        c.execute(
+        tx.execute(
             "INSERT INTO automations(id, data_json, updated) VALUES(?1, ?2, ?3) \
              ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated = excluded.updated",
             rusqlite::params![id, automation.to_string(), now],
@@ -4941,7 +5195,7 @@ impl Db {
         };
         let time_created = automation.pointer("/time/created").and_then(Value::as_i64).unwrap_or(now);
         let time_updated = automation.pointer("/time/updated").and_then(Value::as_i64).unwrap_or(now);
-        c.execute(
+        tx.execute(
             "INSERT INTO automation(id, project_id, session_id, directory, name, trigger, tz, action, status, \
                  next_due_at, expires_at, run_count, failures, last_run_at, last_message_id, last_outcome, \
                  last_output, timeout, retry_at, state, event_position, time_created, time_updated) \
@@ -4980,6 +5234,7 @@ impl Db {
                 time_updated,
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -5034,9 +5289,11 @@ impl Db {
     /// Delete the automation under `id` from both the Rust JSON table and
     /// the upstream `automation` table; `Ok(true)` iff a row was removed.
     pub fn delete_automation(&self, id: &str) -> anyhow::Result<bool> {
-        let c = self.conn.lock().unwrap();
-        let n = c.execute("DELETE FROM automations WHERE id = ?1", [id])?;
-        let n2 = c.execute("DELETE FROM automation WHERE id = ?1", [id])?;
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute("DELETE FROM automations WHERE id = ?1", [id])?;
+        let n2 = tx.execute("DELETE FROM automation WHERE id = ?1", [id])?;
+        tx.commit()?;
         Ok(n + n2 > 0)
     }
 

@@ -126,6 +126,7 @@ impl TempFile {
         let (temp, mut file) = Self::create(dir, prefix)?;
         file.write_all(bytes)?;
         file.flush()?;
+        file.sync_all()?;
         Ok(temp)
     }
 
@@ -134,6 +135,7 @@ impl TempFile {
         let mut input = File::open(source)?;
         io::copy(&mut input, &mut output)?;
         output.flush()?;
+        output.sync_all()?;
         Ok(temp)
     }
 
@@ -145,6 +147,11 @@ impl TempFile {
     /// for atomic replacement). On failure the guard still removes it.
     pub fn persist(mut self, target: &Path) -> io::Result<()> {
         std::fs::rename(&self.path, target)?;
+        if let Some(parent) = target.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            if let Err(error) = File::open(parent).and_then(|dir| dir.sync_all()) {
+                tracing::warn!(%error, path = %parent.display(), "parent directory fsync failed after persist");
+            }
+        }
         self.armed = false;
         Ok(())
     }
@@ -208,6 +215,7 @@ pub async fn stream_body_to_temp(body: Body, dir: &Path, prefix: &str, limit: u6
         total = new_total;
     }
     file.flush().await?;
+    file.sync_all().await?;
     drop(file);
     let digest = hasher.finalize();
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -223,6 +231,23 @@ pub async fn stream_body_to_temp(body: Body, dir: &Path, prefix: &str, limit: u6
         prefix: prefix_buf,
         prefix_len,
     })
+}
+
+/// Read a reqwest response body incrementally, aborting once `limit` bytes
+/// have been received. Applies to chunked responses and servers that omit or
+/// misstate `Content-Length`.
+pub async fn read_response_bounded(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    use futures_util::StreamExt as _;
+    let mut stream = response.bytes_stream();
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| format!("failed to read response: {error}"))?;
+        if out.len().saturating_add(chunk.len()) > limit {
+            return Err(format!("response exceeded {limit} bytes"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 /// Read a request body into memory with an explicit cap, for JSON routes

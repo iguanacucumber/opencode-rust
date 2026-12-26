@@ -775,7 +775,7 @@ pub(crate) async fn generate(
 
     // MCP/plugin tool catalog for the model request (read-only here).
     {
-        let directory = engine.directory.clone();
+        let directory = session_dir.clone();
         let _ = tokio::task::spawn_blocking(move || {
             crate::mcp_runtime::ensure_mcp_for_location(&directory);
             crate::mcp_runtime::await_local_mcp_startup(&directory, crate::mcp_runtime::DEFAULT_STARTUP_GRACE);
@@ -806,7 +806,7 @@ pub(crate) async fn generate(
         tool_defs.retain(|existing| existing.name != def.name);
         tool_defs.push(def);
     }
-    if engine.directory == session_dir {
+    {
         let (mcp_tools, mcp_content_tools) = tokio::task::spawn_blocking({
             let dir = session_dir.clone();
             move || (mcp_tool_routes_for_step(&dir), mcp_content_tool_defs(&dir))

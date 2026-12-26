@@ -4480,7 +4480,7 @@ pub const PTY_HANDOFF_EXPIRES_AT_ENV: &str = "OPENCODE_RUST_PTY_HANDOFF_EXPIRES_
 pub const PTY_SOCKET_DIR_ENV: &str = "OPENCODE_PTY_SOCKET_DIR";
 
 fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+    crate::types::env_var_compat(name).ok().filter(|v| !v.trim().is_empty())
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {

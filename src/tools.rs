@@ -8,6 +8,9 @@ use std::thread;
 use std::time::Duration;
 
 const MAX_OUTPUT_BYTES: usize = 100_000;
+/// Maximum bytes the read tool will ingest from one file (`/dev/zero` and
+/// other special files are rejected before opening).
+const READ_MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 /// Upstream `ShellTool.CODEMODE_MAX_BYTES`: nested Code Mode shell results keep at least this much.
 pub const CODEMODE_MAX_BYTES: usize = 1024 * 1024;
 /// Upstream `ShellCapture.MAX_RESULT_BYTES`: upper bound for configured/Code Mode shell captures.
@@ -436,6 +439,55 @@ pub(crate) fn resource_name(cwd: &Path, resolved: &Path, given: &str) -> String 
         }
     }
     given.to_string()
+}
+
+/// Physical path for permission matching: resolve symlinks through the
+/// nearest existing ancestor so a workspace symlink cannot mask the real
+/// target resource from read/write/edit/list policy rules. Falls back to the
+/// lexical path when nothing can be canonicalized.
+fn permission_file_resource(cwd: &Path, given: &str) -> String {
+    let lexical = resolve(cwd, given);
+    let canonical_root = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let mut ancestor = lexical.clone();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let canonical = loop {
+        match std::fs::symlink_metadata(&ancestor) {
+            Ok(_) => match ancestor.canonicalize() {
+                Ok(mut resolved) => {
+                    for part in suffix.iter().rev() {
+                        resolved.push(part);
+                    }
+                    break Some(resolved);
+                }
+                Err(_) => break None,
+            },
+            Err(_) => match ancestor.file_name().map(|name| name.to_os_string()) {
+                Some(name) => {
+                    suffix.push(name);
+                    ancestor.pop();
+                }
+                None => break None,
+            },
+        }
+    };
+    let Some(canonical) = canonical else {
+        return resource_name(cwd, &lexical, given);
+    };
+    if canonical == canonical_root {
+        let trimmed = given.trim();
+        return if trimmed.is_empty() || trimmed == "." || trimmed == "./" {
+            ".".to_string()
+        } else {
+            resource_name(cwd, &lexical, given)
+        };
+    }
+    if let Ok(rel) = canonical.strip_prefix(&canonical_root) {
+        let rendered = rel.to_string_lossy().replace('\\', "/");
+        if !rendered.is_empty() {
+            return rendered;
+        }
+    }
+    canonical.to_string_lossy().replace('\\', "/")
 }
 
 /// Error string for a failed `read` of `path`: `NotFound` (missing file,
@@ -1077,6 +1129,7 @@ fn spawn_reader<R>(reader: Option<R>, buf: Arc<Mutex<Vec<u8>>>) -> thread::JoinH
 where
     R: Read + Send + 'static,
 {
+    const CAP: usize = SHELL_MAX_RESULT_BYTES;
     thread::spawn(move || {
         let Some(mut reader) = reader else {
             return;
@@ -1086,8 +1139,11 @@ where
             match reader.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if let Ok(mut b) = buf.lock() {
-                        b.extend_from_slice(&chunk[..n]);
+                    if let Ok(mut b) = buf.lock()
+                        && b.len() < CAP
+                    {
+                        let take = n.min(CAP - b.len());
+                        b.extend_from_slice(&chunk[..take]);
                     }
                 }
             }
@@ -1097,6 +1153,19 @@ where
 
 fn snapshot(buf: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
     buf.lock().map(|b| b.clone()).unwrap_or_default()
+}
+
+/// Give a pipe-reader thread a short grace period to drain EOF after the
+/// direct child exits, then stop waiting (detaching the handle): a
+/// backgrounded grandchild can keep the pipe open indefinitely.
+pub(crate) fn join_reader_grace<T: Send + 'static>(handle: thread::JoinHandle<T>) {
+    let deadline = std::time::Instant::now() + Duration::from_millis(100);
+    while !handle.is_finished() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
 }
 
 fn lossy(bytes: &[u8]) -> String {
@@ -1213,8 +1282,8 @@ fn run_bash(cmd: &str, cwd: &Path, timeout_ms: u64) -> String {
     };
     match outcome {
         Ok(Ok(code)) => {
-            let _ = stdout_thread.join();
-            let _ = stderr_thread.join();
+            join_reader_grace(stdout_thread);
+            join_reader_grace(stderr_thread);
             format_bash_output(&snapshot(&stdout_buf), &snapshot(&stderr_buf), code)
         }
         Ok(Err(e)) => format!("Error: {e}"),
@@ -1279,8 +1348,8 @@ pub fn run_shell_capture_with_pid<F: FnOnce(u32)>(command: &str, cwd: &Path, on_
     let stdout_thread = spawn_reader(child.stdout.take(), Arc::clone(&stdout_buf));
     let stderr_thread = spawn_reader(child.stderr.take(), Arc::clone(&stderr_buf));
     let status = child.wait().map_err(|e| e.to_string())?;
-    let _ = stdout_thread.join();
-    let _ = stderr_thread.join();
+    join_reader_grace(stdout_thread);
+    join_reader_grace(stderr_thread);
     let output = cap_bytes(
         &combine_stdout_stderr(&snapshot(&stdout_buf), &snapshot(&stderr_buf)),
         MAX_OUTPUT_BYTES,
@@ -2252,7 +2321,7 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
         };
     }
     let action = tool_permission_action(name).to_string();
-    let file_resource = |given: &str| resource_name(cwd, &resolve(cwd, given), given);
+    let file_resource = |given: &str| permission_file_resource(cwd, given);
     let (resources, save): (Vec<String>, Vec<String>) = match name {
         "read" => match file_path_arg(args) {
             Some(given) => {
@@ -2293,6 +2362,7 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
             Some(query) => (vec![query.trim().to_string()], vec!["*".to_string()]),
             None => (Vec::new(), Vec::new()),
         },
+        "execute" => (vec!["*".to_string()], vec!["*".to_string()]),
         "question" | "todowrite" => {
             let save = if name == "todowrite" { vec!["*".to_string()] } else { Vec::new() };
             (vec!["*".to_string()], save)
@@ -2332,7 +2402,7 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
             }
             let mut resources: Vec<String> = Vec::new();
             let mut push = |given: &str| {
-                let resource = resource_name(cwd, &resolve(cwd, given), given);
+                let resource = permission_file_resource(cwd, given);
                 if !resources.contains(&resource) {
                     resources.push(resource);
                 }
@@ -3583,8 +3653,24 @@ fn execute_text(name: &str, args: &Value, cwd: &Path, content: &mut Option<Vec<V
                 }
                 return out;
             }
-            match std::fs::read(&path) {
+            let metadata = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(e) => return read_path_error_message(&e, &resource, file_path),
+            };
+            if !metadata.is_file() {
+                return format!("Error: {file_path} is not a regular file");
+            }
+            let read_result = (|| -> std::io::Result<Vec<u8>> {
+                let file = std::fs::File::open(&path)?;
+                let mut bytes = Vec::new();
+                file.take((READ_MAX_INPUT_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })();
+            match read_result {
                 Ok(bytes) => {
+                    if bytes.len() > READ_MAX_INPUT_BYTES {
+                        return format!("Error: {file_path} exceeds the {} byte read limit", READ_MAX_INPUT_BYTES);
+                    }
                     if let Some(mime) = detect_read_media_mime(&bytes) {
                         if bytes.len() > 20 * 1024 * 1024 {
                             return format!("Media exceeds {} byte ingestion limit: {resource}", 20 * 1024 * 1024);

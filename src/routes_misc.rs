@@ -1299,6 +1299,19 @@ fn parse_iso_instant(s: &str) -> Option<i64> {
 
 /// Duration like "90 seconds", "5 minutes", "1 hour", "500 millis", "2 days",
 /// composites ("1 hour 30 minutes"), or ISO-8601 "PT1H30M". Returns ms.
+const MAX_DURATION_MS: i64 = 100 * 365 * 86_400_000;
+
+fn duration_ms_component(value: f64, mult: f64) -> Option<i64> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let ms = value * mult;
+    if !ms.is_finite() || ms > MAX_DURATION_MS as f64 {
+        return None;
+    }
+    Some(ms as i64)
+}
+
 fn parse_duration_ms(s: &str) -> Option<i64> {
     let t = s.trim();
     if t.is_empty() {
@@ -1320,7 +1333,10 @@ fn parse_duration_ms(s: &str) -> Option<i64> {
                     'S' | 's' => 1000.0,
                     _ => return None,
                 };
-                total += (v * mult) as i64;
+                total = total.checked_add(duration_ms_component(v, mult)?)?;
+                if total > MAX_DURATION_MS {
+                    return None;
+                }
                 num_str.clear();
                 any = true;
             }
@@ -1351,13 +1367,16 @@ fn parse_duration_ms(s: &str) -> Option<i64> {
         let (n, u) = tok.split_at(split);
         let v: f64 = n.parse().ok()?;
         let mult = unit_ms(u)?;
-        return Some((v * mult as f64) as i64);
+        return duration_ms_component(v, mult as f64);
     }
     while let Some(tok) = tokens.next() {
         let v: f64 = tok.parse().ok()?;
         let u = tokens.next()?;
         let mult = unit_ms(u)?;
-        total += (v * mult as f64) as i64;
+        total = total.checked_add(duration_ms_component(v, mult as f64)?)?;
+        if total > MAX_DURATION_MS {
+            return None;
+        }
         any = true;
     }
     if any { Some(total) } else { None }
@@ -1371,7 +1390,7 @@ fn parse_time_ms(raw: &str, now: i64) -> Option<i64> {
     if let Some(rel) = lower.strip_prefix("in ") {
         let delay = parse_duration_ms(rel)?;
         if delay > 0 {
-            return Some(now + delay);
+            return now.checked_add(delay);
         }
         return None;
     }
@@ -1734,14 +1753,25 @@ async fn credential_delete(State(s): State<crate::AppState>, Path(id): Path<Stri
 }
 
 async fn credential_patch(State(s): State<crate::AppState>, Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
-    let patch = body_json(&body);
-    if !patch.is_object() {
-        return err_body(
+    let payload_error = |message: &str| {
+        err_status(
             StatusCode::BAD_REQUEST,
-            "InvalidRequestError",
-            "credential patch must be a JSON object".to_string(),
+            crate::types::err_body("InvalidRequestError", message, vec![("kind", json!("Payload"))]),
         )
-        .into_response();
+        .into_response()
+    };
+    let patch: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => return payload_error("request body must be valid JSON"),
+    };
+    let Some(object) = patch.as_object() else {
+        return payload_error("credential patch must be a JSON object");
+    };
+    if !object.get("label").is_some_and(Value::is_string) {
+        return payload_error("label is required and must be a string");
+    }
+    if object.keys().any(|key| key != "label") {
+        return payload_error("unknown field in credential patch");
     }
     let before = s.engine.db.get_credential(&id).ok().flatten();
     if let Err(error) = s.engine.db.patch_credential(&id, &patch) {
@@ -1819,6 +1849,7 @@ async fn integration_connect_key(
 }
 
 // Domain modules split from the former monolithic route file.
+pub(crate) use crate::session::base64_decode;
 mod filesystem;
 pub(crate) use filesystem::*;
 mod permissions;
@@ -2088,7 +2119,7 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/debug/location", get(debug_locations).delete(debug_location_evict))
         .route("/api/debug/location/evict", post(debug_location_evict).delete(debug_location_evict))
         .route("/api/debug/heap-dump", post(heap_dump));
-    if std::env::var("OPENCODE_RUST_TEST_SEAMS").is_ok_and(|v| v == "1") {
+    if crate::types::env_var_compat("OPENCODE_RUST_TEST_SEAMS").is_ok_and(|v| v == "1") {
         router = router.merge(artifact::test_seam_router());
     }
     router

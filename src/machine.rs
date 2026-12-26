@@ -552,13 +552,11 @@ pub const MACHINE_HOME_SEED_ENV: &str = "OPENCODE_RUST_MACHINE_HOME_SEED";
 /// `storage::Db::open`).
 pub const MACHINE_HOME_SEED_META_KEY: &str = "machine.home-key";
 
-#[allow(dead_code)]
-fn random_seed_32() -> [u8; 32] {
+pub(crate) fn random_seed_32() -> [u8; 32] {
+    use ring::rand::SecureRandom as _;
     let mut seed = [0u8; 32];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read as _;
-        let _ = f.read_exact(&mut seed);
-    }
+    let rng = ring::rand::SystemRandom::new();
+    rng.fill(&mut seed).expect("system RNG must provide machine seed material");
     seed
 }
 
@@ -584,7 +582,9 @@ pub fn parse_home_seed_value(value: &str) -> Option<[u8; 32]> {
 
 #[allow(dead_code)]
 fn env_home_seed() -> Option<[u8; 32]> {
-    std::env::var(MACHINE_HOME_SEED_ENV).ok().and_then(|v| parse_home_seed_value(&v))
+    crate::types::env_var_compat(MACHINE_HOME_SEED_ENV)
+        .ok()
+        .and_then(|v| parse_home_seed_value(&v))
 }
 
 /// Load-or-generate the home seed persisted in `db_path`'s
@@ -630,14 +630,14 @@ pub fn home_seed_for_db(db_path: &std::path::Path) -> Option<[u8; 32]> {
 
 /// The server DB path whose `schema_meta` holds the home seed,
 /// mirroring `main.rs` resolution (`OPENCODE_RUST_DB`, else
-/// `$XDG_DATA_HOME/opencode-rust/opencode-rust.db`, else
-/// `~/.local/share/opencode-rust/opencode-rust.db`). `None` for
+/// `$XDG_DATA_HOME/opencode/opencode.db`, else
+/// `~/.local/share/opencode/opencode.db`). `None` for
 /// `:memory:`/empty overrides and — in unit-test builds only, when no
 /// explicit override is set — at all, so `cargo test` never touches
 /// the developer's real DB.
 #[allow(dead_code)]
 fn default_home_db_path() -> Option<std::path::PathBuf> {
-    match std::env::var("OPENCODE_RUST_DB") {
+    match crate::types::env_var_compat("OPENCODE_RUST_DB") {
         Ok(p) if !p.trim().is_empty() && p.trim() != ":memory:" => Some(std::path::PathBuf::from(p)),
         Ok(_) => None,
         Err(_) if cfg!(test) => None,
@@ -646,7 +646,7 @@ fn default_home_db_path() -> Option<std::path::PathBuf> {
                 Some(x) if !x.is_empty() => std::path::PathBuf::from(x),
                 _ => std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share"),
             };
-            Some(base.join("opencode-rust/opencode-rust.db"))
+            Some(base.join("opencode/opencode.db"))
         }
     }
 }

@@ -1097,3 +1097,384 @@ pub(crate) async fn client_mcp_attach(
         Err(e) => e.into_response(),
     }
 }
+
+// --- GET /api/session (filtering, ordering, keyset pagination) ---
+
+#[derive(Debug, Clone, Default)]
+struct SessionListFilters {
+    parent: Option<String>,
+    archived: Option<bool>,
+    search: Option<String>,
+    directory: Option<String>,
+    project: Option<String>,
+    subpath: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct SessionListCursor {
+    direction: String,
+    order: String,
+    filters: SessionListFilters,
+    anchor_created: i64,
+    anchor_id: String,
+}
+
+fn session_list_filters_from_query(pairs: &[(String, String)]) -> Result<(SessionListFilters, String), axum::response::Response> {
+    let invalid = |field: &str, message: String| {
+        err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                &message,
+                vec![("kind", json!("Query")), ("field", json!(field))],
+            ),
+        )
+    };
+    let parent = crate::query_one(pairs, "parentID");
+    let archived = match crate::query_one(pairs, "archived").as_deref() {
+        None => None,
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        Some(other) => return Err(invalid("archived", format!("invalid archived: {other:?}")).into_response()),
+    };
+    let order = match crate::query_one(pairs, "order").as_deref() {
+        None => "desc".to_string(),
+        Some(value @ ("asc" | "desc")) => value.to_string(),
+        Some(other) => return Err(invalid("order", format!("invalid order: {other:?}")).into_response()),
+    };
+    let filters = SessionListFilters {
+        parent,
+        archived,
+        search: crate::query_one(pairs, "search").filter(|value| !value.is_empty()),
+        directory: crate::query_one(pairs, "directory").filter(|value| !value.is_empty()),
+        project: crate::query_one(pairs, "project").filter(|value| !value.is_empty()),
+        subpath: crate::query_one(pairs, "subpath").filter(|value| !value.is_empty()),
+    };
+    Ok((filters, order))
+}
+
+fn session_list_cursor_encode(cursor: &SessionListCursor) -> String {
+    let value = json!({
+        "v": 1,
+        "direction": cursor.direction,
+        "order": cursor.order,
+        "parent": cursor.filters.parent,
+        "archived": cursor.filters.archived,
+        "search": cursor.filters.search,
+        "directory": cursor.filters.directory,
+        "project": cursor.filters.project,
+        "subpath": cursor.filters.subpath,
+        "created": cursor.anchor_created,
+        "id": cursor.anchor_id,
+    });
+    crate::simd::base64url_encode(value.to_string().as_bytes())
+}
+
+fn session_list_cursor_decode(raw: &str) -> Option<SessionListCursor> {
+    let bytes = crate::session::base64url_decode(raw)?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let obj = value.as_object()?;
+    if obj.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "v" | "direction" | "order" | "parent" | "archived" | "search" | "directory" | "project" | "subpath" | "created" | "id"
+        )
+    }) {
+        return None;
+    }
+    if obj.get("v").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let direction = obj.get("direction")?.as_str()?;
+    if !matches!(direction, "next" | "previous") {
+        return None;
+    }
+    let order = obj.get("order")?.as_str()?;
+    if !matches!(order, "asc" | "desc") {
+        return None;
+    }
+    let opt_string = |key: &str| -> Option<Option<String>> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Some(None),
+            Some(Value::String(value)) => Some(Some(value.clone())),
+            Some(_) => None,
+        }
+    };
+    let archived = match obj.get("archived") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => return None,
+    };
+    Some(SessionListCursor {
+        direction: direction.to_string(),
+        order: order.to_string(),
+        filters: SessionListFilters {
+            parent: opt_string("parent")?,
+            archived,
+            search: opt_string("search")?,
+            directory: opt_string("directory")?,
+            project: opt_string("project")?,
+            subpath: opt_string("subpath")?,
+        },
+        anchor_created: obj.get("created")?.as_i64()?,
+        anchor_id: obj.get("id")?.as_str().filter(|id| id.starts_with("ses_"))?.to_string(),
+    })
+}
+
+fn session_title_like_match(pattern: &str, text: &str) -> bool {
+    // "Contains" semantics: wrap the caller pattern with `%` wildcards on
+    // both sides (explicit `%`/`_` remain wildcards).
+    let pattern: Vec<char> = std::iter::once('%')
+        .chain(pattern.to_lowercase().chars())
+        .chain(std::iter::once('%'))
+        .collect();
+    let text: Vec<char> = text.to_lowercase().chars().collect();
+    let mut prev = vec![false; text.len() + 1];
+    prev[0] = true;
+    for &p in &pattern {
+        let mut next = vec![false; text.len() + 1];
+        if p == '%' {
+            let mut seen = false;
+            for (i, slot) in next.iter_mut().enumerate() {
+                if prev[i] {
+                    seen = true;
+                }
+                *slot = seen;
+            }
+        } else {
+            for i in 1..=text.len() {
+                if prev[i - 1] && (p == '_' || p == text[i - 1]) {
+                    next[i] = true;
+                }
+            }
+        }
+        prev = next;
+    }
+    prev[text.len()]
+}
+
+fn session_matches_list_filters(session: &Value, filters: &SessionListFilters) -> bool {
+    let parent = session.get("parentID").and_then(Value::as_str).filter(|value| !value.is_empty());
+    match filters.parent.as_deref() {
+        None => {}
+        Some("null") if parent.is_some() => return false,
+        Some("null") => {}
+        Some(parent_id) if parent != Some(parent_id) => return false,
+        Some(_) => {}
+    }
+    let is_archived = session.pointer("/time/archived").is_some_and(|value| !value.is_null());
+    if let Some(archived) = filters.archived
+        && archived != is_archived
+    {
+        return false;
+    }
+    if let Some(search) = &filters.search {
+        let title = session.get("title").and_then(Value::as_str).unwrap_or("");
+        if !session_title_like_match(search, title) {
+            return false;
+        }
+    }
+    if let Some(wanted) = &filters.directory
+        && super::session_directory(session).as_deref() != Some(wanted.as_str())
+    {
+        return false;
+    }
+    if let Some(project) = &filters.project
+        && session.get("projectID").and_then(Value::as_str) != Some(project.as_str())
+    {
+        return false;
+    }
+    if let Some(subpath) = &filters.subpath
+        && session.get("subpath").and_then(Value::as_str) != Some(subpath.as_str())
+    {
+        return false;
+    }
+    true
+}
+
+fn session_order_parts(session: &Value) -> (i64, &str) {
+    // Upstream `SessionStore.list` orders and anchors by time.updated.
+    (
+        session
+            .pointer("/time/updated")
+            .or_else(|| session.pointer("/time/created"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        session.get("id").and_then(Value::as_str).unwrap_or(""),
+    )
+}
+
+/// `GET /api/session`: filter by parent/archive/search/location, order by
+/// creation time (asc/desc), and paginate with opaque cursors carrying the
+/// page's filters and order.
+pub(crate) fn session_list_response(s: &crate::AppState, raw: Option<&str>) -> axum::response::Response {
+    let pairs = crate::parse_raw_query(raw.unwrap_or(""));
+    let limit = match crate::query_one(&pairs, "limit") {
+        None => 50usize,
+        Some(raw_limit) => match raw_limit.parse::<usize>() {
+            Ok(value) if (1..=1000).contains(&value) => value,
+            _ => {
+                return err_status(
+                    StatusCode::BAD_REQUEST,
+                    crate::types::err_body(
+                        "InvalidRequestError",
+                        &format!("invalid limit: {raw_limit:?}"),
+                        vec![("kind", json!("Query")), ("field", json!("limit"))],
+                    ),
+                )
+                .into_response();
+            }
+        },
+    };
+    let raw_cursor = pairs.iter().find(|(key, _)| key == "cursor").map(|(_, value)| value.clone());
+    let (cursor, filters, order) = if let Some(raw_cursor) = raw_cursor {
+        if pairs.iter().any(|(key, _)| key == "order") {
+            return err_status(
+                StatusCode::BAD_REQUEST,
+                crate::types::err_body("InvalidCursorError", "Cursor cannot be combined with order", Vec::new()),
+            )
+            .into_response();
+        }
+        match session_list_cursor_decode(&raw_cursor) {
+            Some(cursor) => (Some(cursor.clone()), cursor.filters, cursor.order),
+            None => {
+                return err_status(
+                    StatusCode::BAD_REQUEST,
+                    crate::types::err_body("InvalidCursorError", "Invalid cursor", Vec::new()),
+                )
+                .into_response();
+            }
+        }
+    } else {
+        match session_list_filters_from_query(&pairs) {
+            Ok((filters, order)) => (None, filters, order),
+            Err(response) => return response,
+        }
+    };
+    let parent_filter = match filters.parent.as_deref() {
+        None => crate::session::ParentFilter::Any,
+        Some("null") => crate::session::ParentFilter::Root,
+        Some(id) => crate::session::ParentFilter::ChildrenOf(id),
+    };
+    let mut sessions: Vec<Value> = s
+        .engine
+        .list_filtered(parent_filter, filters.archived)
+        .into_iter()
+        .filter(|session| session_matches_list_filters(session, &filters))
+        .collect();
+    sessions.sort_by(|a, b| {
+        let cmp = session_order_parts(a).cmp(&session_order_parts(b));
+        if order == "asc" { cmp } else { cmp.reverse() }
+    });
+    let compare_anchor =
+        |session: &Value, anchor: (i64, &str)| -> std::cmp::Ordering { session_order_parts(session).cmp(&(anchor.0, anchor.1)) };
+    let after_anchor = |session: &Value, anchor: (i64, &str)| -> bool {
+        let ordering = compare_anchor(session, anchor);
+        if order == "asc" {
+            ordering == std::cmp::Ordering::Greater
+        } else {
+            ordering == std::cmp::Ordering::Less
+        }
+    };
+    let before_anchor = |session: &Value, anchor: (i64, &str)| -> bool {
+        let ordering = compare_anchor(session, anchor);
+        if order == "asc" {
+            ordering == std::cmp::Ordering::Less
+        } else {
+            ordering == std::cmp::Ordering::Greater
+        }
+    };
+    let mut before_count = 0usize;
+    let mut page: Vec<Value>;
+    let mut has_next;
+    match &cursor {
+        None => {
+            let end = limit.min(sessions.len());
+            page = sessions[..end].to_vec();
+            has_next = sessions.len() > end;
+        }
+        Some(cursor) => {
+            let anchor = (cursor.anchor_created, cursor.anchor_id.as_str());
+            if cursor.direction == "next" {
+                let start = sessions.partition_point(|session| !after_anchor(session, anchor));
+                let end = (start + limit).min(sessions.len());
+                before_count = start;
+                has_next = end < sessions.len();
+                page = sessions[start..end].to_vec();
+            } else {
+                let cut = sessions.partition_point(|session| before_anchor(session, anchor));
+                let start = cut.saturating_sub(limit);
+                before_count = start;
+                has_next = cut < sessions.len();
+                page = sessions[start..cut].to_vec();
+            }
+        }
+    }
+    let _ = before_count;
+    let previous = page.first().map(|first| {
+        let (created, id) = session_order_parts(first);
+        session_list_cursor_encode(&SessionListCursor {
+            direction: "previous".to_string(),
+            order: order.clone(),
+            filters: filters.clone(),
+            anchor_created: created,
+            anchor_id: id.to_string(),
+        })
+    });
+    let next = page.last().map(|last| {
+        let (created, id) = session_order_parts(last);
+        session_list_cursor_encode(&SessionListCursor {
+            direction: "next".to_string(),
+            order: order.clone(),
+            filters: filters.clone(),
+            anchor_created: created,
+            anchor_id: id.to_string(),
+        })
+    });
+    let data: Vec<Value> = page.iter().map(crate::types::session_info_wire).collect();
+    Json(json!({"data": data, "cursor": {"previous": previous, "next": next}})).into_response()
+}
+
+#[cfg(test)]
+mod session_list_tests {
+    use super::*;
+
+    #[test]
+    fn search_matches_substring_with_like_wildcards() {
+        assert!(session_title_like_match("refund", "Customer REFUND request"));
+        assert!(session_title_like_match("cust%request", "Customer refund request"));
+        assert!(session_title_like_match("r_fund", "refund"));
+        assert!(!session_title_like_match("refund", "unrelated title"));
+    }
+
+    #[test]
+    fn cursor_round_trips_filters_order_and_anchor() {
+        let cursor = SessionListCursor {
+            direction: "next".to_string(),
+            order: "asc".to_string(),
+            filters: SessionListFilters {
+                parent: Some("ses_parent".to_string()),
+                archived: Some(false),
+                search: Some("%needle%".to_string()),
+                directory: Some("/work".to_string()),
+                project: Some("proj".to_string()),
+                subpath: Some("sub".to_string()),
+            },
+            anchor_created: 1234,
+            anchor_id: "ses_anchor".to_string(),
+        };
+        let encoded = session_list_cursor_encode(&cursor);
+        let decoded = session_list_cursor_decode(&encoded).expect("cursor decodes");
+        assert_eq!(decoded.direction, "next");
+        assert_eq!(decoded.order, "asc");
+        assert_eq!(decoded.anchor_created, 1234);
+        assert_eq!(decoded.anchor_id, "ses_anchor");
+        assert_eq!(decoded.filters.parent.as_deref(), Some("ses_parent"));
+        assert_eq!(decoded.filters.archived, Some(false));
+        assert_eq!(decoded.filters.search.as_deref(), Some("%needle%"));
+        assert_eq!(decoded.filters.directory.as_deref(), Some("/work"));
+        assert_eq!(decoded.filters.project.as_deref(), Some("proj"));
+        assert_eq!(decoded.filters.subpath.as_deref(), Some("sub"));
+        assert!(session_list_cursor_decode("not-a-cursor").is_none());
+    }
+}

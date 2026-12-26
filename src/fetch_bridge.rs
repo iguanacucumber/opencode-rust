@@ -14,8 +14,8 @@ pub(crate) fn enabled() -> bool {
 }
 
 fn bridge_config() -> Option<(String, String)> {
-    let url = std::env::var("OPENCODE_RUST_FETCH_BRIDGE_URL").ok()?;
-    let token = std::env::var("OPENCODE_RUST_FETCH_BRIDGE_TOKEN").ok()?;
+    let url = crate::types::env_var_compat("OPENCODE_RUST_FETCH_BRIDGE_URL").ok()?;
+    let token = crate::types::env_var_compat("OPENCODE_RUST_FETCH_BRIDGE_TOKEN").ok()?;
     if url.is_empty() || token.is_empty() {
         return None;
     }
@@ -63,9 +63,9 @@ async fn fetch_via_bridge(
         .send()
         .await
         .map_err(|e| format!("fetch bridge request failed: {e}"))?;
+    const MAX_BRIDGE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
     let status = response.status().as_u16();
-    let bytes = response
-        .bytes()
+    let bytes = crate::upload::read_response_bounded(response, MAX_BRIDGE_RESPONSE_BYTES)
         .await
         .map_err(|e| format!("fetch bridge response read failed: {e}"))?;
     let reply: Value = serde_json::from_slice(&bytes).map_err(|e| format!("fetch bridge malformed reply: {e}"))?;

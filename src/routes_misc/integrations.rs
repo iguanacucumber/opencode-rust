@@ -453,7 +453,11 @@ pub(crate) async fn oauth_bind_with_retry(
 }
 
 pub(crate) async fn cancel_stale_oauth_listener(port: u16) {
-    if let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(2)).build() {
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
         let _ = client.get(format!("http://localhost:{port}/cancel")).send().await;
     }
 }
@@ -1308,7 +1312,7 @@ pub(crate) fn shell_next_exit_order() -> u64 {
 /// Upstream `Global.data` layout: `$XDG_DATA_HOME/opencode/shell/<project>/<id>.out`
 /// (or `~/.local/share/opencode/shell/...`). Overridable for tests/deployments.
 pub(crate) fn shell_data_root() -> PathBuf {
-    let root = std::env::var_os("OPENCODE_RUST_SHELL_DIR")
+    let root = crate::types::env_var_os_compat("OPENCODE_RUST_SHELL_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
@@ -1570,7 +1574,7 @@ pub(crate) fn run_shell_capture_to_file(
                 Ok(0) => break,
                 Ok(n) => {
                     if reader_stop.load(Ordering::Relaxed) {
-                        continue;
+                        break;
                     }
                     let room = SHELL_CAPTURE_MAX_BYTES.saturating_sub(written);
                     if room == 0 {
@@ -1610,7 +1614,7 @@ pub(crate) fn run_shell_capture_to_file(
     };
     match outcome {
         Ok(Ok(code)) => {
-            let _ = reader.join();
+            crate::tools::join_reader_grace(reader);
             ShellCaptureOutcome {
                 status: "exited",
                 exit: code,
@@ -1618,7 +1622,7 @@ pub(crate) fn run_shell_capture_to_file(
             }
         }
         Ok(Err(e)) => {
-            let _ = reader.join();
+            crate::tools::join_reader_grace(reader);
             ShellCaptureOutcome {
                 status: "exited",
                 exit: None,
@@ -1640,7 +1644,7 @@ pub(crate) fn run_shell_capture_to_file(
             }
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            let _ = reader.join();
+            crate::tools::join_reader_grace(reader);
             ShellCaptureOutcome {
                 status: "exited",
                 exit: None,
@@ -2066,7 +2070,7 @@ pub(crate) async fn shell_create(State(s): State<crate::AppState>, body: axum::b
     // No-execution-plane gate (see session_shell in main.rs): upstream this
     // is the composition-root `EnvironmentHost.unavailableLayer` swap, with
     // the spawner failure mapped to 503 service="shell" before spawn.
-    if std::env::var("OPENCODE_RUST_NO_EXECUTION_PLANE").is_ok_and(|v| v == "1") {
+    if crate::types::env_var_compat("OPENCODE_RUST_NO_EXECUTION_PLANE").is_ok_and(|v| v == "1") {
         return shell_unavailable("This location has no execution plane: no workspace is attached and the host cannot spawn processes")
             .into_response();
     }
