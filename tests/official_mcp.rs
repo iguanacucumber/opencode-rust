@@ -660,8 +660,7 @@ const GUI_PLUGIN_JS: &str = r#"export default {
 };
 "#;
 
-const GUI_PLUGIN_MANIFEST: &str =
-    "id = \"fixture-gui\"\nname = \"Fixture GUI\"\nversion = \"0.1.0\"\ncontract = \"1.19\"\n";
+const GUI_PLUGIN_MANIFEST: &str = "id = \"fixture-gui\"\nname = \"Fixture GUI\"\nversion = \"0.1.0\"\ncontract = \"1.19\"\n";
 
 /// Loaded local Promise plugins appear in `GET /api/plugin` (builtin first,
 /// local sorted) with upstream `Plugin.Info` shape, and their Psychoscript
@@ -2542,11 +2541,7 @@ fn client_mcp_seam_tools_and_call_relay_to_attached_host() {
             if text.contains("\"tools/call\"") {
                 thread_calls.lock().unwrap_or_else(|err| err.into_inner()).push(text.clone());
                 let id = client_mcp_frame_id_cm(&text);
-                client_mcp_reply_result_cm(
-                    &mut host_stream,
-                    &id,
-                    r#"{"content":[{"type":"text","text":"opened"}]}"#,
-                );
+                client_mcp_reply_result_cm(&mut host_stream, &id, r#"{"content":[{"type":"text","text":"opened"}]}"#);
             }
         }
     });
@@ -2563,11 +2558,10 @@ fn client_mcp_seam_tools_and_call_relay_to_attached_host() {
         assert_eq!(status, 200, "client_mcp_tools seam body: {body}");
         let value: Value = serde_json::from_str(&body).expect("tools seam JSON");
         if let Some(tools) = value["tools"].as_array() {
-            if tools.iter().any(|tool| {
-                tool["server"] == "tui"
-                    && tool["name"] == "open_terminal"
-                    && tool["inputSchema"]["type"] == "object"
-            }) {
+            if tools
+                .iter()
+                .any(|tool| tool["server"] == "tui" && tool["name"] == "open_terminal" && tool["inputSchema"]["type"] == "object")
+            {
                 found = true;
                 break;
             }

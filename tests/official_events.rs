@@ -80,8 +80,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HOST: &str = "127.0.0.1";
@@ -221,7 +221,12 @@ fn start_server_inner(opencode_json: Option<&str>, passthrough: &[&str], env_ove
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let child = cmd.spawn().expect("spawn opencode-rust binary");
 
-    let mut server = Server { child, port, directory, db_path };
+    let mut server = Server {
+        child,
+        port,
+        directory,
+        db_path,
+    };
     server.wait_until_ready();
     server
 }
@@ -734,16 +739,14 @@ fn event_sse_durable_envelope_per_aggregate_seq_and_version() {
         "log.synced seq",
     );
 
-    let filtered_resp = http_request(
-        port,
-        "GET",
-        &format!("/api/experimental/session/{session_id}/log?after=2"),
-        None,
-    );
+    let filtered_resp = http_request(port, "GET", &format!("/api/experimental/session/{session_id}/log?after=2"), None);
     assert_eq!(filtered_resp.status, 200, "filtered log body: {}", filtered_resp.body);
     let filtered = filtered_resp.body;
     assert!(!filtered.contains("event: session.created\n"), "after=2 excludes seq 1: {filtered}");
-    assert!(!filtered.contains("event: session.synthetic\n"), "after=2 excludes seq 2: {filtered}");
+    assert!(
+        !filtered.contains("event: session.synthetic\n"),
+        "after=2 excludes seq 2: {filtered}"
+    );
     assert_contains(&filtered, "event: session.inbox.enqueued\n", "after=2 keeps seq 3");
 }
 
@@ -1925,10 +1928,7 @@ fn event_stream_ids_are_unique_per_connection() {
 /// request decode failure -> 400 InvalidRequestError kind Payload).
 #[test]
 fn generate_override_seams_encoding_failure_and_config_model() {
-    let server = start_server_with_config_env(
-        Some(r#"{"model":"base/default"}"#),
-        &[("OPENCODE_RUST_TEST_SEAMS", "1")],
-    );
+    let server = start_server_with_config_env(Some(r#"{"model":"base/default"}"#), &[("OPENCODE_RUST_TEST_SEAMS", "1")]);
 
     let seam = post_json(server.port, "/__rust_shim/generate_override", r#"{"mode":"encoding_failure"}"#);
     assert_eq!(seam.status, 204, "generate override seam body: {}", seam.body);
@@ -2081,7 +2081,11 @@ fn voice_override_seam_fake_service_bare_data() {
     assert_eq!(models.status, 200, "voice models body: {}", models.body);
     assert_contains(&models.body, "\"model\":\"fake-live\"", "override catalog model");
     assert_contains(&models.body, "\"default\":\"fake-live\"", "override catalog default");
-    assert!(!models.body.contains("\"location\""), "override models bare data, no location: {}", models.body);
+    assert!(
+        !models.body.contains("\"location\""),
+        "override models bare data, no location: {}",
+        models.body
+    );
 
     let session = post_json(
         server.port,
@@ -2090,7 +2094,11 @@ fn voice_override_seam_fake_service_bare_data() {
     );
     assert_eq!(session.status, 200, "voice session body: {}", session.body);
     assert_contains(&session.body, "\"sdp\":\"answer:fake-live:v=0\"", "override session sdp");
-    assert!(!session.body.contains("\"location\""), "override session bare data: {}", session.body);
+    assert!(
+        !session.body.contains("\"location\""),
+        "override session bare data: {}",
+        session.body
+    );
 
     let unavailable = post_json(
         server.port,
@@ -2130,16 +2138,31 @@ fn session_diff_execution_seam_records_turn() {
     );
     assert_eq!(seam.status, 204, "session-diff seam body: {}", seam.body);
 
-    let diff = http_request(server.port, "GET", &format!("/api/session/{session_id}/diff?from={user_id}&context=3"), None);
+    let diff = http_request(
+        server.port,
+        "GET",
+        &format!("/api/session/{session_id}/diff?from={user_id}&context=3"),
+        None,
+    );
     assert_eq!(diff.status, 200, "diff from user body: {}", diff.body);
     assert_contains(&diff.body, "\"data\":[]", "diff from user empty");
 
-    let bad_from = http_request(server.port, "GET", &format!("/api/session/{session_id}/diff?from={assistant_id}"), None);
+    let bad_from = http_request(
+        server.port,
+        "GET",
+        &format!("/api/session/{session_id}/diff?from={assistant_id}"),
+        None,
+    );
     assert_eq!(bad_from.status, 400, "diff from assistant body: {}", bad_from.body);
     assert_contains(&bad_from.body, "\"_tag\":\"InvalidRequestError\"", "diff assistant tag");
     assert_contains(&bad_from.body, "\"field\":\"from\"", "diff assistant field");
 
-    let missing_from = http_request(server.port, "GET", &format!("/api/session/{session_id}/diff?from=msg_missing_1"), None);
+    let missing_from = http_request(
+        server.port,
+        "GET",
+        &format!("/api/session/{session_id}/diff?from=msg_missing_1"),
+        None,
+    );
     assert_eq!(missing_from.status, 404, "diff missing from body: {}", missing_from.body);
     assert_contains(&missing_from.body, "MessageNotFoundError", "diff missing tag");
 
@@ -2154,7 +2177,11 @@ fn session_diff_execution_seam_records_turn() {
     assert_eq!(unknown_seam.status, 404, "seam unknown session body: {}", unknown_seam.body);
     assert_contains(&unknown_seam.body, "SessionNotFoundError", "seam unknown session tag");
 
-    let malformed = post_json(server.port, "/__rust_shim/session_diff_execution", r#"{"sessionID":"","user":{"id":""}}"#);
+    let malformed = post_json(
+        server.port,
+        "/__rust_shim/session_diff_execution",
+        r#"{"sessionID":"","user":{"id":""}}"#,
+    );
     assert_eq!(malformed.status, 400, "seam malformed body: {}", malformed.body);
     assert_contains(&malformed.body, "InvalidRequestError", "seam malformed tag");
 }
@@ -2244,7 +2271,10 @@ fn stored_state_seam_reports_blob_and_stored_files() {
         if seam_body.contains(png_hash) && seam_body.contains("shot.png") {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "stored_state never reported blob+files: {seam_body}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stored_state never reported blob+files: {seam_body}"
+        );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert_contains(&seam_body, &format!(r#""hash":"{png_hash}""#), "stored blob hash");
@@ -2268,7 +2298,11 @@ fn stored_state_seam_reports_blob_and_stored_files() {
 fn session_instance_override_seam_permission_execution_command() {
     let server = start_server_with_env(&[("OPENCODE_RUST_TEST_SEAMS", "1")]);
 
-    let created = post_json(server.port, "/api/session", r#"{"id":"ses_instance_first","title":"instance_first"}"#);
+    let created = post_json(
+        server.port,
+        "/api/session",
+        r#"{"id":"ses_instance_first","title":"instance_first"}"#,
+    );
     assert_eq!(created.status, 200, "create with id body: {}", created.body);
     assert_contains(&created.body, "\"id\":\"ses_instance_first\"", "explicit session id honored");
     let other = post_json(server.port, "/api/session", r#"{"id":"ses_instance_second"}"#);
@@ -2287,9 +2321,18 @@ fn session_instance_override_seam_permission_execution_command() {
         r#"{"data":[{"action":"instance-test","id":"per_instance_1","message":"instance_first","resources":["instance_first"],"sessionID":"ses_instance_first"}]}"#,
         "permission exact-shape list",
     );
-    let foreign = http_request(server.port, "GET", "/api/session/ses_instance_second/permission/per_instance_1", None);
+    let foreign = http_request(
+        server.port,
+        "GET",
+        "/api/session/ses_instance_second/permission/per_instance_1",
+        None,
+    );
     assert_eq!(foreign.status, 404, "foreign permission body: {}", foreign.body);
-    let reply = post_json(server.port, "/api/session/ses_instance_first/permission/per_instance_1/reply", r#"{"decision":"once"}"#);
+    let reply = post_json(
+        server.port,
+        "/api/session/ses_instance_first/permission/per_instance_1/reply",
+        r#"{"decision":"once"}"#,
+    );
     assert_eq!(reply.status, 204, "permission reply body: {}", reply.body);
     let drained = http_request(server.port, "GET", "/api/session/ses_instance_first/permission", None);
     assert_contains(&drained.body, "\"data\":[]", "permission drained after reply");
@@ -2409,7 +2452,10 @@ fn handler_policy_seam_error_shapes() {
     assert!(reference.starts_with("err_"), "decode ref prefix: {reference}");
     let hex = &reference["err_".len()..];
     assert_eq!(hex.len(), 8, "decode ref hex length: {reference}");
-    assert!(hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "decode ref lowercase hex: {reference}");
+    assert!(
+        hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "decode ref lowercase hex: {reference}"
+    );
     assert_eq!(
         decode.body.matches(&format!("\"ref\":\"{reference}\"")).count(),
         2,
@@ -2417,7 +2463,11 @@ fn handler_policy_seam_error_shapes() {
         decode.body
     );
 
-    let malformed = post_json(server.port, "/__rust_shim/handler_policy", r#"{"mode":"message_decode","sessionID":"ses_1"}"#);
+    let malformed = post_json(
+        server.port,
+        "/__rust_shim/handler_policy",
+        r#"{"mode":"message_decode","sessionID":"ses_1"}"#,
+    );
     assert_eq!(malformed.status, 400, "malformed seam body: {}", malformed.body);
 }
 
@@ -2435,12 +2485,18 @@ fn request_tracing_seam_verify_cases() {
     );
     assert_eq!(continued.status, 200, "continued body: {}", continued.body);
     assert_contains(&continued.body, "\"continued\":true", "valid header continues");
-    assert_contains(&continued.body, "\"expectedTraceId\":\"11111111111111111111111111111111\"", "expected trace id");
-    assert_contains(&continued.body, "\"expectedParentSpanId\":\"2222222222222222\"", "expected parent span id");
-
-    let fresh = call(
-        r#"{"mode":"verify","traceparent":null,"spanTraceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","spanParentSpanId":null}"#,
+    assert_contains(
+        &continued.body,
+        "\"expectedTraceId\":\"11111111111111111111111111111111\"",
+        "expected trace id",
     );
+    assert_contains(
+        &continued.body,
+        "\"expectedParentSpanId\":\"2222222222222222\"",
+        "expected parent span id",
+    );
+
+    let fresh = call(r#"{"mode":"verify","traceparent":null,"spanTraceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","spanParentSpanId":null}"#);
     assert_contains(&fresh.body, "\"continued\":false", "absent header is fresh");
     assert_contains(&fresh.body, "\"expectedTraceId\":null", "fresh expected nulls");
 
@@ -3201,10 +3257,7 @@ fn video_restart_resumes_job_saves_output_and_notifies_session() {
     std::fs::create_dir_all(&cache_home).expect("cache dir");
     let db_path = root.join("opencode.db");
     let output_file = output_dir.join("restored.mp4");
-    let envs = [
-        ("OPENROUTER_BASE_URL", mock.base_url.as_str()),
-        ("OPENROUTER_API_KEY", "test-key"),
-    ];
+    let envs = [("OPENROUTER_BASE_URL", mock.base_url.as_str()), ("OPENROUTER_API_KEY", "test-key")];
 
     let first_port = free_port();
     let mut first = spawn_restart_video_server(&db_path, &project, &cache_home, first_port, &envs);
@@ -3734,7 +3787,7 @@ fn voice_entry_provider(body: &str, model: &str) -> String {
 /// unconnected), always listed; `available`/`default` derive from
 /// provider connections. Spawned key-stripped via `start_server`: no
 /// provider connection exists, so every keyless voice is unavailable and
-/// `default` is omitted. The bundled v2.5.1 snapshot has 9 keyless entries
+/// `default` is omitted. The bundled models.dev snapshot has 9 keyless entries
 /// (openai-live `gpt-live-1.1`; openai-realtime 2.1/2.1-mini/1.5; xai;
 /// four Gemini live models).
 #[test]
@@ -3745,7 +3798,13 @@ fn voice_models_exact_catalog_shape() {
     let expected = [
         ("gpt-live-1.1", "GPT-Live 1.1", "openai-live", "openai", "webrtc"),
         ("gpt-realtime-2.1", "GPT-Realtime-2.1", "openai-realtime", "openai", "webrtc"),
-        ("gpt-realtime-2.1-mini", "GPT-Realtime-2.1 Mini", "openai-realtime", "openai", "webrtc"),
+        (
+            "gpt-realtime-2.1-mini",
+            "GPT-Realtime-2.1 Mini",
+            "openai-realtime",
+            "openai",
+            "webrtc",
+        ),
         ("gpt-realtime-1.5", "GPT-Realtime-1.5", "openai-realtime", "openai", "webrtc"),
         ("grok-voice-3.0", "Grok Voice 3.0", "xai-realtime", "xai", "websocket"),
         ("gemini-4-live", "Gemini 4 Live", "gemini-live", "google", "websocket"),
@@ -3828,7 +3887,11 @@ fn voice_models_availability_from_credentials() {
         );
         assert_eq!(voice_entry_provider(&resp.body, model), "openai", "openai env provider {model}");
     }
-    assert!(!voice_entry_available(&resp.body, "grok-voice-3.0"), "openai env: grok unavailable: {}", resp.body);
+    assert!(
+        !voice_entry_available(&resp.body, "grok-voice-3.0"),
+        "openai env: grok unavailable: {}",
+        resp.body
+    );
     assert!(
         !voice_entry_available(&resp.body, "gemini-4-live"),
         "openai env: gemini unavailable: {}",
@@ -3841,8 +3904,16 @@ fn voice_models_availability_from_credentials() {
     let server = start_server_with_env(&[("XAI_API_KEY", "test-xai-key")]);
     let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
     assert_eq!(resp.status, 200, "xai-env models body: {}", resp.body);
-    assert!(!voice_entry_available(&resp.body, "gpt-live-1.1"), "xai env: gpt-live-1.1 unavailable: {}", resp.body);
-    assert!(voice_entry_available(&resp.body, "grok-voice-3.0"), "xai env: grok available: {}", resp.body);
+    assert!(
+        !voice_entry_available(&resp.body, "gpt-live-1.1"),
+        "xai env: gpt-live-1.1 unavailable: {}",
+        resp.body
+    );
+    assert!(
+        voice_entry_available(&resp.body, "grok-voice-3.0"),
+        "xai env: grok available: {}",
+        resp.body
+    );
     assert_contains(&resp.body, "\"default\":\"grok-voice-3.0\"", "xai env default");
 
     // Google env key (GEMINI_API_KEY spelling): all four Gemini live
@@ -3862,7 +3933,11 @@ fn voice_models_availability_from_credentials() {
             resp.body
         );
     }
-    assert!(!voice_entry_available(&resp.body, "gpt-live-1.1"), "google env: gpt-live-1.1 unavailable: {}", resp.body);
+    assert!(
+        !voice_entry_available(&resp.body, "gpt-live-1.1"),
+        "google env: gpt-live-1.1 unavailable: {}",
+        resp.body
+    );
     assert_contains(&resp.body, "\"default\":\"gemini-4-live\"", "google env default");
 
     // Hosted OpenCode connection only: openai-live falls back to
@@ -3872,13 +3947,20 @@ fn voice_models_availability_from_credentials() {
     let server = start_server_with_env(&[("OPENCODE_API_KEY", "test-opencode-key")]);
     let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
     assert_eq!(resp.status, 200, "hosted-env models body: {}", resp.body);
-    assert!(voice_entry_available(&resp.body, "gpt-live-1.1"), "hosted env: gpt-live-1.1 available: {}", resp.body);
-    assert!(voice_entry_available(&resp.body, "gpt-live-1"), "hosted env: gpt-live-1 available: {}", resp.body);
+    assert!(
+        voice_entry_available(&resp.body, "gpt-live-1.1"),
+        "hosted env: gpt-live-1.1 available: {}",
+        resp.body
+    );
+    assert!(
+        voice_entry_available(&resp.body, "gpt-live-1"),
+        "hosted env: gpt-live-1 available: {}",
+        resp.body
+    );
     assert_eq!(voice_entry_provider(&resp.body, "gpt-live-1"), "opencode");
     assert_eq!(voice_entry_provider(&resp.body, "gpt-live-1.1"), "opencode");
     assert!(
-        resp.body.find("\"model\":\"gpt-live-1.1\"").unwrap_or(usize::MAX)
-            < resp.body.find("\"model\":\"gpt-live-1\"").unwrap_or(0),
+        resp.body.find("\"model\":\"gpt-live-1.1\"").unwrap_or(usize::MAX) < resp.body.find("\"model\":\"gpt-live-1\"").unwrap_or(0),
         "hosted env: newest GPT-Live listed first: {}",
         resp.body
     );
@@ -3899,7 +3981,11 @@ fn voice_models_availability_from_credentials() {
     assert_eq!(seeded.status, 200, "seed xai credential body: {}", seeded.body);
     let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
     assert_eq!(resp.status, 200, "stored-xai models body: {}", resp.body);
-    assert!(voice_entry_available(&resp.body, "grok-voice-3.0"), "stored xai: grok available: {}", resp.body);
+    assert!(
+        voice_entry_available(&resp.body, "grok-voice-3.0"),
+        "stored xai: grok available: {}",
+        resp.body
+    );
     assert_contains(&resp.body, "\"default\":\"grok-voice-3.0\"", "stored xai default");
     assert!(!resp.body.contains("stored-xai-key"), "stored key leaked in catalog: {}", resp.body);
 }
@@ -4530,14 +4616,19 @@ fn generate_speech_and_transcription_validation_and_unknown_models() {
     );
     assert_eq!(
         invalid_transcription.status, 400,
-        "invalid audio base64 body: {}", invalid_transcription.body
+        "invalid audio base64 body: {}",
+        invalid_transcription.body
     );
     assert_contains(
         &invalid_transcription.body,
         "\"_tag\":\"InvalidRequestError\"",
         "invalid audio base64 tag",
     );
-    assert_contains(&invalid_transcription.body, "\"field\":\"audio.data\"", "invalid audio base64 field");
+    assert_contains(
+        &invalid_transcription.body,
+        "\"field\":\"audio.data\"",
+        "invalid audio base64 field",
+    );
 
     for (path, body, capability) in [
         (
@@ -4590,7 +4681,11 @@ fn generate_transcription_provider_payload_and_result() {
     assert_contains(&plain.body, "\"text\":\"audio/wav whisper-test\"", "transcription text");
     assert_contains(&plain.body, "\"language\":\"en\"", "transcription language lowercased");
     assert_contains(&plain.body, "\"duration\":1.5", "transcription duration");
-    assert!(!plain.body.contains("\"segments\""), "plain response omits segments: {}", plain.body);
+    assert!(
+        !plain.body.contains("\"segments\""),
+        "plain response omits segments: {}",
+        plain.body
+    );
     assert!(!plain.body.contains("\"words\""), "plain response omits words: {}", plain.body);
 
     let timed = post_json(
@@ -4616,12 +4711,19 @@ fn generate_transcription_provider_payload_and_result() {
     assert_contains(first, "Content-Type: audio/wav", "audio file part mime");
     assert_contains(first, "\r\n\r\nRIFF\r\n", "audio bytes decoded from base64");
     assert_contains(first, "name=\"model\"\r\n\r\nwhisper-test\r\n", "model form field");
-    assert!(!first.contains("response_format"), "plain request has no timestamp response_format: {first}");
+    assert!(
+        !first.contains("response_format"),
+        "plain request has no timestamp response_format: {first}"
+    );
 
     let second = &requests[1];
     assert_contains(second, "name=\"language\"\r\n\r\nen\r\n", "language form field");
     assert_contains(second, "name=\"prompt\"\r\n\r\nOpenCode\r\n", "prompt form field");
-    assert_contains(second, "name=\"response_format\"\r\n\r\nverbose_json\r\n", "verbose response format");
+    assert_contains(
+        second,
+        "name=\"response_format\"\r\n\r\nverbose_json\r\n",
+        "verbose response format",
+    );
     assert_contains(
         second,
         "name=\"timestamp_granularities[]\"\r\n\r\nword\r\n",
@@ -4669,22 +4771,15 @@ fn generate_speech_provider_payload_and_audio_response() {
 
 // ================= v2.6 session asset index =================
 
-const ASSET_PNG_B64: &str =
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const ASSET_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 const ASSET_GIF_B64: &str = "R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==";
 const ASSET_PNG_SHA: &str = "sha256:431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460";
 const ASSET_GIF_SHA: &str = "sha256:b1442e85b03bdcaf66dc58c7abb98745dd2687d86350be9a298a1d9382ac849b";
 
-fn import_asset_session(
-    port: u16,
-    session_id: &str,
-    directory: &std::path::Path,
-    messages: serde_json::Value,
-) -> serde_json::Value {
+fn import_asset_session(port: u16, session_id: &str, directory: &std::path::Path, messages: serde_json::Value) -> serde_json::Value {
     let template = post_json(port, "/api/session", "{}");
     assert_eq!(template.status, 200, "create import template body: {}", template.body);
-    let template_json: serde_json::Value =
-        serde_json::from_str(&template.body).expect("template session JSON");
+    let template_json: serde_json::Value = serde_json::from_str(&template.body).expect("template session JSON");
     let mut info = template_json["data"].clone();
     info["id"] = serde_json::json!(session_id);
     if let Some(obj) = info.as_object_mut() {
@@ -4702,9 +4797,7 @@ fn import_asset_session(
 }
 
 fn imported_json_data(body: &str) -> serde_json::Value {
-    serde_json::from_str::<serde_json::Value>(body)
-        .unwrap_or_else(|_| panic!("invalid JSON body: {body}"))["data"]
-        .clone()
+    serde_json::from_str::<serde_json::Value>(body).unwrap_or_else(|_| panic!("invalid JSON body: {body}"))["data"].clone()
 }
 
 fn asset_list(port: u16, session_id: &str, query: &str) -> (u16, serde_json::Value) {
@@ -4714,9 +4807,8 @@ fn asset_list(port: u16, session_id: &str, query: &str) -> (u16, serde_json::Val
         format!("/api/experimental/session/{session_id}/asset?{query}")
     };
     let response = http_request(port, "GET", &path, None);
-    let parsed = serde_json::from_str::<serde_json::Value>(&response.body).unwrap_or_else(|_| {
-        panic!("asset route returned non-JSON status {} body: {}", response.status, response.body)
-    });
+    let parsed = serde_json::from_str::<serde_json::Value>(&response.body)
+        .unwrap_or_else(|_| panic!("asset route returned non-JSON status {} body: {}", response.status, response.body));
     (response.status, parsed)
 }
 
@@ -4746,9 +4838,7 @@ fn file_url(path: &std::path::Path) -> String {
 /// filters, distinct counts, keyset cursors, and staged-revert visibility.
 #[test]
 fn session_asset_index_filters_cursors_and_staged_revert() {
-    let server = start_server_with_config(Some(
-        r#"{"experimental":{"session_asset":true,"media_blob":true}}"#,
-    ));
+    let server = start_server_with_config(Some(r#"{"experimental":{"session_asset":true,"media_blob":true}}"#));
     let project = server.directory.clone();
     std::fs::create_dir_all(project.join("out")).expect("mkdir out");
     std::fs::create_dir_all(project.join("generated")).expect("mkdir generated");
@@ -4890,7 +4980,10 @@ fn session_asset_index_filters_cursors_and_staged_revert() {
     assert_eq!(reply_video["name"], serde_json::json!("clip.mp4"));
     assert_eq!(reply_video["bytes"], serde_json::json!(5));
     assert_eq!(reply_video["time"]["created"], serde_json::json!(110));
-    assert_eq!(asset_by_id(&all, "msg_c:generated:0")["key"], serde_json::json!(format!("file:local:{}", generated.display())));
+    assert_eq!(
+        asset_by_id(&all, "msg_c:generated:0")["key"],
+        serde_json::json!(format!("file:local:{}", generated.display()))
+    );
     assert_eq!(asset_by_id(&all, "msg_e:file:0")["key"], serde_json::json!(ASSET_GIF_SHA));
 
     let (_, again) = asset_list(server.port, &session_id, "");
@@ -4913,31 +5006,21 @@ fn session_asset_index_filters_cursors_and_staged_revert() {
     let (_, videos) = asset_list(server.port, &session_id, "type=video");
     assert_eq!(asset_ids(&videos), vec!["msg_a:file:2", "msg_b:text:0:0"]);
     let (_, replies) = asset_list(server.port, &session_id, "source=reply&messageID=msg_b");
-    assert_eq!(
-        asset_ids(&replies),
-        vec!["msg_b:text:0:0", "msg_b:text:0:1", "msg_b:text:2:0"]
-    );
+    assert_eq!(asset_ids(&replies), vec!["msg_b:text:0:0", "msg_b:text:0:1", "msg_b:text:2:0"]);
     let (_, first) = asset_list(server.port, &session_id, "limit=3");
     assert_eq!(asset_ids(&first), ids[..3].to_vec());
     let next = first["cursor"]["next"].as_str().expect("first page next cursor").to_string();
     let (_, second) = asset_list(server.port, &session_id, &format!("limit=3&cursor={next}"));
     assert_eq!(asset_ids(&second), ids[3..6].to_vec());
     assert_eq!(
-        [&first, &second]
-            .into_iter()
-            .flat_map(asset_ids)
-            .collect::<Vec<_>>(),
+        [&first, &second].into_iter().flat_map(asset_ids).collect::<Vec<_>>(),
         ids[..6].to_vec(),
         "pages concatenate in order"
     );
     assert!(second["cursor"].get("next").is_some(), "second page has next: {second}");
     let (_, newest) = asset_list(server.port, &session_id, "order=desc&limit=5");
     let newest_next = newest["cursor"]["next"].as_str().expect("desc next cursor").to_string();
-    let (_, older) = asset_list(
-        server.port,
-        &session_id,
-        &format!("order=desc&limit=5&cursor={newest_next}"),
-    );
+    let (_, older) = asset_list(server.port, &session_id, &format!("order=desc&limit=5&cursor={newest_next}"));
     let mut paged = asset_ids(&newest);
     paged.extend(asset_ids(&older));
     let mut reversed = ids.clone();
@@ -4945,7 +5028,10 @@ fn session_asset_index_filters_cursors_and_staged_revert() {
     assert_eq!(paged, reversed, "descending pages cover all reversed");
     assert!(older["cursor"].get("next").is_none(), "last desc page has no next: {older}");
     let (_, visual) = asset_list(server.port, &session_id, "type=image&type=video&distinct=true&counts=true");
-    assert!(asset_ids(&visual).iter().all(|id| !id.contains("extra.wav")), "visual filter excludes audio");
+    assert!(
+        asset_ids(&visual).iter().all(|id| !id.contains("extra.wav")),
+        "visual filter excludes audio"
+    );
     assert_eq!(
         visual["counts"],
         serde_json::json!({"image": 4, "video": 2, "audio": 1, "document": 0}),
@@ -5018,10 +5104,7 @@ fn session_asset_events_on_revert_commit_and_move() {
     assert_eq!(status, 200, "before list: {before}");
     assert_eq!(asset_ids(&before), vec!["msg_a:file:0", "msg_c:file:0"]);
 
-    let mut stream = connect_sse(
-        server.port,
-        "/api/event?types=session.asset.added&types=session.asset.removed",
-    );
+    let mut stream = connect_sse(server.port, "/api/event?types=session.asset.added&types=session.asset.removed");
     assert_eq!(stream.status, 200, "asset event stream status");
     let seed = stream.read_frame(Duration::from_secs(3));
     assert_contains(&seed, "\"type\":\"server.connected\"", "asset stream seed");
@@ -5091,7 +5174,11 @@ fn session_asset_flag_off_503_and_query_validation() {
     ] {
         let (status, body) = asset_list(on.port, "ses_00000000000000000000000000", query);
         assert_eq!(status, 400, "invalid query {query} status: {body}");
-        assert_eq!(body["_tag"], serde_json::json!("InvalidRequestError"), "invalid query {query}: {body}");
+        assert_eq!(
+            body["_tag"],
+            serde_json::json!("InvalidRequestError"),
+            "invalid query {query}: {body}"
+        );
     }
 }
 
@@ -5225,15 +5312,41 @@ fn session_asset_edges_attachments_mentions_and_documents() {
     assert_eq!(
         summary,
         vec![
-            ("msg_a:attachment:0".into(), "user".into(), "video".into(), Some(clip.display().to_string())),
-            ("msg_b:generated:0".into(), "generated".into(), "image".into(), Some(legacy.display().to_string())),
-            ("msg_c:tool:call_r1:0".into(), "tool".into(), "image".into(), Some(shot.display().to_string())),
-            ("msg_f:attachment:1".into(), "user".into(), "video".into(), Some(take.display().to_string())),
+            (
+                "msg_a:attachment:0".into(),
+                "user".into(),
+                "video".into(),
+                Some(clip.display().to_string())
+            ),
+            (
+                "msg_b:generated:0".into(),
+                "generated".into(),
+                "image".into(),
+                Some(legacy.display().to_string())
+            ),
+            (
+                "msg_c:tool:call_r1:0".into(),
+                "tool".into(),
+                "image".into(),
+                Some(shot.display().to_string())
+            ),
+            (
+                "msg_f:attachment:1".into(),
+                "user".into(),
+                "video".into(),
+                Some(take.display().to_string())
+            ),
         ],
         "edge assets: {edge_list}"
     );
-    assert_eq!(asset_by_id(&edge_list, "msg_c:tool:call_r1:0")["key"], serde_json::json!(format!("file:local:{}", shot.display())));
-    assert_eq!(asset_by_id(&edge_list, "msg_c:tool:call_r1:0")["environmentID"], serde_json::json!("local"));
+    assert_eq!(
+        asset_by_id(&edge_list, "msg_c:tool:call_r1:0")["key"],
+        serde_json::json!(format!("file:local:{}", shot.display()))
+    );
+    assert_eq!(
+        asset_by_id(&edge_list, "msg_c:tool:call_r1:0")["environmentID"],
+        serde_json::json!("local")
+    );
 
     // Documents: user attachments/read reads/write writes/reply mentions and
     // plain RTF reads, while text files stay out.
@@ -5329,19 +5442,47 @@ fn session_asset_edges_attachments_mentions_and_documents() {
         doc_rows,
         vec![
             ("msg_da:file:0".into(), "user".into(), "document".into(), "application/pdf".into()),
-            ("msg_da:file:2".into(), "user".into(), "document".into(), "application/vnd.oasis.opendocument.text".into()),
+            (
+                "msg_da:file:2".into(),
+                "user".into(),
+                "document".into(),
+                "application/vnd.oasis.opendocument.text".into()
+            ),
             ("msg_da:file:3".into(), "user".into(), "image".into(), "image/png".into()),
             ("msg_da:attachment:0".into(), "user".into(), "document".into(), docx.into()),
-            ("msg_da:attachment:1".into(), "user".into(), "document".into(), "application/rtf".into()),
+            (
+                "msg_da:attachment:1".into(),
+                "user".into(),
+                "document".into(),
+                "application/rtf".into()
+            ),
             ("msg_da:attachment:2".into(), "user".into(), "image".into(), "image/svg+xml".into()),
-            ("msg_db:tool:call_pdf:1".into(), "tool".into(), "document".into(), "application/pdf".into()),
+            (
+                "msg_db:tool:call_pdf:1".into(),
+                "tool".into(),
+                "document".into(),
+                "application/pdf".into()
+            ),
             ("msg_db:written:call_doc".into(), "written".into(), "document".into(), docx.into()),
-            ("msg_db:text:0:0".into(), "reply".into(), "document".into(), "application/vnd.openxmlformats-officedocument.presentationml.presentation".into()),
-            ("msg_dc:read:call_rtf".into(), "tool".into(), "document".into(), "application/rtf".into()),
+            (
+                "msg_db:text:0:0".into(),
+                "reply".into(),
+                "document".into(),
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation".into()
+            ),
+            (
+                "msg_dc:read:call_rtf".into(),
+                "tool".into(),
+                "document".into(),
+                "application/rtf".into()
+            ),
         ],
         "documents rows: {all_docs}"
     );
-    assert_eq!(asset_by_id(&all_docs, "msg_db:tool:call_pdf:1")["name"], serde_json::json!("paper.pdf"));
+    assert_eq!(
+        asset_by_id(&all_docs, "msg_db:tool:call_pdf:1")["name"],
+        serde_json::json!("paper.pdf")
+    );
     let rtf = asset_by_id(&all_docs, "msg_dc:read:call_rtf");
     assert_eq!(rtf["callID"], serde_json::json!("call_rtf"));
     assert_eq!(rtf["name"], serde_json::json!("letter.rtf"));

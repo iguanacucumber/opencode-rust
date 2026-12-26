@@ -93,8 +93,8 @@ fn start_server_with_files(config: &Value, files: &[(&str, &str)]) -> Server {
 impl Server {
     fn wait_until_ready(&mut self) {
         // > server CODE_ACTION_TIMEOUT_MS (30s): a cold `bun` spawn on the
-    // 2-core CI runner must not outlive the test-side deadline.
-    let deadline = Instant::now() + Duration::from_secs(45);
+        // 2-core CI runner must not outlive the test-side deadline.
+        let deadline = Instant::now() + Duration::from_secs(45);
         loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => panic!("opencode-rust exited early: {status}"),
@@ -264,10 +264,7 @@ fn wait_for_tool_part(port: u16, session_id: &str, name: &str, status: &str, con
     loop {
         let current = messages(port, session_id);
         let parts = tool_parts(&current);
-        if let Some(part) = parts
-            .iter()
-            .find(|part| part["name"] == name && part["state"]["status"] == status)
-        {
+        if let Some(part) = parts.iter().find(|part| part["name"] == name && part["state"]["status"] == status) {
             return part.clone();
         }
         assert!(Instant::now() < deadline, "timed out waiting for {context}; messages: {current}");
@@ -428,11 +425,7 @@ fn start_dynamic_provider() -> DynamicProvider {
             sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(body);
             let parts = {
                 let mut queue = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if queue.is_empty() {
-                    None
-                } else {
-                    Some(queue.remove(0))
-                }
+                if queue.is_empty() { None } else { Some(queue.remove(0)) }
             }
             .unwrap_or_else(|| pm_stop_chunks("fallback"));
             let _ = stream.write_all(
@@ -513,7 +506,11 @@ impl MockMcp {
     }
 
     fn requests(&self) -> Vec<Value> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).requests.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .requests
+            .clone()
     }
 
     fn wait_stream(&self, count: usize, timeout: Duration) -> Vec<u64> {
@@ -549,10 +546,7 @@ impl MockMcp {
             panic!("no mock MCP event stream {id}");
         };
         if let Some(obj) = params.as_object_mut() {
-            obj.insert(
-                "_meta".to_string(),
-                json!({"io.modelcontextprotocol/subscriptionId": id}),
-            );
+            obj.insert("_meta".to_string(), json!({"io.modelcontextprotocol/subscriptionId": id}));
         }
         let frame = json!({"jsonrpc": "2.0", "method": method, "params": params});
         let data = format!("data: {frame}\n\n");
@@ -649,7 +643,10 @@ fn handle_mcp_connection(mut stream: TcpStream, state: Arc<Mutex<MockMcpState>>)
     }
     if method == "initialize" {
         // Modern server rejects legacy initialize; client falls back to discover.
-        write_mcp_json(&mut stream, &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found: initialize"}}));
+        write_mcp_json(
+            &mut stream,
+            &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found: initialize"}}),
+        );
         return;
     }
     if method == "server/discover" {
@@ -792,7 +789,10 @@ fn session_tools_list_events_and_watch_prompt_action() {
     loop {
         let current = messages(server.port, &session_id);
         let parts = tool_parts(&current);
-        if parts.iter().any(|part| part["name"] == "opencode_list_mcp_events" && part["state"]["status"] == "completed") {
+        if parts
+            .iter()
+            .any(|part| part["name"] == "opencode_list_mcp_events" && part["state"]["status"] == "completed")
+        {
             let body = current.to_string();
             assert!(body.contains("job.finished"), "list result includes job.finished: {current}");
             assert!(body.contains("job.failed"), "list result includes job.failed: {current}");
@@ -817,7 +817,10 @@ fn session_tools_list_events_and_watch_prompt_action() {
     let automation_id = loop {
         let current = messages(server.port, &session_id);
         let parts = tool_parts(&current);
-        if let Some(part) = parts.iter().find(|part| part["name"] == "automation_create" && part["state"]["status"] == "completed") {
+        if let Some(part) = parts
+            .iter()
+            .find(|part| part["name"] == "automation_create" && part["state"]["status"] == "completed")
+        {
             let text = part.pointer("/state/content/0/text").and_then(Value::as_str).unwrap_or("");
             let created: Value = serde_json::from_str(text).expect("automation create tool JSON");
             let id = created["id"].as_str().expect("automation id").to_string();
@@ -884,11 +887,7 @@ fn session_tools_list_events_and_watch_prompt_action() {
     let transcript = messages(server.port, &session_id);
     let synthetic = transcript["data"]
         .as_array()
-        .and_then(|items| {
-            items
-                .iter()
-                .find(|message| message["id"] == format!("msg_{automation_id}_1"))
-        })
+        .and_then(|items| items.iter().find(|message| message["id"] == format!("msg_{automation_id}_1")))
         .unwrap_or_else(|| panic!("event synthetic message missing: {transcript}"));
     assert_eq!(synthetic["type"], "synthetic", "handoff message type: {synthetic}");
     assert_eq!(
@@ -929,7 +928,10 @@ fn session_tools_list_events_and_watch_prompt_action() {
     loop {
         let current = messages(server.port, &session_id);
         let parts = tool_parts(&current);
-        if parts.iter().any(|part| part["name"] == "automation_create" && part["state"]["status"] == "error") {
+        if parts
+            .iter()
+            .any(|part| part["name"] == "automation_create" && part["state"]["status"] == "error")
+        {
             let body = current.to_string();
             assert!(body.contains("inputSchema"), "invalid args error mentions inputSchema: {current}");
             break;
@@ -940,7 +942,11 @@ fn session_tools_list_events_and_watch_prompt_action() {
     let (status, list_body) = http_request(server.port, "GET", "/api/experimental/automation", None);
     assert_eq!(status, 200, "automation list body: {list_body}");
     let list: Value = serde_json::from_str(&list_body).expect("automation list json");
-    assert_eq!(list["data"].as_array().map(Vec::len), Some(1), "only valid watch stored: {list_body}");
+    assert_eq!(
+        list["data"].as_array().map(Vec::len),
+        Some(1),
+        "only valid watch stored: {list_body}"
+    );
     // Internal cursor/seen state is not exposed on automation_info.
     assert!(!list_body.contains("_eventPosition"), "event position stays internal: {list_body}");
 }
@@ -976,7 +982,10 @@ return { state: event.id, send: { prompt: input.state.first + " rejected", to: {
     let automation_id = loop {
         let current = messages(server.port, &session_id);
         let parts = tool_parts(&current);
-        if let Some(part) = parts.iter().find(|part| part["name"] == "automation_create" && part["state"]["status"] == "completed") {
+        if let Some(part) = parts
+            .iter()
+            .find(|part| part["name"] == "automation_create" && part["state"]["status"] == "completed")
+        {
             let text = part.pointer("/state/content/0/text").and_then(Value::as_str).unwrap_or("");
             let created: Value = serde_json::from_str(text).expect("automation create tool JSON");
             break created["id"].as_str().expect("automation id").to_string();
@@ -1044,7 +1053,10 @@ fn event_watch_pause_resume_dedups_seen_ids_and_permission_deny() {
     let automation_id = loop {
         let current = messages(server.port, &session_id);
         let parts = tool_parts(&current);
-        if let Some(part) = parts.iter().find(|part| part["name"] == "automation_create" && part["state"]["status"] == "completed") {
+        if let Some(part) = parts
+            .iter()
+            .find(|part| part["name"] == "automation_create" && part["state"]["status"] == "completed")
+        {
             let text = part.pointer("/state/content/0/text").and_then(Value::as_str).unwrap_or("");
             let created: Value = serde_json::from_str(text).expect("automation create tool JSON");
             break created["id"].as_str().expect("automation id").to_string();
@@ -1054,18 +1066,23 @@ fn event_watch_pause_resume_dedups_seen_ids_and_permission_deny() {
     };
     let first_stream = mock.wait_stream(1, Duration::from_secs(10))[0];
     mock.event(first_stream, "one", "pending", Some("c1"));
-    wait_for_automation(
-        server.port,
-        &automation_id,
-        |row| row["runCount"] == 1,
-        "first event processed",
-    );
+    wait_for_automation(server.port, &automation_id, |row| row["runCount"] == 1, "first event processed");
 
-    let (status, body) = http_request(server.port, "POST", &format!("/api/experimental/automation/{automation_id}/pause"), Some(""));
+    let (status, body) = http_request(
+        server.port,
+        "POST",
+        &format!("/api/experimental/automation/{automation_id}/pause"),
+        Some(""),
+    );
     assert_eq!(status, 200, "pause body: {body}");
     assert!(body.contains("\"status\":\"paused\""), "paused status: {body}");
 
-    let (status, body) = http_request(server.port, "POST", &format!("/api/experimental/automation/{automation_id}/resume"), Some(""));
+    let (status, body) = http_request(
+        server.port,
+        "POST",
+        &format!("/api/experimental/automation/{automation_id}/resume"),
+        Some(""),
+    );
     assert_eq!(status, 200, "resume body: {body}");
     assert!(body.contains("\"status\":\"active\""), "resumed status: {body}");
     // Reconnect resumes from the saved cursor.
@@ -1075,12 +1092,7 @@ fn event_watch_pause_resume_dedups_seen_ids_and_permission_deny() {
     // Replay of seen id is skipped; newer event runs once.
     mock.event(second_stream, "one", "pending", Some("c1"));
     mock.event(second_stream, "two", "pending", Some("c2"));
-    wait_for_automation(
-        server.port,
-        &automation_id,
-        |row| row["runCount"] == 2,
-        "second event processed",
-    );
+    wait_for_automation(server.port, &automation_id, |row| row["runCount"] == 2, "second event processed");
     std::thread::sleep(Duration::from_millis(200));
     let row = wait_for_automation(server.port, &automation_id, |row| row["runCount"] == 2, "replay stayed deduped");
     assert_eq!(row["runCount"], 2, "replayed event id does not run again: {row}");
@@ -1097,7 +1109,10 @@ fn event_watch_pause_resume_dedups_seen_ids_and_permission_deny() {
     loop {
         let current = messages(server.port, &denied_session);
         let parts = tool_parts(&current);
-        if parts.iter().any(|part| part["name"] == "automation_create" && part["state"]["status"] == "error") {
+        if parts
+            .iter()
+            .any(|part| part["name"] == "automation_create" && part["state"]["status"] == "error")
+        {
             let body = current.to_string();
             assert!(body.contains("Permission denied"), "deny error: {current}");
             break;
@@ -1147,7 +1162,6 @@ fn event_watch_pause_resume_dedups_seen_ids_and_permission_deny() {
     );
 }
 
-
 #[test]
 fn event_code_send_permission_denial_pauses_without_committing_cursor() {
     let mock = MockMcp::start();
@@ -1181,7 +1195,10 @@ return { state: "should-not-commit", done: true, send: { prompt: "blocked", to: 
     let automation_id = loop {
         let current = messages(server.port, &session_id);
         let parts = tool_parts(&current);
-        if let Some(part) = parts.iter().find(|part| part["name"] == "automation_create" && part["state"]["status"] == "completed") {
+        if let Some(part) = parts
+            .iter()
+            .find(|part| part["name"] == "automation_create" && part["state"]["status"] == "completed")
+        {
             let text = part.pointer("/state/content/0/text").and_then(Value::as_str).unwrap_or("");
             let created: Value = serde_json::from_str(text).expect("automation create tool JSON");
             break created["id"].as_str().expect("automation id").to_string();
@@ -1198,12 +1215,7 @@ return { state: "should-not-commit", done: true, send: { prompt: "blocked", to: 
         "first event committed",
     );
     mock.event(stream_id, "t2", "reject", Some("c2"));
-    let rejected = wait_for_automation(
-        server.port,
-        &automation_id,
-        |row| row["status"] == "paused",
-        "rejected send pauses",
-    );
+    let rejected = wait_for_automation(server.port, &automation_id, |row| row["status"] == "paused", "rejected send pauses");
     assert_eq!(rejected["lastOutcome"], "failed", "reject outcome: {rejected}");
     assert_eq!(
         rejected["lastOutput"], "Cannot start subagent helper: Permission denied: subagent",
@@ -1213,7 +1225,12 @@ return { state: "should-not-commit", done: true, send: { prompt: "blocked", to: 
     assert_eq!(rejected["state"]["first"], "p1", "state not committed: {rejected}");
     assert_ne!(rejected["state"], "should-not-commit", "terminal state not committed: {rejected}");
 
-    let (status, body) = http_request(server.port, "POST", &format!("/api/experimental/automation/{automation_id}/resume"), Some(""));
+    let (status, body) = http_request(
+        server.port,
+        "POST",
+        &format!("/api/experimental/automation/{automation_id}/resume"),
+        Some(""),
+    );
     assert_eq!(status, 200, "resume body: {body}");
     let resumed_stream = mock.wait_stream(2, Duration::from_secs(10))[1];
     assert_eq!(
@@ -1222,7 +1239,6 @@ return { state: "should-not-commit", done: true, send: { prompt: "blocked", to: 
         "resume restarts from last committed cursor"
     );
 }
-
 
 #[test]
 fn tool_trigger_updates_switch_timer_event_and_reconcile() {
@@ -1235,13 +1251,15 @@ fn tool_trigger_updates_switch_timer_event_and_reconcile() {
         server.port,
         "POST",
         "/api/experimental/automation",
-        Some(&json!({
-            "sessionID": session_id,
-            "name": "switch",
-            "trigger": {"type": "every", "every": "1 hour"},
-            "action": {"type": "prompt", "prompt": "poll"}
-        })
-        .to_string()),
+        Some(
+            &json!({
+                "sessionID": session_id,
+                "name": "switch",
+                "trigger": {"type": "every", "every": "1 hour"},
+                "action": {"type": "prompt", "prompt": "poll"}
+            })
+            .to_string(),
+        ),
     );
     assert_eq!(status, 200, "timer automation create body: {body}");
     let created: Value = serde_json::from_str(&body).expect("automation create json");
@@ -1266,10 +1284,8 @@ fn tool_trigger_updates_switch_timer_event_and_reconcile() {
         .find(|part| part["name"] == "automation_update")
         .expect("automation_update tool part");
     assert_eq!(part["state"]["status"], "completed", "trigger switch tool result: {part}");
-    let updated: Value = serde_json::from_str(
-        part.pointer("/state/content/0/text").and_then(Value::as_str).unwrap_or(""),
-    )
-    .expect("automation update tool json");
+    let updated: Value = serde_json::from_str(part.pointer("/state/content/0/text").and_then(Value::as_str).unwrap_or(""))
+        .expect("automation update tool json");
     assert_eq!(updated["trigger"]["type"], "event", "tool result trigger: {updated}");
     assert!(updated.get("nextDueAt").is_none(), "event watch has no nextDueAt: {updated}");
 
@@ -1285,7 +1301,10 @@ fn tool_trigger_updates_switch_timer_event_and_reconcile() {
         |row| row["status"] == "active" && row["trigger"]["type"] == "event" && row.get("nextDueAt").is_none(),
         "timer switched to active event watch",
     );
-    assert!(!watch.to_string().contains("_eventPosition"), "watch position stays internal: {watch}");
+    assert!(
+        !watch.to_string().contains("_eventPosition"),
+        "watch position stays internal: {watch}"
+    );
 
     mock.event(stream_id, "e1", "pending", Some("c1"));
     let fired = wait_for_automation(
@@ -1315,12 +1334,13 @@ fn tool_trigger_updates_switch_timer_event_and_reconcile() {
         .rev()
         .find(|part| part["name"] == "automation_update")
         .expect("automation_update tool part");
-    let updated: Value = serde_json::from_str(
-        part.pointer("/state/content/0/text").and_then(Value::as_str).unwrap_or(""),
-    )
-    .expect("automation update tool json");
+    let updated: Value = serde_json::from_str(part.pointer("/state/content/0/text").and_then(Value::as_str).unwrap_or(""))
+        .expect("automation update tool json");
     assert_eq!(updated["trigger"]["type"], "every", "timer trigger stored: {updated}");
-    assert!(updated.get("nextDueAt").and_then(Value::as_i64).is_some(), "timer scheduled: {updated}");
+    assert!(
+        updated.get("nextDueAt").and_then(Value::as_i64).is_some(),
+        "timer scheduled: {updated}"
+    );
     let timer = wait_for_automation(
         server.port,
         &automation_id,
@@ -1362,9 +1382,9 @@ fn tool_trigger_updates_switch_timer_event_and_reconcile() {
         .expect("hijack automation_update tool part");
     assert_eq!(hijack["state"]["status"], "error", "hijack update rejected: {hijack}");
     assert!(
-        hijack.to_string().contains(&format!(
-            "Update this automation from its owning session ({session_id})"
-        )),
+        hijack
+            .to_string()
+            .contains(&format!("Update this automation from its owning session ({session_id})")),
         "hijack error message: {hijack}"
     );
     let after = wait_for_automation(
@@ -1415,13 +1435,15 @@ fn staged_revert_keeps_unconsumed_prompt_and_coalesces_manual_run() {
         server.port,
         "POST",
         "/api/experimental/automation",
-        Some(&json!({
-            "sessionID": session_id,
-            "name": "poll",
-            "trigger": {"type": "every", "every": "1 hour"},
-            "action": {"type": "prompt", "prompt": "poll"}
-        })
-        .to_string()),
+        Some(
+            &json!({
+                "sessionID": session_id,
+                "name": "poll",
+                "trigger": {"type": "every", "every": "1 hour"},
+                "action": {"type": "prompt", "prompt": "poll"}
+            })
+            .to_string(),
+        ),
     );
     assert_eq!(status, 200, "poll automation create body: {body}");
     let created: Value = serde_json::from_str(&body).expect("automation create json");
@@ -1472,10 +1494,7 @@ fn staged_revert_keeps_unconsumed_prompt_and_coalesces_manual_run() {
     // handoff is still unconsumed; run count stays one and the output is kept.
     run_once(1, "skipped");
     let transcript = messages(server.port, &session_id);
-    let occurrences = transcript
-        .to_string()
-        .matches(&format!("\"id\":\"{message_id}\""))
-        .count();
+    let occurrences = transcript.to_string().matches(&format!("\"id\":\"{message_id}\"")).count();
     assert_eq!(occurrences, 1, "no second prompt admitted: {transcript}");
     assert!(
         !transcript.to_string().contains(&format!("msg_{automation_id}_2")),
@@ -1562,7 +1581,10 @@ fn local_stdio_mcp_events_list_and_stream_trigger_prompt() {
     let automation_id = loop {
         let current = messages(server.port, &session_id);
         let parts = tool_parts(&current);
-        if let Some(part) = parts.iter().find(|part| part["name"] == "automation_create" && part["state"]["status"] == "completed") {
+        if let Some(part) = parts
+            .iter()
+            .find(|part| part["name"] == "automation_create" && part["state"]["status"] == "completed")
+        {
             let text = part.pointer("/state/content/0/text").and_then(Value::as_str).unwrap_or("");
             let created: Value = serde_json::from_str(text).expect("automation create tool JSON");
             break created["id"].as_str().expect("automation id").to_string();
@@ -1579,14 +1601,17 @@ fn local_stdio_mcp_events_list_and_stream_trigger_prompt() {
     assert_eq!(row["lastOutput"], format!("Prompted {session_id}"), "local event summary: {row}");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if provider.bodies().iter().any(|body| body.contains("e-local") && body.contains("Local event.")) {
+        if provider
+            .bodies()
+            .iter()
+            .any(|body| body.contains("e-local") && body.contains("Local event."))
+        {
             break;
         }
         assert!(Instant::now() < deadline, "local event prompt did not reach provider");
         std::thread::sleep(Duration::from_millis(30));
     }
 }
-
 
 const LOCAL_HEARTBEAT_PY: &str = r#"import json, sys
 def send(obj):
@@ -1657,7 +1682,10 @@ fn local_stdio_event_stream_heartbeat_timeout_reopens_and_delivers() {
     let automation_id = loop {
         let current = messages(server.port, &session_id);
         let parts = tool_parts(&current);
-        if let Some(part) = parts.iter().find(|part| part["name"] == "automation_create" && part["state"]["status"] == "completed") {
+        if let Some(part) = parts
+            .iter()
+            .find(|part| part["name"] == "automation_create" && part["state"]["status"] == "completed")
+        {
             let text = part.pointer("/state/content/0/text").and_then(Value::as_str).unwrap_or("");
             let created: Value = serde_json::from_str(text).expect("automation create tool JSON");
             break created["id"].as_str().expect("automation id").to_string();
@@ -1674,7 +1702,11 @@ fn local_stdio_event_stream_heartbeat_timeout_reopens_and_delivers() {
     assert_eq!(row["status"], "active", "heartbeat reconnect keeps watch active: {row}");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if provider.bodies().iter().any(|body| body.contains("e-hb") && body.contains("Heartbeat event.")) {
+        if provider
+            .bodies()
+            .iter()
+            .any(|body| body.contains("e-hb") && body.contains("Heartbeat event."))
+        {
             break;
         }
         assert!(Instant::now() < deadline, "heartbeat event prompt did not reach provider");

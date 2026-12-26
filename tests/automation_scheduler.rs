@@ -285,10 +285,7 @@ fn scheduler_skips_automations_in_disabled_directory() {
     // `DISABLED_RETRY`), then catches up once the retry time has passed.
     server.write_config("{\"automations\":true}");
     std::thread::sleep(Duration::from_millis(300));
-    assert!(
-        !marker.exists(),
-        "automation retried during the hourly disabled-location deferral"
-    );
+    assert!(!marker.exists(), "automation retried during the hourly disabled-location deferral");
     let conn = rusqlite::Connection::open(&server.db_path).expect("open db to expire disabled retry");
     let text: String = conn
         .query_row("SELECT data_json FROM automations WHERE id = ?1", [&id], |row| row.get(0))
@@ -622,23 +619,13 @@ fn rust_automation_api_mirrors_upstream_automation_table() {
     assert!(next_due.is_some(), "active timer has next_due_at");
 
     // Pause and resume update the upstream lifecycle column.
-    let (status, body) = http_request(
-        server.port,
-        "POST",
-        &format!("/api/experimental/automation/{id}/pause"),
-        Some(""),
-    );
+    let (status, body) = http_request(server.port, "POST", &format!("/api/experimental/automation/{id}/pause"), Some(""));
     assert_eq!(status, 200, "pause body: {body}");
     let paused: String = conn
         .query_row("SELECT status FROM automation WHERE id = ?1", [&id], |row| row.get(0))
         .expect("paused status");
     assert_eq!(paused, "paused");
-    let (status, body) = http_request(
-        server.port,
-        "POST",
-        &format!("/api/experimental/automation/{id}/resume"),
-        Some(""),
-    );
+    let (status, body) = http_request(server.port, "POST", &format!("/api/experimental/automation/{id}/resume"), Some(""));
     assert_eq!(status, 200, "resume body: {body}");
     let resumed: String = conn
         .query_row("SELECT status FROM automation WHERE id = ?1", [&id], |row| row.get(0))
@@ -657,12 +644,7 @@ fn rust_automation_api_mirrors_upstream_automation_table() {
         .query_row("SELECT name FROM automation WHERE id = ?1", [&id], |row| row.get(0))
         .expect("renamed name");
     assert_eq!(renamed, "renamed");
-    let (status, body) = http_request(
-        server.port,
-        "DELETE",
-        &format!("/api/experimental/automation/{id}"),
-        None,
-    );
+    let (status, body) = http_request(server.port, "DELETE", &format!("/api/experimental/automation/{id}"), None);
     assert_eq!(status, 204, "delete body: {body}");
     let upstream_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM automation WHERE id = ?1", [&id], |row| row.get(0))
@@ -746,12 +728,7 @@ fn upstream_automation_rows_load_list_and_run_in_rust() {
         .expect("upstream next_due cleared");
     assert_eq!(next_due, None, "finished timer clears next_due_at");
 
-    let (status, watch_body) = http_request(
-        server.port,
-        "GET",
-        &format!("/api/experimental/automation/{watch_id}"),
-        None,
-    );
+    let (status, watch_body) = http_request(server.port, "GET", &format!("/api/experimental/automation/{watch_id}"), None);
     assert_eq!(status, 200, "older watch row visible: {watch_body}");
     let watch: serde_json::Value = serde_json::from_str(&watch_body).expect("watch json");
     assert_eq!(watch["data"]["status"], "paused");

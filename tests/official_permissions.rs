@@ -1143,7 +1143,11 @@ fn opaque_shell_asks_with_reason_without_save_candidates() {
 #[test]
 fn opaque_shell_with_base_deny_is_unverifiable() {
     let mock = start_mock_provider(vec![
-        tool_call_response(&[("call_opaque_deny", "bash", json!({"command": "alias p=true; printf hello > marker.txt"}))]),
+        tool_call_response(&[(
+            "call_opaque_deny",
+            "bash",
+            json!({"command": "alias p=true; printf hello > marker.txt"}),
+        )]),
         stop_response("Done"),
     ]);
     let server = start_server(&mock, json!([]));
@@ -1193,10 +1197,7 @@ fn opaque_shell_managed_policy_broad_deny_requires_approval() {
     assert_eq!(pending[0]["action"], "shell");
     assert_eq!(pending[0]["resources"], json!([command]));
     assert_eq!(pending[0]["save"], json!([]));
-    assert_eq!(
-        pending[0]["metadata"],
-        json!({"reason": "dynamic-execution", "required": true})
-    );
+    assert_eq!(pending[0]["metadata"], json!({"reason": "dynamic-execution", "required": true}));
     assert!(!server.directory.join("marker.txt").exists());
 
     let (status, body) = reply_permission(&server, &session_id, &request_id, &json!({"decision": "once"}));

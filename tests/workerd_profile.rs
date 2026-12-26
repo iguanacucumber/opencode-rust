@@ -587,10 +587,7 @@ fn workerd_profile_machines_flag_substitutes_env_in_config() {
             },
         );
         let (status, body) = request("GET", "/api/experimental/machine", None, Some(AUTH));
-        assert_eq!(
-            status, expect_status,
-            "machines flag via {{env:}}={value} body: {body}"
-        );
+        assert_eq!(status, expect_status, "machines flag via {{env:}}={value} body: {body}");
         if expect_status == 403 {
             assert!(body.contains("ForbiddenError"), "disabled machines error body: {body}");
         }
@@ -618,8 +615,7 @@ fn workerd_profile_workspace_create_arms_idle_alarm_and_sweep_clears() {
     let id = created["data"]["id"].as_str().expect("workspace id").to_string();
     let after = now_ms();
 
-    let snapshot: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&state_path).expect("read state")).expect("state JSON");
+    let snapshot: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&state_path).expect("read state")).expect("state JSON");
     let alarm = snapshot["alarm"].as_i64().expect("workspace create arms DO alarm");
     assert!(
         alarm >= before + 20 * 60 * 1000 && alarm <= after + 20 * 60 * 1000,
