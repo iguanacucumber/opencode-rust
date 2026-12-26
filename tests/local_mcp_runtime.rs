@@ -591,7 +591,11 @@ fn body_tool_schema(body: &str, name: &str) -> Value {
 }
 
 fn create_session(port: u16) -> String {
-    let (status, body) = http_post(port, "/api/session", r#"{"model":{"id":"mock-1","providerID":"mock"},"title":"Test session"}"#);
+    let (status, body) = http_post(
+        port,
+        "/api/session",
+        r#"{"model":{"id":"mock-1","providerID":"mock"},"title":"Test session"}"#,
+    );
     assert_eq!(status, 200, "POST /api/session body: {body}");
     let parsed: Value = serde_json::from_str(&body).expect("session JSON");
     parsed["data"]["id"].as_str().expect("session id").to_string()
@@ -790,9 +794,7 @@ fn local_mcp_tools_work_end_to_end_in_prompt_loop() {
             // second stop so the reconnected step's provider request body has
             // been delivered before asserting on the mock bodies below.
             let stop_assistants = current["data"].as_array().map_or(0, |arr| {
-                arr.iter()
-                    .filter(|m| m["type"] == "assistant" && m["finish"] == "stop")
-                    .count()
+                arr.iter().filter(|m| m["type"] == "assistant" && m["finish"] == "stop").count()
             });
             echo_results >= 2 && has_stop_assistant(&current) && stop_assistants >= 2
         },

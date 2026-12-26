@@ -267,14 +267,8 @@ fn assistant_messages(messages: &[Value]) -> Vec<&Value> {
     messages.iter().filter(|m| m["type"] == "assistant").collect()
 }
 
-
 fn session_log_events(server: &Server, session_id: &str) -> Vec<Value> {
-    let (status, body) = http_request(
-        "GET",
-        server.port,
-        &format!("/api/experimental/session/{session_id}/log"),
-        None,
-    );
+    let (status, body) = http_request("GET", server.port, &format!("/api/experimental/session/{session_id}/log"), None);
     assert_eq!(status, 200, "session log body: {body}");
     body.lines()
         .filter_map(|line| line.strip_prefix("data: "))
@@ -285,7 +279,9 @@ fn session_log_events(server: &Server, session_id: &str) -> Vec<Value> {
 
 fn wait_for_idle(server: &Server, session_id: &str, outcome: &str) -> Vec<Value> {
     wait_for_messages(server, session_id, "idle marker", |messages| {
-        messages.iter().any(|message| message["type"] == "idle" && message["outcome"] == outcome)
+        messages
+            .iter()
+            .any(|message| message["type"] == "idle" && message["outcome"] == outcome)
     })
 }
 
@@ -358,18 +354,20 @@ fn session_generate_transcript_files_skills_usage_and_history_isolation() {
     );
 
     let generated = mock.request_body(1);
-    let system = generated["messages"]
-        .as_array()
-        .expect("messages")
-        .first()
-        .expect("system message");
+    let system = generated["messages"].as_array().expect("messages").first().expect("system message");
     assert_eq!(system["role"], "system");
     assert!(system["content"].as_str().unwrap_or_default().contains("Initial context"));
     let request_messages = generated["messages"].as_array().expect("messages");
-    assert!(request_messages.iter().any(|message| message["role"] == "user"
-        && message["content"].as_str() == Some("Existing durable context")));
-    assert!(request_messages.iter().any(|message| message["role"] == "assistant"
-        && message["content"].as_str() == Some("Settled partial answer")));
+    assert!(
+        request_messages
+            .iter()
+            .any(|message| message["role"] == "user" && message["content"].as_str() == Some("Existing durable context"))
+    );
+    assert!(
+        request_messages
+            .iter()
+            .any(|message| message["role"] == "assistant" && message["content"].as_str() == Some("Settled partial answer"))
+    );
     let last = request_messages.last().expect("last user message");
     assert_eq!(last["role"], "user");
     let content = last["content"].as_array().expect("multimodal user content");
@@ -382,8 +380,12 @@ fn session_generate_transcript_files_skills_usage_and_history_isolation() {
     assert!(joined.contains("Summarize privately"), "prompt included: {joined}");
     assert!(joined.contains("Attached file: note.txt"), "text attachment label: {joined}");
     assert!(joined.contains("hello"), "text attachment body: {joined}");
-    assert!(content.iter().any(|part| part["type"] == "image_url"
-        && part["image_url"]["url"].as_str().is_some_and(|url| url.starts_with("data:image/png;base64,"))));
+    assert!(content.iter().any(|part| {
+        part["type"] == "image_url"
+            && part["image_url"]["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("data:image/png;base64,"))
+    }));
 
     // A non-inline attachment is rejected before calling the provider.
     let reject = json!({
@@ -430,12 +432,7 @@ fn patch_empty_title_generates_title_and_records_usage() {
     assert_eq!(status, 200, "prompt body: {body}");
     wait_for_idle(&server, &session_id, "succeeded");
 
-    let (status, body) = http_request(
-        "PATCH",
-        server.port,
-        &format!("/api/session/{session_id}"),
-        Some(r#"{"title":""}"#),
-    );
+    let (status, body) = http_request("PATCH", server.port, &format!("/api/session/{session_id}"), Some(r#"{"title":""}"#));
     assert_eq!(status, 204, "PATCH empty title body: {body}");
     let (_, info_body) = http_request("GET", server.port, &format!("/api/session/{session_id}"), None);
     let info: Value = serde_json::from_str(&info_body).expect("session info");
@@ -447,7 +444,10 @@ fn patch_empty_title_generates_title_and_records_usage() {
     let messages = request["messages"].as_array().expect("messages");
     assert_eq!(messages[0]["role"], "system");
     assert!(
-        messages[0]["content"].as_str().unwrap_or_default().contains("You name conversations"),
+        messages[0]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("You name conversations"),
         "title system prompt: {request:#?}"
     );
     let prompt = messages.iter().find(|m| m["role"] == "user").expect("user message");
@@ -462,8 +462,9 @@ fn patch_empty_title_generates_title_and_records_usage() {
 
     let events = session_log_events(&server, &session_id);
     assert!(
-        events.iter().any(|event| event["type"] == "session.renamed"
-            && event["data"]["title"] == "Debug failing build"),
+        events
+            .iter()
+            .any(|event| event["type"] == "session.renamed" && event["data"]["title"] == "Debug failing build"),
         "renamed event: {events:#?}"
     );
     assert!(
@@ -544,7 +545,12 @@ fn session_update_events_switch_noops_and_view_watermark() {
     let updated = before["data"]["time"]["updated"].as_i64().expect("updated timestamp");
     assert!(before["data"]["time"].get("viewed").is_none(), "unread initially: {info_body}");
 
-    let (status, body) = http_request("POST", server.port, &format!("{path}/view"), Some(&json!({"idle": idle}).to_string()));
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        &format!("{path}/view"),
+        Some(&json!({"idle": idle}).to_string()),
+    );
     assert_eq!(status, 204, "view body: {body}");
     let (_, info_body) = http_request("GET", server.port, &path, None);
     let after: Value = serde_json::from_str(&info_body).expect("session info");
@@ -559,8 +565,12 @@ fn session_update_events_switch_noops_and_view_watermark() {
     );
     // Duplicate and future watermarks are ignored.
     for value in [idle, idle + 1] {
-        let (status, body) =
-            http_request("POST", server.port, &format!("{path}/view"), Some(&json!({"idle": value}).to_string()));
+        let (status, body) = http_request(
+            "POST",
+            server.port,
+            &format!("{path}/view"),
+            Some(&json!({"idle": value}).to_string()),
+        );
         assert_eq!(status, 204, "ignored view body: {body}");
     }
     assert_eq!(
@@ -581,8 +591,12 @@ fn session_update_events_switch_noops_and_view_watermark() {
     assert!(new_idle > idle, "idle advances: {info_body}");
     assert!(new_idle > after["data"]["time"]["viewed"].as_i64().unwrap_or(-1), "unread again");
 
-    let (status, body) =
-        http_request("POST", server.port, &format!("{path}/view"), Some(&json!({"idle": new_idle}).to_string()));
+    let (status, body) = http_request(
+        "POST",
+        server.port,
+        &format!("{path}/view"),
+        Some(&json!({"idle": new_idle}).to_string()),
+    );
     assert_eq!(status, 204, "latest view body: {body}");
     let viewed = session_log_events(&server, &session_id)
         .iter()
@@ -617,10 +631,7 @@ fn session_update_events_switch_noops_and_view_watermark() {
         .collect::<Vec<_>>();
     assert_eq!(models.len(), 1, "same/repeat model switch emits nothing: {models:#?}");
     assert_eq!(models[0]["data"]["model"], json!({"id": "other", "providerID": "mock"}));
-    assert_eq!(
-        models[0]["data"]["previous"],
-        json!({"id": "mock-1", "providerID": "mock"})
-    );
+    assert_eq!(models[0]["data"]["previous"], json!({"id": "mock-1", "providerID": "mock"}));
 }
 
 fn wait_for_idle_newer(server: &Server, session_id: &str, previous_idle: i64) {
@@ -631,12 +642,7 @@ fn wait_for_idle_newer(server: &Server, session_id: &str, previous_idle: i64) {
         let info: Value = serde_json::from_str(&body).expect("session info");
         if info["data"]["time"]["idle"].as_i64().is_some_and(|idle| idle > previous_idle) {
             let messages = messages(server, session_id);
-            if messages
-                .iter()
-                .filter(|message| message["type"] == "idle")
-                .count()
-                >= 2
-            {
+            if messages.iter().filter(|message| message["type"] == "idle").count() >= 2 {
                 return;
             }
         }
@@ -720,7 +726,10 @@ fn prompt_event_lifecycle_and_session_accounting() {
     let step_ended = by_type("session.step.ended");
     assert_eq!(step_ended["data"]["finish"], "stop");
     assert_eq!(step_ended["data"]["assistantMessageID"], step_started["data"]["assistantMessageID"]);
-    assert_eq!(step_ended["data"]["tokens"], json!({"input": 3, "output": 2, "reasoning": 0, "cache": {"read": 2, "write": 0}}));
+    assert_eq!(
+        step_ended["data"]["tokens"],
+        json!({"input": 3, "output": 2, "reasoning": 0, "cache": {"read": 2, "write": 0}})
+    );
     assert_eq!(step_ended["data"]["cost"], 0.0);
 
     let (status, info_body) = http_request("GET", server.port, &format!("/api/session/{session_id}"), None);
@@ -808,8 +817,9 @@ fn read_media_tool_content_parts_persist_and_publish() {
         "image label part: {parts:#?}"
     );
     assert!(
-        parts.iter().any(|part| part["type"] == "image_url"
-            && part["image_url"]["url"] == expected_uri),
+        parts
+            .iter()
+            .any(|part| part["type"] == "image_url" && part["image_url"]["url"] == expected_uri),
         "native image part: {parts:#?}"
     );
 }
@@ -844,15 +854,15 @@ fn read_audio_tool_media_is_replaced_for_unsupported_model() {
     let content = tool["content"].as_str().expect("tool content string");
     assert!(content.contains("Audio read successfully: clip.m4a [audio/mp4]"), "{content}");
     assert!(
-        content.contains(
-            "ERROR: Cannot read \"clip.m4a\" (this model does not support audio input). Inform the user."
-        ),
+        content.contains("ERROR: Cannot read \"clip.m4a\" (this model does not support audio input). Inform the user."),
         "unsupported audio error text: {content}"
     );
     assert!(
         !request_messages.iter().any(|message| message["role"] == "user"
             && message["content"].is_array()
-            && message["content"].as_array().is_some_and(|parts| parts.iter().any(|part| part["type"] == "input_audio"))),
+            && message["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "input_audio"))),
         "audio was not forwarded: {request_messages:#?}"
     );
 }
@@ -867,7 +877,11 @@ fn encode_base64(bytes: &[u8]) -> String {
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(TABLE[((n >> 18) & 63) as usize] as char);
         out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
         out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
     }
     out
@@ -909,10 +923,7 @@ fn snapshot_revert_stage_clear_commit_restores_files() {
     let (status, body) = post_prompt(&server, &session_id, "create a file");
     assert_eq!(status, 200, "prompt body: {body}");
     let final_messages = wait_for_idle(&server, &session_id, "succeeded");
-    assert_eq!(
-        std::fs::read_to_string(server.directory.join("created.txt")).unwrap(),
-        "hello\n"
-    );
+    assert_eq!(std::fs::read_to_string(server.directory.join("created.txt")).unwrap(), "hello\n");
     let user_id = final_messages
         .iter()
         .find(|message| message["type"] == "user")
@@ -923,7 +934,10 @@ fn snapshot_revert_stage_clear_commit_restores_files() {
         .into_iter()
         .find(|message| message["finish"] == "tool-calls")
         .expect("tool assistant");
-    assert!(assistant["snapshot"]["start"].is_string(), "assistant start snapshot: {assistant:#?}");
+    assert!(
+        assistant["snapshot"]["start"].is_string(),
+        "assistant start snapshot: {assistant:#?}"
+    );
     assert!(assistant["snapshot"]["end"].is_string(), "assistant end snapshot");
     assert_eq!(assistant["snapshot"]["files"], json!(["created.txt"]));
 
@@ -940,7 +954,10 @@ fn snapshot_revert_stage_clear_commit_restores_files() {
     assert_eq!(staged["data"]["files"][0]["file"], "created.txt");
     assert_eq!(staged["data"]["files"][0]["status"], "deleted");
     assert!(staged["data"]["snapshot"].is_string());
-    assert!(!server.directory.join("created.txt").exists(), "staging revert removes created file");
+    assert!(
+        !server.directory.join("created.txt").exists(),
+        "staging revert removes created file"
+    );
 
     let (status, body) = http_request("DELETE", server.port, &format!("/api/session/{session_id}/revert"), None);
     assert_eq!(status, 204, "clear revert body: {body}");

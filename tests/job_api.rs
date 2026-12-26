@@ -297,7 +297,10 @@ fn job_override_seam_snapshot_filters_and_consumes_once() {
     });
     let seam = post_json(server.port, "/__rust_shim/job_override", &snapshot.to_string());
     assert_eq!(seam.status, 204, "job seam body: {}", seam.body);
-    assert_eq!(job_ids(&jobs(server.port, &format!("sessionID={root}"))), vec!["sh_root".to_string(), child.clone()]);
+    assert_eq!(
+        job_ids(&jobs(server.port, &format!("sessionID={root}"))),
+        vec!["sh_root".to_string(), child.clone()]
+    );
 
     // Consumed once: without a fresh snapshot the native store answers
     // (only the native subagent job from the child session create).
@@ -311,7 +314,10 @@ fn job_override_seam_snapshot_filters_and_consumes_once() {
     );
     let seam = post_json(server.port, "/__rust_shim/job_override", &snapshot.to_string());
     assert_eq!(seam.status, 204, "job seam repost2 body: {}", seam.body);
-    assert_eq!(job_ids(&jobs(server.port, &format!("sessionID={root}&kind=shell"))), vec!["sh_root".to_string()]);
+    assert_eq!(
+        job_ids(&jobs(server.port, &format!("sessionID={root}&kind=shell"))),
+        vec!["sh_root".to_string()]
+    );
     let seam = post_json(server.port, "/__rust_shim/job_override", &snapshot.to_string());
     assert_eq!(seam.status, 204, "job seam repost3 body: {}", seam.body);
     assert_eq!(
@@ -322,7 +328,11 @@ fn job_override_seam_snapshot_filters_and_consumes_once() {
     // Unknown session still 404s in Rust.
     let missing = get(server.port, "/api/experimental/job?sessionID=ses_missing");
     assert_eq!(missing.status, 404, "unknown session body: {}", missing.body);
-    assert!(missing.body.contains("SessionNotFoundError"), "unknown session tag: {}", missing.body);
+    assert!(
+        missing.body.contains("SessionNotFoundError"),
+        "unknown session tag: {}",
+        missing.body
+    );
 
     // Failure snapshot maps to Rust 500 Failed to list jobs.
     let seam = post_json(server.port, "/__rust_shim/job_override", r#"{"mode":"failure"}"#);

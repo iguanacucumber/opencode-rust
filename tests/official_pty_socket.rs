@@ -1529,7 +1529,10 @@ fn blocked_drain_controller_close_detaches_despite_unread_flood() {
     // is gone; success proves the server noticed the Close while
     // its drain was blocked.
     let (mut c, hs_c) = attach(server.port, &id, "cursor=0&attachment_id=flood-c&input_protocol=1");
-    assert_eq!(hs_c.role, "controller", "fresh attach granted controller after blocked-drain detach");
+    assert_eq!(
+        hs_c.role, "controller",
+        "fresh attach granted controller after blocked-drain detach"
+    );
     assert_eq!(hs_c.generation, 3, "detach bump (2) + grant bump (3)");
 
     c.close_clean();
@@ -2202,7 +2205,10 @@ fn daemon_blocked_drain_controller_close_detaches_despite_unread_flood() {
     // subscriber is gone; success proves the server noticed the
     // Close while its bridge drain was blocked.
     let (mut c, hs_c) = attach(server.port, &id, "cursor=0&attachment_id=daemon-flood-c&input_protocol=1");
-    assert_eq!(hs_c.role, "controller", "fresh bridge attach granted controller after blocked-drain detach");
+    assert_eq!(
+        hs_c.role, "controller",
+        "fresh bridge attach granted controller after blocked-drain detach"
+    );
 
     c.close_clean();
     drop(c);

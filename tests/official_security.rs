@@ -1223,9 +1223,8 @@ fn auth_seam_cases() {
         r#"{"op":"authorized","username":"opencode","presentedPassword":"secret","configUsername":"opencode","configPassword":"secret"}"#,
     );
     assert_contains(&authorized.body, "\"result\":true", "authorized fixed username");
-    let wrong_user = call(
-        r#"{"op":"authorized","username":"root","presentedPassword":"secret","configUsername":"opencode","configPassword":"secret"}"#,
-    );
+    let wrong_user =
+        call(r#"{"op":"authorized","username":"root","presentedPassword":"secret","configUsername":"opencode","configPassword":"secret"}"#);
     assert_contains(&wrong_user.body, "\"result\":false", "authorized wrong username");
 
     let issued = call(&format!(r#"{{"op":"issue_session","configPassword":"secret","nowMs":{now}}}"#));
@@ -1241,7 +1240,9 @@ fn auth_seam_cases() {
     assert_contains(&verified.body, "\"result\":true", "verify session");
     let rotated = call(&format!(r#"{{"op":"verify_session","token":"{token}","configPassword":"other"}}"#));
     assert_contains(&rotated.body, "\"result\":false", "rotated password revokes");
-    let tampered = call(&format!(r#"{{"op":"verify_session","token":"{token}x","configPassword":"secret"}}"#));
+    let tampered = call(&format!(
+        r#"{{"op":"verify_session","token":"{token}x","configPassword":"secret"}}"#
+    ));
     assert_contains(&tampered.body, "\"result\":false", "tampered session");
     let as_password = call(&format!(
         r#"{{"op":"authorized","username":"opencode","presentedPassword":"{token}","configUsername":"opencode","configPassword":"secret"}}"#
@@ -1249,11 +1250,7 @@ fn auth_seam_cases() {
     assert_contains(&as_password.body, "\"result\":true", "session token as password");
     let no_issue = call(r#"{"op":"issue_session","configPassword":null,"nowMs":1700000000000}"#);
     assert_contains(&no_issue.body, "\"token\":null", "issue with no password is null");
-    for bad in [
-        format!(" {token}"),
-        format!("+{token}"),
-        format!("0x{token}"),
-    ] {
+    for bad in [format!(" {token}"), format!("+{token}"), format!("0x{token}")] {
         let rejected = call(&format!(
             r#"{{"op":"verify_session","token":"{}","configPassword":"secret"}}"#,
             bad.replace('"', "'")
@@ -1270,21 +1267,39 @@ fn auth_seam_cases() {
         let end = file.body[start..].find('"').expect("ticket end") + start;
         file.body[start..end].to_string()
     };
-    assert_contains(&file.body, &format!("\"expires\":{}", (now / 1000 + 3600) * 1000), "file ticket expires ms");
+    assert_contains(
+        &file.body,
+        &format!("\"expires\":{}", (now / 1000 + 3600) * 1000),
+        "file ticket expires ms",
+    );
     let verify_file = |ticket: &str, path: &str, pw: &str, at: i64| {
         call(&format!(
             r#"{{"op":"verify_file_ticket","ticket":"{ticket}","path":"{path}","configPassword":"{pw}","nowMs":{at}}}"#
         ))
     };
-    assert_contains(&verify_file(&ticket, "gpu:~/clip.mp4", "secret", now).body, "\"result\":true", "verify file same path");
-    assert_contains(&verify_file(&ticket, "gpu:~/other.mp4", "secret", now).body, "\"result\":false", "verify file other path");
+    assert_contains(
+        &verify_file(&ticket, "gpu:~/clip.mp4", "secret", now).body,
+        "\"result\":true",
+        "verify file same path",
+    );
+    assert_contains(
+        &verify_file(&ticket, "gpu:~/other.mp4", "secret", now).body,
+        "\"result\":false",
+        "verify file other path",
+    );
     assert_contains(
         &verify_file(&ticket, "gpu:~/clip.mp4", "secret", (now / 1000 + 3600) * 1000).body,
         "\"result\":false",
         "verify file at expiry",
     );
-    assert_contains(&verify_file(&ticket, "gpu:~/clip.mp4", "other", now).body, "\"result\":false", "verify file rotated");
-    let cross = call(&format!(r#"{{"op":"verify_session","token":"{ticket}","configPassword":"secret"}}"#));
+    assert_contains(
+        &verify_file(&ticket, "gpu:~/clip.mp4", "other", now).body,
+        "\"result\":false",
+        "verify file rotated",
+    );
+    let cross = call(&format!(
+        r#"{{"op":"verify_session","token":"{ticket}","configPassword":"secret"}}"#
+    ));
     assert_contains(&cross.body, "\"result\":false", "file ticket is not a session");
     let cross2 = verify_file(&token, "gpu:~/clip.mp4", "secret", now);
     assert_contains(&cross2.body, "\"result\":false", "session is not a file ticket");
@@ -1353,7 +1368,11 @@ fn defect_seam_shadow_and_page_cap() {
     );
     assert_eq!(prompt.status, 500, "capped prompt body: {}", prompt.body);
     assert_contains(&prompt.body, "\"_tag\":\"UnknownError\"", "capped prompt tag");
-    assert_contains(&prompt.body, "\"message\":\"Storage is full\"", "capped prompt storage-full message");
+    assert_contains(
+        &prompt.body,
+        "\"message\":\"Storage is full\"",
+        "capped prompt storage-full message",
+    );
 
     let rejected = request(
         server.port,

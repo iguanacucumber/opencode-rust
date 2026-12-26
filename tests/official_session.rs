@@ -693,11 +693,7 @@ fn revert_stage_clear_commit_http_semantics() {
         &format!("{{\"messageID\":\"{msg_keep}\",\"files\":\"yes\"}}"),
     );
     assert_eq!(status, 400, "non-bool files rejected: {body}");
-    let (status, body) = http_post_status_body(
-        port,
-        &format!("/api/session/{id}/revert/stage"),
-        "{\"messageID\":\"msg_missing\"}",
-    );
+    let (status, body) = http_post_status_body(port, &format!("/api/session/{id}/revert/stage"), "{\"messageID\":\"msg_missing\"}");
     assert_eq!(status, 404, "unknown boundary body: {body}");
     assert_contains(&body, "\"_tag\":\"MessageNotFoundError\"", "unknown boundary tag");
     assert_contains(&body, "\"message\":\"Message not found: msg_missing\"", "unknown boundary message");
