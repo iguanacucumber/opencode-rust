@@ -84,7 +84,7 @@ pub struct AppState {
     pub listen_host: String,
     /// Serialized full model list (prebuilt; a `Bytes` handle clone serves
     /// the response without copying the body per request).
-    pub models_json: Arc<std::sync::RwLock<bytes::Bytes>>,
+    pub models_json: Arc<std::sync::RwLock<catalog::ModelsCache>>,
     pub pty_hub: Arc<pty_ws::PtyHub>,
     pub pty_tickets: Arc<pty_ws::TicketStore>,
     pub pty_persistent: Arc<pty_ws::PersistentPtyHub>,
@@ -399,8 +399,15 @@ async fn info(State(s): State<AppState>) -> impl IntoResponse {
         format!("http://{host}:{port}")
     };
     let urls = server_info::connection_urls(&bound, Some(host));
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let version = VERSION.get_or_init(|| {
+        std::env::var("OPENCODE_RUST_VERSION")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+    });
     let mut resp = Json(json!({
-        "version": std::env::var("OPENCODE_RUST_VERSION").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
+        "version": version,
         "pid": std::process::id(),
         "hostname": hostname(),
         "urls": urls,
@@ -415,7 +422,7 @@ async fn info(State(s): State<AppState>) -> impl IntoResponse {
     resp
 }
 
-fn hostname() -> String {
+fn hostname() -> &'static str {
     static HOSTNAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HOSTNAME
         .get_or_init(|| {
@@ -423,7 +430,7 @@ fn hostname() -> String {
                 .map(|s| s.trim().to_string())
                 .unwrap_or_else(|_| "localhost".into())
         })
-        .clone()
+        .as_str()
 }
 
 /// Percent-decode without `+` handling (header values use encodeURIComponent).
@@ -606,13 +613,31 @@ async fn list_models(
         return g;
     }
     if types.is_empty() && dir == s.directory {
-        // Pre-serialized cache: clone one `Bytes` handle, no body copy.
-        let body = s.models_json.read().map(|g| g.clone()).unwrap_or_else(|_| bytes::Bytes::new());
-        return axum::response::Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(body))
+        // Pre-serialized cache: clone one `Bytes` handle, no body copy, and
+        // return its precomputed ETag so middleware skips hashing the body.
+        let (body, etag) = s
+            .models_json
+            .read()
+            .map(|g| (g.body.clone(), g.etag.clone()))
+            .unwrap_or_else(|_| (bytes::Bytes::new(), String::new()));
+        let if_none_match = headers.get(axum::http::header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+        let not_modified = !etag.is_empty() && crate::http_cache::matches_if_none_match(if_none_match, &etag);
+        let mut builder = axum::response::Response::builder()
+            .status(if not_modified { StatusCode::NOT_MODIFIED } else { StatusCode::OK })
+            .header("cache-control", "no-cache")
+            .header("vary", "Accept-Encoding, Authorization, X-OpenCode-Directory")
+            .header("etag", etag);
+        if !not_modified {
+            builder = builder.header("content-type", "application/json");
+        }
+        let response = builder
+            .body(if not_modified {
+                axum::body::Body::empty()
+            } else {
+                axum::body::Body::from(body)
+            })
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        return response;
     }
     let mut models = if dir == s.directory {
         s.registry.models_snapshot()
@@ -1939,6 +1964,7 @@ async fn session_import(State(s): State<AppState>, headers: axum::http::HeaderMa
                     messages_loaded: false,
                     cache_epoch: 0,
                     chat_cache: std::collections::HashMap::new(),
+                    char_cache: std::collections::HashMap::new(),
                 },
             );
             Json(json!({"data": info})).into_response()
@@ -2384,7 +2410,7 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
     // before the triggering HTTP response returns), so it emits
     // immediately. State: (rx, store_rx, guard, pending_main,
     // pending_main_id, pending_store, store_closed).
-    type PendingMain = Option<(String, std::sync::Arc<str>)>;
+    type PendingMain = Option<std::sync::Arc<str>>;
     let init: (
         events::FilteredSubscription,
         tokio::sync::mpsc::UnboundedReceiver<Value>,
@@ -2396,15 +2422,15 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
     let rest = futures_util::stream::unfold(
         init,
         |(mut rx, mut store_rx, guard, mut pending_main, mut pending_store, mut store_closed)| async move {
-            fn main_id(encoded: &str) -> String {
+            fn main_id(encoded: &str) -> &str {
                 // Envelope JSON: locate the id value without a full
                 // parse on the hot path (fallback: empty sorts first).
                 if let Some(pos) = encoded.find("\"id\":\"evt_") {
                     let rest = &encoded[pos + 6..];
                     let end = rest.find('"').unwrap_or(rest.len());
-                    return rest[..end].to_string();
+                    return &rest[..end];
                 }
-                String::new()
+                ""
             }
             loop {
                 if pending_store.is_none() && !store_closed {
@@ -2416,10 +2442,7 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
                 }
                 if pending_main.is_none() {
                     match rx.try_recv() {
-                        Ok(v) => {
-                            let id = main_id(&v);
-                            pending_main = Some((id, v));
-                        }
+                        Ok(v) => pending_main = Some(v),
                         Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
                         Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                             // Lag-closed (matching-event overflow) or bus gone: terminal.
@@ -2428,9 +2451,9 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
                     }
                 }
                 let emit_store = match (&pending_main, &pending_store) {
-                    (Some((mid, _)), Some(sv)) => {
+                    (Some(main), Some(sv)) => {
                         let sid = sv.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                        sid < mid.as_str()
+                        sid < main_id(main)
                     }
                     (None, Some(_)) => true,
                     _ => false,
@@ -2444,7 +2467,7 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
                         (rx, store_rx, guard, pending_main, pending_store, store_closed),
                     ));
                 }
-                if let Some((_, v)) = pending_main.take() {
+                if let Some(v) = pending_main.take() {
                     return Some((
                         Ok::<Event, std::convert::Infallible>(Event::default().data(&*v)),
                         (rx, store_rx, guard, pending_main, pending_store, store_closed),
@@ -2453,10 +2476,7 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
                 // Both empty: wait for either side.
                 if store_closed {
                     match rx.recv().await {
-                        Some(v) => {
-                            let id = main_id(&v);
-                            pending_main = Some((id, v));
-                        }
+                        Some(v) => pending_main = Some(v),
                         None => return None,
                     }
                 } else {
@@ -2464,10 +2484,7 @@ async fn event_stream(State(s): State<AppState>, axum::extract::RawQuery(raw): a
                         biased;
                         main = rx.recv() => {
                             match main {
-                                Some(v) => {
-                                    let id = main_id(&v);
-                                    pending_main = Some((id, v));
-                                }
+                                Some(v) => pending_main = Some(v),
                                 None => return None,
                             }
                         }
@@ -3387,15 +3404,23 @@ async fn rewrite_json_rejection(resp: axum::response::Response) -> axum::respons
 /// extractor rejections are likewise rewritten to the upstream
 /// decoding shape (`InvalidRequestError{kind:"Payload"}`).
 async fn defect_response_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
-    let route = defect_redacted_route(req.method(), req.uri());
+    let method = req.method().clone();
+    let uri = req.uri().clone();
     let resp = match catch_defect(next.run(req)).await {
         Ok(resp) => resp,
         Err(ref_id) => {
+            let route = defect_redacted_route(&method, &uri);
             tracing::error!("{}", format_defect_log_line(&route, &ref_id));
             return defect_unknown_error_response(&ref_id);
         }
     };
-    rewrite_json_rejection(rewrite_empty_500(resp, &route).await).await
+    let resp = if resp.status() == StatusCode::INTERNAL_SERVER_ERROR {
+        let route = defect_redacted_route(&method, &uri);
+        rewrite_empty_500(resp, &route).await
+    } else {
+        resp
+    };
+    rewrite_json_rejection(resp).await
 }
 
 #[cfg(test)]
@@ -3850,7 +3875,7 @@ async fn server_main() -> anyhow::Result<()> {
         Ok(models) => catalog::models_body(&models, &directory),
         Err(_) => String::new(),
     };
-    let models_json = Arc::new(std::sync::RwLock::new(bytes::Bytes::from(models_json_body)));
+    let models_json = Arc::new(std::sync::RwLock::new(catalog::ModelsCache::from_string(models_json_body)));
     let space_store = Arc::new(space::SpaceStore::with_db(engine.db.clone()));
     let state = AppState {
         registry,
@@ -4359,7 +4384,7 @@ mod tests {
                 bus,
                 directory,
                 listen_host: "127.0.0.1".to_string(),
-                models_json: Arc::new(std::sync::RwLock::new(bytes::Bytes::new())),
+                models_json: Arc::new(std::sync::RwLock::new(crate::catalog::ModelsCache::empty())),
                 pty_hub: Arc::new(crate::pty_ws::PtyHub::default()),
                 pty_tickets: Arc::new(crate::pty_ws::TicketStore::default()),
                 pty_persistent: Arc::new(crate::pty_ws::PersistentPtyHub::default()),

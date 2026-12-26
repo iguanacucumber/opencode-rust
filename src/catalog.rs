@@ -2770,6 +2770,30 @@ pub(crate) fn models_body(models: &[ModelInfo], location_dir: &str) -> String {
     serde_json::to_string(&ModelsBody { models, location_dir }).unwrap_or_default()
 }
 
+/// Pre-serialized `/api/model` fast-path response: body plus its weak ETag.
+/// Built once per catalog refresh so default requests avoid re-hashing the
+/// full model list in the HTTP middleware.
+#[derive(Debug, Clone)]
+pub struct ModelsCache {
+    pub body: bytes::Bytes,
+    pub etag: String,
+}
+
+impl ModelsCache {
+    pub fn new(body: bytes::Bytes) -> Self {
+        let etag = crate::http_cache::weak_etag(&body);
+        Self { body, etag }
+    }
+
+    pub fn from_string(body: String) -> Self {
+        Self::new(bytes::Bytes::from(body))
+    }
+
+    pub fn empty() -> Self {
+        Self::new(bytes::Bytes::new())
+    }
+}
+
 /// Refresh the live catalog forever, sleeping between attempts.
 ///
 /// Loops the one-shot spawn previously inlined in `main`: snapshot
@@ -2792,7 +2816,7 @@ pub(crate) fn models_body(models: &[ModelInfo], location_dir: &str) -> String {
 /// registry/cache borrows' sources in the spawned task).
 pub async fn refresh_loop(
     registry: &crate::providers::Registry,
-    cache: &std::sync::RwLock<bytes::Bytes>,
+    cache: &std::sync::RwLock<ModelsCache>,
     directory: String,
     location_dir: String,
 ) {
@@ -2840,7 +2864,7 @@ pub async fn refresh_loop(
                 }
                 if !body.is_empty() {
                     if let Ok(mut g) = cache.write() {
-                        *g = bytes::Bytes::from(body);
+                        *g = ModelsCache::from_string(body);
                     }
                 }
                 if let Some(voices) = voices {

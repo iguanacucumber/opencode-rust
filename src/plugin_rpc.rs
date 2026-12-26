@@ -1405,9 +1405,7 @@ fn spawn_plugin_session_wake(state: &crate::AppState, session_id: String, text: 
     let jobs = state.jobs.clone();
     let bus = state.bus.clone();
     tokio::spawn(async move {
-        while engine.is_running(&session_id) && engine.exists(&session_id) {
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
+        engine.wait_until_idle(&session_id).await;
         if !engine.exists(&session_id) {
             return;
         }
@@ -1654,16 +1652,14 @@ async fn plugin_session_op_async(state: crate::AppState, op: &str, payload: Json
             Ok(JsonValue::Array(messages))
         }
         "wait" => {
-            while engine.is_running(&session_id) && engine.exists(&session_id) {
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
+            engine.wait_until_idle(&session_id).await;
             Ok(JsonValue::Null)
         }
         "interrupt" => {
             if !engine.exists(&session_id) {
                 return Err(format!("Session not found: {session_id}"));
             }
-            crate::session::lock_unpoisoned(&engine.cancelled).insert(session_id.clone());
+            engine.mark_cancelled(&session_id);
             let _ = engine.db.set_doorbell(&session_id, false);
             Ok(json!({"interrupted": true}))
         }

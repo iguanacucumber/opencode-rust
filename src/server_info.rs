@@ -19,6 +19,14 @@ pub(crate) struct InterfaceAddress {
 /// Build the list of connection URLs for a server bound at `value` (e.g.
 /// `http://0.0.0.0:4096`), using the system's network interfaces.
 pub(crate) fn connection_urls(value: &str, requested_hostname: Option<&str>) -> Vec<String> {
+    // Fast path for the common concrete loopback/listen host: avoid splitting
+    // the URL and enumerating interfaces just to return `value` unchanged.
+    if let Some(host) = requested_hostname {
+        let normalized = host.trim_start_matches('[').trim_end_matches(']');
+        if normalized != "0.0.0.0" && normalized != "::" {
+            return vec![value.to_owned()];
+        }
+    }
     connection_urls_from(value, requested_hostname, system_interfaces)
 }
 

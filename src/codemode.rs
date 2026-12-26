@@ -94,7 +94,7 @@ pub(crate) fn execute_tool_def(full: bool, repl: bool) -> ToolDef {
 
 /// Code Mode catalog instructions appended to the step system prompt.
 pub(crate) fn catalog_instructions(directory: &str, full_codemode: bool, codemode_agents: bool) -> Option<String> {
-    let defs = crate::tools::visible_tool_defs(directory);
+    let defs = crate::tools::visible_tool_defs_shared(directory);
     if !defs.iter().any(|def| def.name == TOOL_NAME) {
         return None;
     }
@@ -603,22 +603,15 @@ pub(crate) fn needs_empty_notice(messages: &[Value]) -> bool {
 /// session has prior execute/compaction history but no warm or restorable REPL
 /// state for its current mode.
 pub(crate) fn maybe_emit_repl_empty_notice(engine: &Engine, session_id: &str, session_dir: &str) {
-    if !crate::config::feature_flag_enabled(session_dir, "full_codemode")
-        || !crate::config::feature_flag_enabled(session_dir, "codemode_repl")
-    {
+    let flags = crate::config::resolved_feature_flags(session_dir);
+    let flag = |key: &str| flags.get(key).and_then(Value::as_bool).unwrap_or(false);
+    if !flag("full_codemode") || !flag("codemode_repl") {
         return;
     }
-    if !crate::tools::tool_defs().iter().any(|def| def.name == TOOL_NAME) {
+    if !crate::tools::tool_defs_shared().iter().any(|def| def.name == TOOL_NAME) {
         return;
     }
-    let mode_key = format!(
-        "full:{}",
-        if crate::config::feature_flag_enabled(session_dir, "codemode_agents") {
-            "agents"
-        } else {
-            "plain"
-        }
-    );
+    let mode_key = format!("full:{}", if flag("codemode_agents") { "agents" } else { "plain" });
     if !engine.active_context_with(session_id, needs_empty_notice) {
         return;
     }
@@ -3155,9 +3148,7 @@ fn spawn_codemode_notice_wake(
     notice_id: String,
 ) {
     tokio::spawn(async move {
-        while engine.is_running(&session_id) && engine.exists(&session_id) {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        engine.wait_until_idle(&session_id).await;
         if !engine.exists(&session_id) {
             return;
         }

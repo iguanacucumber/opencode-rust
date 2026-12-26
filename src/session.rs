@@ -37,6 +37,9 @@ pub struct SessionState {
     /// stored transcript stays owner of the canonical JSON. Cleared whenever
     /// stored messages can be replaced/truncated.
     pub chat_cache: HashMap<u64, Vec<Arc<ChatMessage>>>,
+    /// Per-message `message_char_estimate` cache keyed like `chat_cache`,
+    /// cleared alongside it whenever stored messages are replaced/truncated.
+    pub char_cache: HashMap<u64, u64>,
 }
 
 /// One pending (not yet delivered) inbox item for a session, in the
@@ -535,6 +538,9 @@ pub struct Engine {
     /// Sessions with a `run_prompt` call currently in flight in this
     /// process (see [`Engine::is_running`]). In-memory only.
     pub running: Mutex<HashSet<String>>,
+    /// Wakes background tasks waiting for a session to become idle instead
+    /// of polling `running`/`cancelled` every 25 ms.
+    running_changed: tokio::sync::Notify,
     /// Pending inbox items per session id, oldest first (insertion
     /// order). In-memory only; see [`InboxItem`].
     pub inbox: Mutex<HashMap<String, Vec<InboxItem>>>,
@@ -1081,6 +1087,7 @@ impl Engine {
             release_generation: Mutex::new(HashMap::new()),
             cancelled: Mutex::new(HashSet::new()),
             running: Mutex::new(HashSet::new()),
+            running_changed: tokio::sync::Notify::new(),
             inbox: Mutex::new(HashMap::new()),
             session_asset_followed: Mutex::new(HashSet::new()),
             jobs: std::sync::OnceLock::new(),
@@ -1218,6 +1225,7 @@ impl Engine {
                 messages_loaded: true,
                 cache_epoch: 0,
                 chat_cache: HashMap::new(),
+                char_cache: HashMap::new(),
             },
         );
         self.emit_session_event(&id, "session.created", info.clone());
@@ -1270,6 +1278,7 @@ impl Engine {
             messages_loaded: false,
             cache_epoch: 0,
             chat_cache: HashMap::new(),
+            char_cache: HashMap::new(),
         });
     }
 
@@ -1289,6 +1298,7 @@ impl Engine {
             messages_loaded: true,
             cache_epoch: 0,
             chat_cache: HashMap::new(),
+            char_cache: HashMap::new(),
         });
         self.ensure_inbox_loaded(id);
     }
@@ -1379,6 +1389,7 @@ impl Engine {
             state.messages.clear();
             state.messages.shrink_to_fit();
             state.chat_cache.clear();
+            state.char_cache.clear();
             state.messages_loaded = false;
             state.cache_epoch = state.cache_epoch.wrapping_add(1);
             crate::providers::config_provider::clear_session_wire_cache(id);
@@ -1467,8 +1478,8 @@ impl Engine {
             }
         }
         lock_unpoisoned(&self.sessions).remove(id);
-        lock_unpoisoned(&self.cancelled).remove(id);
-        lock_unpoisoned(&self.running).remove(id);
+        self.clear_cancelled(id);
+        self.finish_running(id);
         lock_unpoisoned(&self.inbox).remove(id);
         lock_unpoisoned(&self.session_asset_followed).remove(id);
         crate::codemode::repl_release_session(&self.db, id);
@@ -1795,6 +1806,7 @@ impl Engine {
         if let Some(s) = lock_unpoisoned(&self.sessions).get_mut(id) {
             s.messages = messages;
             s.chat_cache.clear();
+            s.char_cache.clear();
             s.messages_loaded = true;
         }
     }
@@ -1815,6 +1827,7 @@ impl Engine {
             if let Some(s) = lock_unpoisoned(&self.sessions).get_mut(id) {
                 s.messages = messages.clone();
                 s.chat_cache.clear();
+                s.char_cache.clear();
                 s.messages_loaded = true;
             }
             self.ensure_inbox_loaded(id);
@@ -1831,6 +1844,7 @@ impl Engine {
                 messages_loaded: true,
                 cache_epoch: 0,
                 chat_cache: HashMap::new(),
+                char_cache: HashMap::new(),
             },
         );
         self.ensure_inbox_loaded(id);
@@ -1996,6 +2010,7 @@ impl Engine {
                 messages_loaded: false,
                 cache_epoch: 0,
                 chat_cache: HashMap::new(),
+                char_cache: HashMap::new(),
             },
         );
         let _ = copied;
@@ -2027,8 +2042,8 @@ impl Engine {
     /// whole transcript from SQLite on every model step.
     pub(crate) fn cached_context_token_estimate(&self, id: &str) -> Option<(bool, u64)> {
         let db_ids = self.db.message_ids(id).ok()?;
-        let sessions = lock_unpoisoned(&self.sessions);
-        let state = sessions.get(id).filter(|state| state.messages_loaded)?;
+        let mut sessions = lock_unpoisoned(&self.sessions);
+        let state = sessions.get_mut(id).filter(|state| state.messages_loaded)?;
         if state.messages.is_empty() {
             return None;
         }
@@ -2041,7 +2056,23 @@ impl Engine {
             .last()
             .is_some_and(|message| message.get("type").and_then(Value::as_str) == Some("compaction"));
         let start = state.messages.iter().rposition(is_completed_compaction).unwrap_or(0);
-        let chars: u64 = state.messages[start..].iter().map(message_char_estimate).sum();
+        let mut chars: u64 = 0;
+        let mut missing: Vec<(u64, u64)> = Vec::new();
+        for (offset, message) in state.messages[start..].iter().enumerate() {
+            let index = start + offset;
+            let key = stored_message_cache_key(message, index);
+            let estimate = if let Some(cached) = state.char_cache.get(&key) {
+                *cached
+            } else {
+                let estimate = message_char_estimate(message);
+                missing.push((key, estimate));
+                estimate
+            };
+            chars += estimate;
+        }
+        for (key, value) in missing {
+            state.char_cache.insert(key, value);
+        }
         Some((last_is_compaction, estimate_tokens(chars)))
     }
 
@@ -2778,6 +2809,7 @@ impl Engine {
                             messages_loaded: false,
                             cache_epoch: 0,
                             chat_cache: HashMap::new(),
+                            char_cache: HashMap::new(),
                         },
                     );
                 }
@@ -5286,7 +5318,7 @@ impl Engine {
     ) -> anyhow::Result<Value> {
         lock_unpoisoned(&self.running).insert(session_id.to_string());
         let result = self.run_prompt_inner_mode(session_id, text, files, &trace_headers, false).await;
-        lock_unpoisoned(&self.running).remove(session_id);
+        self.finish_running(session_id);
         self.schedule_transcript_release(session_id);
         result
     }
@@ -5333,14 +5365,14 @@ impl Engine {
         let fut = async {
             lock_unpoisoned(&self.running).insert(session_id.to_string());
             let result = self.run_prompt_inner_mode(session_id, text, files, &trace_headers, wake_only).await;
-            lock_unpoisoned(&self.running).remove(session_id);
+            self.finish_running(session_id);
             result
         };
         let outcome = match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
             Ok(result) => result,
             Err(_) => {
                 tracing::error!("{}", format_run_prompt_panic_log_line(session_id));
-                lock_unpoisoned(&self.running).remove(session_id);
+                self.finish_running(session_id);
                 Err(anyhow::anyhow!("run_prompt panicked for session {session_id}"))
             }
         };
@@ -5438,6 +5470,7 @@ impl Engine {
         {
             state.cache_epoch = state.cache_epoch.wrapping_add(1);
             state.chat_cache.clear();
+            state.char_cache.clear();
             if let Some(slot) = state
                 .messages
                 .iter_mut()
@@ -6202,7 +6235,7 @@ impl Engine {
         trace_headers: &[(String, String)],
         wake_only: bool,
     ) -> anyhow::Result<Value> {
-        lock_unpoisoned(&self.cancelled).remove(session_id);
+        self.clear_cancelled(session_id);
         if let Err(e) = self.db.set_doorbell(session_id, false) {
             tracing::error!("failed to take doorbell for session {session_id}: {e}");
         }
@@ -7801,7 +7834,14 @@ impl Engine {
                         }
                     }
                 } else {
-                    let (result, metadata, rich_content) = tools::execute_with_content(&call.name, &call.input, &cwd);
+                    let tool_name = call.name.clone();
+                    let tool_input = call.input.clone();
+                    let tool_cwd = cwd.clone();
+                    let (result, metadata, rich_content) =
+                        match tokio::task::spawn_blocking(move || tools::execute_with_content(&tool_name, &tool_input, &tool_cwd)).await {
+                            Ok(outcome) => outcome,
+                            Err(error) => (format!("Tool execution failed: {error}"), None, None),
+                        };
                     successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), result.clone()));
                     completed_tool_part_with_content(
                         &call.id,
@@ -8166,7 +8206,7 @@ fn attached_mcp_candidate_servers(directory: &str) -> Vec<String> {
     }
     let mut names = crate::pty_ws::client_mcp_attaches(directory);
     let mut seen: HashSet<String> = names.iter().cloned().collect();
-    let cfg = crate::config::base_config_for(directory);
+    let cfg = crate::config::base_config_for_shared(directory);
     if let Some(mcp) = cfg.get("mcp").and_then(Value::as_object) {
         let map = mcp.get("servers").and_then(Value::as_object).unwrap_or(mcp);
         let mut config_names: Vec<String> = map.keys().cloned().collect();
@@ -8214,21 +8254,31 @@ fn mcp_tool_from_raw(server: &str, tool: &Value, source: McpToolSource) -> Optio
 /// Whole-action `tool.use` deny probe for an MCP tool's mapped permission
 /// action (upstream `isActionDenied`). Shared by configured local and
 /// attached MCP defs.
-fn mcp_tool_action_denied(directory: &str, mapped_name: &str) -> bool {
+fn mcp_tool_action_denied_in_documents(docs: &[Value], mapped_name: &str) -> bool {
     let probe = tools::ToolPermissionRequest {
         metadata: serde_json::json!({}),
         action: tools::tool_permission_action(mapped_name).to_string(),
         resources: vec!["*".to_string()],
         save: Vec::new(),
     };
-    matches!(tools::decide_tool_policy(directory, &probe), tools::ToolPolicyDecision::Deny { .. })
+    matches!(
+        tools::decide_tool_policy_with(&probe, |action, resource| {
+            crate::routes_misc::policy_match_effect_in_documents(docs, action, resource)
+        }),
+        tools::ToolPolicyDecision::Deny { .. }
+    )
+}
+
+fn mcp_tool_action_denied(directory: &str, mapped_name: &str) -> bool {
+    let docs = crate::config::policy_documents_shared(directory);
+    mcp_tool_action_denied_in_documents(&docs, mapped_name)
 }
 
 /// Configured local stdio MCP tool defs for `directory`, sourced from the
 /// runtime's cached (lazily refreshed) `tools/list` catalogs. Malformed
 /// entries and mapped-name duplicates are dropped; schema/description/mapping
 /// rules match attached client MCP tools and `tool.use` deny hides tools.
-fn configured_mcp_tool_defs(directory: &str) -> Vec<(McpToolRoute, ToolDef)> {
+fn configured_mcp_tool_defs(directory: &str, docs: &[Value]) -> Vec<(McpToolRoute, ToolDef)> {
     let mut out: Vec<(McpToolRoute, ToolDef)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for (server, tools) in crate::mcp_runtime::local_mcp_tools(directory) {
@@ -8239,7 +8289,7 @@ fn configured_mcp_tool_defs(directory: &str) -> Vec<(McpToolRoute, ToolDef)> {
             if !seen.insert(route.mapped_name.clone()) {
                 continue;
             }
-            if mcp_tool_action_denied(directory, &route.mapped_name) {
+            if mcp_tool_action_denied_in_documents(docs, &route.mapped_name) {
                 continue;
             }
             out.push((route, def));
@@ -8256,7 +8306,7 @@ fn configured_mcp_tool_defs(directory: &str) -> Vec<(McpToolRoute, ToolDef)> {
 /// time); malformed survivors and mapped-name duplicates are dropped,
 /// and whole-action `tool.use` denies hide the def like
 /// `visible_tool_defs` does for built-ins.
-fn attached_mcp_tool_defs(directory: &str) -> Vec<(McpToolRoute, ToolDef)> {
+fn attached_mcp_tool_defs(directory: &str, docs: &[Value]) -> Vec<(McpToolRoute, ToolDef)> {
     let mut out: Vec<(McpToolRoute, ToolDef)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for server in attached_mcp_candidate_servers(directory) {
@@ -8270,7 +8320,7 @@ fn attached_mcp_tool_defs(directory: &str) -> Vec<(McpToolRoute, ToolDef)> {
             if !seen.insert(route.mapped_name.clone()) {
                 continue;
             }
-            if mcp_tool_action_denied(directory, &route.mapped_name) {
+            if mcp_tool_action_denied_in_documents(docs, &route.mapped_name) {
                 continue;
             }
             out.push((route, def));
@@ -8298,8 +8348,9 @@ fn combine_mcp_tool_routes(local: Vec<(McpToolRoute, ToolDef)>, attached: Vec<(M
 /// All MCP tool routes offered this step for `directory` (configured local
 /// plus attached, attached precedence).
 fn mcp_tool_routes_for_step(directory: &str) -> Vec<(McpToolRoute, ToolDef)> {
-    let local = configured_mcp_tool_defs(directory);
-    let attached = attached_mcp_tool_defs(directory);
+    let docs = crate::config::policy_documents_shared(directory);
+    let local = configured_mcp_tool_defs(directory, &docs);
+    let attached = attached_mcp_tool_defs(directory, &docs);
     combine_mcp_tool_routes(local, attached)
 }
 
@@ -8319,6 +8370,7 @@ fn is_mcp_content_tool(name: &str) -> bool {
 /// advertised when a connected server negotiates the corresponding
 /// capability, and filtered by `tool.use` policy like other tools.
 fn mcp_content_tool_defs(directory: &str) -> Vec<ToolDef> {
+    let docs = crate::config::policy_documents_shared(directory);
     let capabilities = crate::mcp_runtime::local_mcp_capabilities(directory);
     let has_resources = capabilities.iter().any(|(_, caps)| caps.resources);
     let has_prompts = capabilities.iter().any(|(_, caps)| caps.prompts);
@@ -8372,7 +8424,7 @@ fn mcp_content_tool_defs(directory: &str) -> Vec<ToolDef> {
             freeform: None,
         });
     }
-    defs.retain(|def| !mcp_tool_action_denied(directory, &def.name));
+    defs.retain(|def| !mcp_tool_action_denied_in_documents(&docs, &def.name));
     defs
 }
 
@@ -9688,8 +9740,46 @@ fn estimate_tokens(chars: u64) -> u64 {
 /// Char count behind [`estimate_tokens`] for one stored message:
 /// its text parts, a compaction's `summary`, and each tool part's
 /// serialized `input` length.
+struct CharCountWriter(u64);
+
+impl std::io::Write for CharCountWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn content_text_chars(m: &Value) -> u64 {
+    if let Some(parts) = m.get("content").and_then(Value::as_array) {
+        let mut chars = 0u64;
+        let mut seen = false;
+        for part in parts {
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                if seen {
+                    chars += 1;
+                }
+                chars += text.chars().count() as u64;
+                seen = true;
+            }
+        }
+        if chars > 0 {
+            return chars;
+        }
+    }
+    m.pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .or_else(|| m.get("text").and_then(Value::as_str))
+        .unwrap_or("")
+        .chars()
+        .count() as u64
+}
+
 fn message_char_estimate(m: &Value) -> u64 {
-    let mut chars = content_text(m).chars().count() as u64;
+    let mut chars = content_text_chars(m);
     if m.get("type").and_then(|v| v.as_str()) == Some("compaction") {
         chars += m
             .get("summary")
@@ -9700,7 +9790,11 @@ fn message_char_estimate(m: &Value) -> u64 {
     if let Some(parts) = m.get("content").and_then(|v| v.as_array()) {
         for part in parts {
             if let Some(input) = part.pointer("/state/input").or_else(|| part.get("input")) {
-                chars += input.to_string().len() as u64;
+                let mut counter = CharCountWriter(0);
+                chars += match serde_json::to_writer(&mut counter, input) {
+                    Ok(()) => counter.0,
+                    Err(_) => input.to_string().len() as u64,
+                };
             }
         }
     }
@@ -9726,7 +9820,7 @@ fn token_field(m: &Value, key: &str) -> u64 {
 /// plus `<available_references>` guidance when configured references carry
 /// descriptions (upstream `ReferenceInstructions` initial generation).
 fn codemode_catalog_enabled(directory: &str) -> bool {
-    let raw = crate::config::base_config_for(directory);
+    let raw = crate::config::base_config_for_shared(directory);
     let experimental = raw.get("experimental");
     let configured = experimental.is_some_and(|exp| {
         exp.get("codemode_agents").is_some()
@@ -10779,6 +10873,7 @@ impl Engine {
         if let Some(state) = lock_unpoisoned(&self.sessions).get_mut(id) {
             state.messages = durable[..boundary].to_vec();
             state.chat_cache.clear();
+            state.char_cache.clear();
             state.messages_loaded = true;
             state.cache_epoch = state.cache_epoch.wrapping_add(1);
             crate::providers::config_provider::clear_session_wire_cache(id);
@@ -11715,12 +11810,9 @@ impl Engine {
                     let _ = self.cancel_inbox(sid, &inbox_id);
                 }
                 store.cancel_session_quiet(sid);
-                lock_unpoisoned(&self.cancelled).insert(sid.clone());
+                self.mark_cancelled(sid);
             }
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            while subtree.iter().any(|sid| self.is_running(sid)) && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.wait_until_all_idle(&subtree)).await;
             for sid in &subtree {
                 store.cancel_session_quiet(sid);
             }
@@ -12180,11 +12272,8 @@ impl Engine {
         if let Some(store) = self.jobs_store() {
             store.cancel_session_quiet(child_id);
         }
-        lock_unpoisoned(&self.cancelled).insert(child_id.to_string());
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while self.is_running(child_id) && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        self.mark_cancelled(child_id);
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.wait_until_idle(child_id)).await;
         let pending: Vec<String> = self
             .list_inbox(child_id)
             .iter()
@@ -12226,12 +12315,9 @@ impl Engine {
                     let _ = self.cancel_inbox(sid, &inbox_id);
                 }
                 store.cancel_session_quiet(sid);
-                lock_unpoisoned(&self.cancelled).insert(sid.clone());
+                self.mark_cancelled(sid);
             }
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            while subtree.iter().any(|sid| self.is_running(sid)) && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.wait_until_all_idle(&subtree)).await;
             for sid in &subtree {
                 store.cancel_session_quiet(sid);
             }
@@ -12538,7 +12624,7 @@ impl Engine {
                         let _ = self.cancel_inbox(sid, &inbox_id);
                     }
                     store.cancel_session_quiet(sid);
-                    lock_unpoisoned(&self.cancelled).insert(sid.clone());
+                    self.mark_cancelled(sid);
                 }
                 let still_busy = subtree.iter().any(|sid| {
                     self.is_running(sid)
@@ -12960,6 +13046,47 @@ impl Engine {
 
     pub fn is_running(&self, id: &str) -> bool {
         lock_unpoisoned(&self.running).contains(id) && !lock_unpoisoned(&self.cancelled).contains(id)
+    }
+
+    fn finish_running(&self, id: &str) {
+        lock_unpoisoned(&self.running).remove(id);
+        self.running_changed.notify_waiters();
+    }
+
+    pub fn mark_cancelled(&self, id: &str) {
+        lock_unpoisoned(&self.cancelled).insert(id.to_string());
+        self.running_changed.notify_waiters();
+    }
+
+    fn clear_cancelled(&self, id: &str) {
+        lock_unpoisoned(&self.cancelled).remove(id);
+        self.running_changed.notify_waiters();
+    }
+
+    /// Wait until `is_running(id)` is false without periodic polling.
+    pub async fn wait_until_idle(&self, id: &str) {
+        loop {
+            let notified = self.running_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_running(id) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Wait until none of `ids` is running, without periodic polling.
+    pub async fn wait_until_all_idle(&self, ids: &[String]) {
+        loop {
+            let notified = self.running_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !ids.iter().any(|id| self.is_running(id)) {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
