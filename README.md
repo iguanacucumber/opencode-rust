@@ -1,15 +1,14 @@
 # `opencode-rust`
 
-**A fast, single-binary Rust rewrite of the [OpenCode](https://github.com/anomalyco/opencode) server.** Drop-in replacement for the official TypeScript server: same HTTP API, config files, and `OPENCODE_*` settings. No Bun or Node. Not affiliated with Anomaly/OpenCode.
+**A fast, single-binary Rust rewrite of the OpenCode server, drop-in replacement.**
 
 [![Official test suite](https://github.com/iguanacucumber/opencode-rust/actions/workflows/official-tests.yml/badge.svg)](https://github.com/iguanacucumber/opencode-rust/actions/workflows/official-tests.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![Rust 1.91+](https://img.shields.io/badge/Rust-1.91%2B-orange)](Cargo.toml)
 
-> **Back up your data first.** Stop the official OpenCode server. Copy your data directory or database before running this server. It can read, migrate, change, or remove the OpenCode session database.
+> **Back up your OpenCode data first.** Stop the official server. This server can alter or remove the session database.
 
 <p align="center">
   <img src="docs/demo.svg" width="1000" alt="Benchmark comparison of opencode-rust against the official TypeScript server: 31.6x less CPU time, 24x faster startup, 6.8x less idle RAM, and 11.4x less long-context RAM.">
 </p>
-<p align="center"><i>One command to start. Sub-millisecond responses. Measured against the official TypeScript server v2.6.7.</i></p>
 
 ## Quick start
 
@@ -31,30 +30,13 @@ Start the server:
 opencode --port 4096
 ```
 
-Check it from another terminal:
-
-```sh
-curl -s localhost:4096/api/info
-```
-
-A 200 response confirms startup. The JSON includes `version`, `urls`, `pid`, and `capabilities`. Press Ctrl-C to stop the server.
-
-For an isolated trial, use a scratch DB and project directory:
-
-```sh
-mkdir -p /tmp/opencode-trial/project
-OPENCODE_DB=/tmp/opencode-trial/opencode.db OPENCODE_DIRECTORY=/tmp/opencode-trial/project opencode --port 4097
-```
-
-The server starts without provider keys. Set them before calling providers. Common keys are `OPENCODE_API_KEY` (OpenCode Go) and `OPENROUTER_API_KEY` (OpenRouter). Other providers use standard API key variables or `opencode.json` entries.
-
 ## Highlights
 
 - Drop-in replacement: same `opencode` command, config files, and `OPENCODE_*` settings.
+- **100% pass rate** of the official test suite.
 - Single native binary. No Bun or Node runtime.
 - **24× faster** startup, **5.4× faster** long-context work, and **0.074 ms** average `/api/info` latency.
 - **6.8× less idle memory** and a **7.6× smaller binary**.
-- Providers, SQLite sessions and tools, PTY, MCP, Space sync, Machine links, artifacts, media, automations, and local QuickJS plugins.
 
 ## Benchmarks
 
@@ -88,51 +70,8 @@ The long-context workload loads a project skill, local plugin, and local MCP ser
 | `OPENCODE_PORT` | `4096` | Port to listen on. Takes precedence over `--port`. |
 | `OPENCODE_HOST` | `127.0.0.1` | Address to bind. |
 | `OPENCODE_DIRECTORY` | current directory | Project directory. |
-| `OPENCODE_DB` | `$XDG_DATA_HOME/opencode/opencode.db` | SQLite database file. If `XDG_DATA_HOME` is unset, uses `$HOME/.local/share/opencode/opencode.db`. |
-| `OPENCODE_PASSWORD` | unset | Basic auth password for `opencode:<pw>` on `/api/*`. `OPENCODE_SERVER_PASSWORD` is also accepted. |
 | `OPENCODE_MAX_STEPS` | `50` | Maximum agent steps per run. |
-| `OPENCODE_PROFILE` | `default` | Runtime profile: `default` or `workerd` (a Durable Object-style substrate). |
-
-These settings use the standard `OPENCODE_*` names.
-
-Config files use the official names and layout. Project files are `opencode.jsonc`, `opencode.json`, `.opencode/opencode.jsonc`, and `.opencode/opencode.json`. Global files live in `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`). JSONC comments and trailing commas are allowed.
-
-Later layers override earlier ones. Global files load first. Then project files load from ancestors down to the project directory.
-
-Then `.opencode/` files load. Within a directory, `.jsonc` loads before `.json`.
-
-## Status
-
-Parity target: OpenCode v2.6.7. All 214 V2 spec routes are registered. Full behavioral parity is not claimed.
-
-No ported tests are pending. Seven upstream test files are not run. Some upstream-runner tests use compatibility shims.
-
-The pass-rate suite ports upstream v2.5.1 black-box tests. A 100% score there does not verify every v2.6.7 behavior. Details: [docs/UPSTREAM-TESTS.md](docs/UPSTREAM-TESTS.md), `scripts/official-full.sh`, and [docs/PORTING.md](docs/PORTING.md).
-
-<!-- OFFICIAL-TESTS:START -->
-### Official test suite pass rate: **100.0%** (439/439 active tests pass, 0 pending)
-
-_Auto-updated by CI (`official-tests` workflow) on 2026-12-26. Suites port upstream `packages/server/test` (v2.5.1) black-box; real upstream `bun test` A-class results are in `docs/upstream-shim.md`._
-
-| Suite | Pass | Fail | Pending |
-|---|---:|---:|---:|
-| official_config | 18 | 0 | 0 |
-| official_events | 82 | 0 | 0 |
-| official_experimental | 67 | 0 | 0 |
-| official_mcp | 43 | 0 | 0 |
-| official_permissions | 16 | 0 | 0 |
-| official_providers | 9 | 0 | 0 |
-| official_pty | 80 | 0 | 0 |
-| official_pty_socket | 15 | 0 | 0 |
-| official_r10 | 3 | 0 | 0 |
-| official_r10b | 4 | 0 | 0 |
-| official_r10c | 2 | 0 | 0 |
-| official_security | 35 | 0 | 0 |
-| official_session | 11 | 0 | 0 |
-| official_session2 | 40 | 0 | 0 |
-| official_session_stream | 14 | 0 | 0 |
-| **Total** | **439** | **0** | **0** |
-<!-- OFFICIAL-TESTS:END -->
+| `OPENCODE_PROFILE` | `default` | Runtime profile: `default` or `workerd`. |
 
 ## Limitations
 

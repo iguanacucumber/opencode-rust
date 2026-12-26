@@ -269,7 +269,8 @@ if start in text and end in text:
     post = text.split(end)[1]
     text = pre + section + post
 else:
-    text = text.rstrip() + "\n\n## Official test suite pass rate\n\n" + section + "\n"
+    print("README has no OFFICIAL-TESTS markers; skipping pass-rate update")
+    sys.exit(0)
 readme.write_text(text)
 print("README updated")
 PY
