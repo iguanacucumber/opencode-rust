@@ -31,6 +31,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BENCH_PASSWORD = os.environ.get("BENCH_PASSWORD", "")
 
 MOCK_PROVIDER_CONFIG = "mock"
 MOCK_MODEL_ID = "mock-1"
@@ -57,6 +58,12 @@ def http_json(port, method, path, payload=None, timeout=120):
     url = f"http://127.0.0.1:{port}{path}"
     data = None
     headers = {"Accept": "application/json"}
+    if BENCH_PASSWORD:
+        import base64
+
+        headers["Authorization"] = (
+            "Basic " + base64.b64encode(f"opencode:{BENCH_PASSWORD}".encode()).decode()
+        )
     if payload is not None:
         data = json.dumps(payload, separators=(",", ":")).encode()
         headers["Content-Type"] = "application/json"
@@ -395,7 +402,7 @@ class MockProviderHandler(BaseHTTPRequestHandler):
                         (
                             f"call_img_{index}",
                             "read",
-                            {"filePath": state.image_files[index]},
+                            {"path": state.image_files[index]},
                         )
                     )
                 calls.append(("call_skill", "skill", {"id": SKILL_ID}))
@@ -491,9 +498,14 @@ PLUGIN_JS = r"""export default {
       editor.add({
         name: "bench_plugin",
         description: "Benchmark plugin echo",
-        input: {},
+        input: {
+          type: "object",
+          properties: { value: { type: "string" } },
+        },
         execute: async (input) => {
-          return "plugin-pong:" + (input && input.value ? input.value : "");
+          return {
+            content: "plugin-pong:" + (input && input.value ? input.value : ""),
+          };
         },
       });
     });
@@ -526,10 +538,47 @@ def build_seed_text(chars):
 
 
 def make_image_bytes(index, size):
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        return (
+            struct.pack(">I", len(data))
+            + kind
+            + data
+            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+        )
+
+    width = 8
+    height = 8
     header = b"\x89PNG\r\n\x1a\n"
-    unit = f"bench-image-{index}-0123456789abcdef-".encode()
-    body = (unit * ((size // len(unit)) + 2))[: max(size - len(header), 0)]
-    return header + body
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    row = b"\x00" + bytes((index * 31 + i) % 256 for i in range(width * 3))
+    idat = zlib.compress(row * height)
+    iend = chunk(b"IEND", b"")
+    base = [
+        header,
+        chunk(b"IHDR", ihdr),
+        chunk(b"IDAT", idat),
+        iend,
+    ]
+    base_size = sum(len(part) for part in base)
+    if size < base_size:
+        raise ValueError(f"image size {size} too small for PNG header ({base_size})")
+    padding = size - base_size
+    if padding >= 12:
+        keyword = b"Comment\x00"
+        text_len = padding - 12 - len(keyword)
+        unit = b"bench-padding-"
+        text = keyword + (unit * (text_len // len(unit) + 1))[:text_len]
+        return (
+            header
+            + chunk(b"IHDR", ihdr)
+            + chunk(b"tEXt", text)
+            + chunk(b"IDAT", idat)
+            + iend
+        )
+    return b"".join(base)[:size]
 
 
 def setup_workdir(tmp, images, image_bytes, mock_port):
@@ -658,23 +707,8 @@ def verify_workload(port, session_id, state, args):
         raise RuntimeError(
             f"only {state.max_active_children} subagent requests were concurrent (expected {args.subagents})"
         )
-    jobs_body = expect_json(
-        port,
-        "GET",
-        f"/api/experimental/job?sessionID={session_id}&kind=subagent",
-    )
-    jobs = jobs_body.get("data") if isinstance(jobs_body, dict) else None
-    completed_jobs = [
-        job
-        for job in (jobs or [])
-        if isinstance(job, dict)
-        and job.get("kind") == "subagent"
-        and job.get("status") == "completed"
-    ]
-    if len(completed_jobs) < args.subagents:
-        raise RuntimeError(
-            f"expected {args.subagents} completed subagent jobs, got {len(completed_jobs)}: {jobs!r}"
-        )
+    # Subagent completion is verified from the tool parts and synthetic
+    # notices below; the job list may already be consumed by the final wake.
     status, messages_body = http_json(
         port,
         "GET",
@@ -838,6 +872,11 @@ def main():
         help="bytes per generated PNG fixture (default: 262144)",
     )
     parser.add_argument(
+        "--official",
+        action="store_true",
+        help="benchmark the official OpenCode CLI (serve subcommand)",
+    )
+    parser.add_argument(
         "--keep-tmp", action="store_true", help="keep temp fixtures/logs for debugging"
     )
     args = parser.parse_args()
@@ -850,6 +889,8 @@ def main():
         parser.error(
             "images, subagents, context-tokens and image-bytes must be positive"
         )
+    if args.official and not BENCH_PASSWORD:
+        parser.error("--official requires BENCH_PASSWORD")
 
     binary = os.path.abspath(args.bin)
     if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
@@ -869,49 +910,67 @@ def main():
         mock.start()
         setup_workdir(tmp, args.images, args.image_bytes, mock.port)
 
-        env = os.environ.copy()
-        for key in (
-            "OPENCODE_API_KEY",
-            "OPENCODE_GO_API_KEY",
-            "OPENROUTER_API_KEY",
-            "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "GOOGLE_API_KEY",
-            "GEMINI_API_KEY",
-            "XAI_API_KEY",
-            "OPENCODE_FLAGS",
-            "OPENCODE_RUST_MEDIA_BLOB",
-        ):
-            env.pop(key, None)
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith(
+                (
+                    "OPENCODE_",
+                    "OPENAI_",
+                    "ANTHROPIC_",
+                    "GOOGLE_",
+                    "GEMINI_",
+                    "OPENROUTER_",
+                    "XAI_",
+                    "AWS_",
+                )
+            )
+        }
+        for directory in ("home", "state", "config", "data", "empty-config"):
+            os.makedirs(os.path.join(tmp, directory), exist_ok=True)
         # Keep the background models.dev refresh from adding network/parse noise
         # (and from touching the host cache) during the measured workload.
         env.update(
             {
+                "HOME": os.path.join(tmp, "home"),
                 "OPENCODE_RUST_PORT": str(args.port),
                 "OPENCODE_RUST_HOST": "127.0.0.1",
                 "OPENCODE_RUST_DB": os.path.join(tmp, "opencode-rust.db"),
                 "OPENCODE_RUST_DIRECTORY": tmp,
                 "OPENCODE_RUST_GLOBAL_CONFIG_DIR": os.path.join(tmp, "empty-global"),
                 "OPENCODE_RUST_SYSTEM_CONFIG_DIR": os.path.join(tmp, "empty-system"),
-                "OPENCODE_RUST_PASSWORD": "",
+                "OPENCODE_RUST_PASSWORD": BENCH_PASSWORD,
                 "OPENCODE_RUST_VERSION": "",
+                "OPENCODE_PASSWORD": BENCH_PASSWORD,
+                "OPENCODE_CONFIG_DIR": os.path.join(tmp, "empty-config"),
+                "OPENCODE_DISABLE_MODELS_FETCH": "1",
                 "XDG_CACHE_HOME": os.path.join(tmp, "cache"),
                 "XDG_CONFIG_HOME": os.path.join(tmp, "config"),
                 "XDG_DATA_HOME": os.path.join(tmp, "data"),
+                "XDG_STATE_HOME": os.path.join(tmp, "state"),
                 "HTTPS_PROXY": "http://127.0.0.1:9",
                 "https_proxy": "http://127.0.0.1:9",
+                "HTTP_PROXY": "http://127.0.0.1:9",
+                "http_proxy": "http://127.0.0.1:9",
+                "NO_PROXY": "127.0.0.1,localhost",
+                "no_proxy": "127.0.0.1,localhost",
             }
         )
-        env.pop("OPENCODE_RUST_CHANNEL", None)
         env.pop("RUST_SHIM_CHANNEL", None)
+        command = (
+            [binary, "serve", "--hostname", "127.0.0.1", "--port", str(args.port)]
+            if args.official
+            else [binary]
+        )
         log_file_path = os.path.join(tmp, "server.log")
         log_handle = open(log_file_path, "wb")
         proc = subprocess.Popen(
-            [binary],
+            command,
             stdin=subprocess.DEVNULL,
             stdout=log_handle,
             stderr=subprocess.STDOUT,
             env=env,
+            cwd=tmp,
             start_new_session=True,
         )
         log_handle.close()
