@@ -2736,7 +2736,7 @@ globalThis.__opencode_make_ctx = (options, locationDirectory, version) => {
     rpc: rpcFn,
     location: { directory: locationDirectory },
     options: options === undefined ? {} : options,
-    app: { version: version || "0.1.0" },
+    app: { version: version || "1.0.0" },
     session: __hostile("session"),
     storage: __hostile("storage"),
     agent: __hostile("agent"),

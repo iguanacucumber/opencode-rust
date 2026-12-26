@@ -33,7 +33,7 @@ opencode --port 4096
 - **100% pass rate of the official test suite. 442 / 442 tests.**
 - Single native binary. No Bun or Node runtime.
 - **24× faster** startup and **5.4× faster** long-context work.
-- **6.8× less idle memory** and a **9.0× smaller binary**.
+- **6.8× less idle memory** and a **9.1× smaller binary**.
 
 ## Benchmarks
 
@@ -48,7 +48,7 @@ The official binary was `opencode v2.6.7`. Lower is better in every row.
 | Cold startup to first `/api/info` 200 | **6.4 ms** | 153.6 ms |
 | Idle RSS (ready + 0.2 s) | **20.9 MiB** | 142.1 MiB |
 | RSS after warming `/api/model` | **21.1 MiB** | 289.3 MiB |
-| Binary size | **28.8 MiB** | 258.7 MiB |
+| Binary size | **28.4 MiB** | 258.7 MiB |
 | Long-context workload wall time (200K ctx, 8 × 256 KB images, 8 parallel subagents; median of 3) | **232.3 ms** | 1,265.9 ms |
 | Long-context workload peak RSS | **48.8 MiB** | 558.7 MiB |
 | Long-context workload final RSS | **44.2 MiB** | 535.5 MiB |
