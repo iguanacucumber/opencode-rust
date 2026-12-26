@@ -10,7 +10,7 @@ This is a drop-in replacement for the official TypeScript server. Install it as 
 
 Keep your existing config files and `OPENCODE_*` settings. The server checks `OPENCODE_*` names first. Legacy `OPENCODE_RUST_*` names still work.
 
-![Terminal demo: opencode starts in 6.4 ms, uses 20.9 MiB idle RSS, and answers /api/info in 0.07 ms](docs/readme-demo.svg)
+![Terminal demo: opencode starts in 6.4 ms with 20.9 MiB idle RSS and answers /api/info in 0.07 ms. Comparison bars show 24x faster startup and 6.8x less memory than the official server.](docs/readme-demo.svg)
 
 ## Quick start
 
