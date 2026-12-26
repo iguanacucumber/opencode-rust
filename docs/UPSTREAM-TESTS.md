@@ -1,4 +1,6 @@
-# Upstream tests — master tracker (69 files)
+# Upstream tests — master tracker (75 files at v2.6.7; historical v2.5.1 tables below)
+
+**v2.6.7 test-suite update (2026-12-27):** the current upstream source of truth is `anomalyco/opencode` @ v2.6.7 (`e78283a`), whose `packages/server/test` has 75 `*.test.ts` files (v2.5.1 had 69; `env-secret.test.ts` was removed). The Rust ported suite now tracks v2.6.7: `tests/official_v267.rs` adds the v2.6.7 ETag middleware, deleted-location session-permission-list and HTTP/1.1 keep-alive tests; v2.6 additions already covered by active Rust suites include session assets, scratch/projectless sessions, video restart recovery, integration OAuth attempts, speech/transcription generation, voice location discovery, v2.6 flags, pairing/auth changes, gzip event streams and quiet job cancel. The dated v2.5.1 tracker sections below are retained as history.
 
 Round-4 subagent 23/24 (docs only); Round-8 subagent 23/24 update
 (docs only: totals + B-run rows only, other rows unchanged). Sources,

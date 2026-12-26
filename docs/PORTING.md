@@ -1,6 +1,6 @@
 # Porting notes (port-to-rust companion to PARITY-CONTRACT.md)
 
-Source: anomalyco/opencode @ v2.5.1 (TypeScript/Effect). Target: standalone Rust binary (end state A).
+Source: anomalyco/opencode @ v2.6.7 (TypeScript/Effect). Target: standalone Rust binary (end state A).
 
 ## Current implementation status (post-r48 feature + refactor pass)
 
@@ -49,7 +49,7 @@ Round 4 end / round 5 facts (supersede earlier-round numbers below):
 - Release bench (docs/PERF.md, `target/release`, single machine): idle RSS 88.6 MB (88,652 KiB) vs cold TS baseline 133.5 MB (133,508 KiB VmRSS, same machine); `/api/model` 2.7 ms avg (2.72 ms, pre-serialized cached body), `/api/info` 0.15 ms avg. Caveats: idle RSS is dominated by startup catalog parse retention (415 models from models.dev); the loaded TS service (~944-965 MiB, hours of real workload) is not like-for-like and must not be quoted as the baseline — only the cold-idle comparison above is.
 - CI: `.github/workflows/official-tests.yml` ("Official test suite") runs the official suites on push/PR/manual dispatch; green runs recorded (workflow updates the README pass-rate section on main). CI green covers the active official tests only — not the 98 pending.
 - Earlier live smokes (round 1-2, historical): OpenRouter session create -> prompt (async inbox) -> assistant `smoke-ok` persisted via message list. PASS. Live Go smoke pending OPENCODE_API_KEY env (OAuth credential not reused). Earlier debug-bench figures (13.4 MiB idle, /api/model 0.47 ms) are superseded by the release numbers above and are not comparable (debug `opt-level 0`, smaller catalog then).
-- Official upstream suite (74 files in packages/server/test at v2.5.1): ported black-box per-file + bun shim; results in docs/official-classification.md, docs/upstream-shim.md, and docs/UPSTREAM-TESTS.md. Report passes against explicit denominators, not percentages alone.
+- Official upstream suite (75 files in packages/server/test at v2.6.7): ported black-box per-file + bun shim; results in docs/official-classification.md, docs/upstream-shim.md, and docs/UPSTREAM-TESTS.md. Report passes against explicit denominators, not percentages alone. Historical round notes below retain the v2.5.1 checkout facts for their dates.
 
 ### Round 6 verification (2026-12-12; supersedes the round 4/5 numbers above)
 

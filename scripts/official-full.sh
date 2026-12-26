@@ -3,8 +3,11 @@
 # Bash only. This script never runs tests itself: --run-a/--run-b/--run-c
 # exec the respective delegate scripts (scripts/upstream-{a,b,c}.sh).
 #
-# Embedded list derived 2026-12-12 from
-#   ls /tmp/opencode/upstream/packages/server/test/*.test.ts   (69 files)
+# Embedded list refreshed 2026-12-27 from upstream v2.6.7
+#   ls /tmp/opencode/upstream/packages/server/test/*.test.ts   (75 files)
+# Historical v2.5.1 derivation (69 files) and classification counts in the
+# comments below are kept for context; new v2.6.7 rows are marked NOT-RUN
+# where the upstream bun runner is not wired, with their Rust test port noted.
 # Classification per docs/official-classification.md (A=18, B=2, C=49)
 # refreshed by docs/r10-cclass.md (C Yes/Partial/No post-shim runnability)
 # and docs/r11-structural.md (media Partial->Yes*, usage Partial*).
@@ -94,6 +97,7 @@ ROWS=(
 	"codemode-api.test.ts|C|upstream-c|Shim createRoutes HttpRouter forwards to dedicated Rust (r46 1/1); CodeModeApi.fetch reaches Rust main routes directly; /api/codemode/fetch transport parity also tested"
 	"config.test.ts|A|upstream-a|Real HTTP via startServer; opencode.json on disk; schema decode assertion-side only"
 	"cors.test.ts|C|upstream-b|Direct isAllowedCorsOrigin unit (r10 No); in upstream-b.sh FILES but vacuous TS evidence, Rust not under test"
+	"etag.test.ts|C|NOT-RUN|v2.6.7 middleware unit + live HTTP validators; Rust port in tests/official_v267.rs + http_cache unit tests"
 	"defect-response.test.ts|C|upstream-c|r51 Rust-served: gated fixture dedicated spawn + fake Database seam (allowlisted SQL on Rust conn) + log bridge (3/3)"
 	"event-feed.test.ts|C|NOT-RUN|Permanent: in-process encode counter/throwing encoder/failure instances, no HTTP surface; wire legs active in official_events (encode-once + encoding-failure flipped r53 via seams)"
 	"fetch-option.test.ts|C|upstream-c|r52 Rust-served: gate invert (RUST_SHIM_FETCH_OPTION=1) + token loopback embedder-fetch bridge; Rust owns protocol/status (1/1)"
@@ -104,6 +108,7 @@ ROWS=(
 	"generate.test.ts|C|upstream-b|r48 Rust Generate seam: fake Generate config-model outcome reported to Rust; Rust text handler + base-config model (2/2)"
 	"handler-policy.test.ts|C|upstream-c|r50 Rust-served: env-gated session-error shim reports to handler_policy seam; Rust owns error bodies/refs (2/2)"
 	"heap-dump.test.ts|A|upstream-a|POST /api/debug/heap-dump via ServerFetch.make; Global replace is tmp-root plumbing only"
+	"integration-oauth.test.ts|C|NOT-RUN|v2.6.7 OAuth attempt survival; Rust port in tests/official_security.rs"
 	"integration-policy.test.ts|C|upstream-b|Shim createRoutes HttpRouter forwards to dedicated Rust (r46 1/1); Rust filters integrations/providers under policies"
 	"job.test.ts|C|upstream-c|r48 Rust job_override seam: per-request backgroundJobs snapshot reported by shim; Rust filter/session/error shapes (1/1)"
 	"machine-iroh.test.ts|C|upstream-c|r54 Rust-served wire legs: gated Testing capture + listen-head emulation + /proc UDP discovery; TS worker dials Rust endpoint over real QUIC (12/12; pure-unit legs TS-fixture)"
@@ -129,15 +134,19 @@ ROWS=(
 	"request-site.test.ts|C|upstream-b|Test 1 black-box via startServer; test 2 direct RequestSite.rejected unit vacuous (r10 Partial)"
 	"request-tracing.test.ts|C|upstream-c|r51 Rust-served: gated withoutParentSpan tracer-wrap verified against Rust W3C seam + process.ts tracer proxy (2/2)"
 	"rpc-handler-errors.test.ts|C|upstream-c|r48 Rust rpc_override seam: zero-override embedded forwards to Rust; shim captures ctx.rpc.register and reports per-request outcomes; Rust 500 rpc.internal mapping (2/2)"
+	"scratch.test.ts|C|NOT-RUN|v2.6.7 projectless scratch locations/sessions; Rust port in tests/official_session2.rs"
+	"server-info.test.ts|C|NOT-RUN|v2.6.7 connectionURLs unit; Rust port in src/server_info.rs unit tests"
 	"schema-error.test.ts|C|upstream-c|r48 Rust encoding-failure seam: Rust 500 UnknownError + ref, Rust 400 Payload decode (1/1)"
 	"service-status.test.ts|C|upstream-c|r50 Rust-served: env-gated Status.make wrapper reports to service_status seam; Rust SharedServiceStatus transitions (3/3)"
 	"session-admit-location.test.ts|C|upstream-c|r48 createEmbeddedRoutes Rust forwarder: Rust synthetic/compact/inbox routes + Session create/inbox HTTP proxies; Location keys read Rust /api/debug/location (1/1)"
+	"session-asset.test.ts|C|NOT-RUN|v2.6.7 server-side asset index/events/filters; Rust port in tests/official_events.rs"
 	"session-create.test.ts|A|upstream-a|HTTP create/read via ServerFetch handler; schema decode assertion-side"
 	"session-delete-interactions.test.ts|A|upstream-a|HTTP via fixture/interactions polling helper; no service injection"
 	"session-diff.test.ts|C|upstream-b|r48 Rust session_diff_execution seam: shim wake+capture reported per prompt; Rust canonical turn rows + diff validation (1/1)"
 	"session-form.test.ts|A|upstream-a|HTTP form lifecycle via ServerFetch handler"
 	"session-import.test.ts|A|upstream-a|Raw handler POST/GET import; Session.Info decode assertion-side"
 	"session-instances.test.ts|C|upstream-c|r49 Rust-served: gate (AI+SessionRunnerModel+Instance) + single-compile TS Session transport + outcome seams + per-instance form/permission partitioning (1/1)"
+	"session-permission-list.test.ts|C|NOT-RUN|v2.6.7 deleted-location permission list; Rust port in tests/official_v267.rs"
 	"session-move-interactions.test.ts|A|upstream-a|HTTP via fixture/interactions polling helper"
 	"session-shell.test.ts|C|upstream-c|Rust-served 503s behind shim spawn-env translation (OPENCODE_RUST_NO_EXECUTION_PLANE=1); no shim intercept (2/2)"
 	"session-unarchive.test.ts|A|upstream-a|HTTP via ServerFetch handler/client"
@@ -149,6 +158,7 @@ ROWS=(
 	"sse-failure.test.ts|C|NOT-RUN|Permanent: test-local fake HttpApi + mock HttpClient, no server SUT in path; reserved-failure wire leg flipped r53 via session_log_failure seam, client-propagation leg pending"
 	"usage.test.ts|C|upstream-b|r48 Rust UsageLimits seam: injected get() outcome reported to Rust; Rust envelope/null/503 mapping (3/3)"
 	"vcs.test.ts|C|upstream-c|r48 Rust vcs_override seam: per-request provider init/base outcomes reported by shim; Rust 501/503/bare-data shapes (6 pass/1 skip)"
+	"video-restart.test.ts|C|NOT-RUN|v2.6.7 durable video job restart/output/notice; Rust port in tests/official_events.rs + tests/upstream_video_recovery.rs"
 	"video-generate.test.ts|C|upstream-c|r48 Rust video_override seam: shim probes fake provider bytes once; Rust job/blob lifecycle, restart reads, Range/ETag (2/2)"
 	"voice.test.ts|C|upstream-c|r48 Rust voice_override seam: boot-probed fake Voice outcomes; Rust bare-data shapes + error mapping (1/1)"
 	"workerd-machine-link.test.ts|C|NOT-RUN|Permanent (r47, re-assessed r66): JS-object WebSocketPair SUT + throwing-object legs structural; Rust pair emulation exists in src/workerd.rs but unwired in binary link path, cold-boot resume crypto-structural (snow keys); CR/BB mirrors labeled in r66"

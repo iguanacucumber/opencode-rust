@@ -454,3 +454,72 @@ pub async fn keepalive_middleware(req: Request, next: Next) -> Response {
     }
     resp
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weak_etag_is_url_safe_sha256_quoted() {
+        let etag = weak_etag(b"hello");
+        assert!(etag.starts_with("W/\""));
+        assert!(etag.ends_with('"'));
+        let inner = &etag[3..etag.len() - 1];
+        assert_eq!(inner.len(), 43);
+        assert!(inner.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')));
+    }
+
+    #[test]
+    fn if_none_match_matches_upstream_list_rules() {
+        let etag = weak_etag(b"payload");
+        let strong = &etag[2..];
+        for value in [
+            etag.clone(),
+            strong.to_string(),
+            "*".to_string(),
+            format!("\"other\", {etag}"),
+            format!("w/{strong}"),
+        ] {
+            assert!(matches_if_none_match(Some(&value), &etag), "must match {value:?}");
+        }
+        for value in [
+            "W/\"different\"",
+            "W/\"a,*,b\"",
+            "\"foo, bar\"",
+            "\"unclosed, *",
+            &format!("{etag}, \"unclosed"),
+            "\"other\", *",
+            "\"a\" \"b\"",
+        ] {
+            assert!(!matches_if_none_match(Some(value), &etag), "must miss {value:?}");
+        }
+        assert!(!matches_if_none_match(None, &etag));
+    }
+
+    #[test]
+    fn vary_merge_preserves_existing_tokens_and_wildcard() {
+        let merged = merge_vary(
+            Some("Origin, accept-encoding"),
+            &["Accept-Encoding", "Authorization", "X-OpenCode-Directory"],
+        );
+        assert_eq!(merged, "Origin, accept-encoding, Authorization, X-OpenCode-Directory");
+        assert_eq!(merge_vary(Some("Origin, *"), &["Accept-Encoding"]), "*");
+        assert_eq!(
+            merge_vary(None, &["Accept-Encoding", "Authorization"]),
+            "Accept-Encoding, Authorization"
+        );
+    }
+
+    #[test]
+    fn cacheable_paths_and_accept_encoding_skip_rules() {
+        assert!(cacheable_path("/api/model"));
+        assert!(cacheable_path("/api/config"));
+        assert!(!cacheable_path("/api/event"));
+        assert!(!cacheable_path("/api/config/secret"));
+        assert!(!cacheable_path("/api/config;anything"));
+        assert!(accepts_explicit_gzip(Some("gzip")));
+        assert!(!accepts_explicit_gzip(Some("gzip;q=0")));
+        assert!(!accepts_explicit_gzip(Some("*")));
+        assert!(!accepts_explicit_gzip(None));
+    }
+}
