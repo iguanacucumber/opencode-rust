@@ -36,7 +36,7 @@ portable-pty = "0.9"
 # Network interface enumeration for /api/info connection URLs (already in the lock graph via portable-pty).
 nix = { version = "0.28", default-features = false, features = ["net"] }
 hmac = "0.12"
-sha2 = "0.10"
+sha2 = "0.11"
 # Machine-link Noise transport cipher state (compile-time identical to the
 # AES-GCM implementation snow already pulls in): exported/resumable transport
 # keys for workerd cold-boot resume (docs/r87-*.md).
