@@ -1,7 +1,7 @@
 name: Official test suite
 
-# Runs the upstream-derived official suites (tests/official_*.rs) and keeps
-# the pass-rate section of README.md up to date.
+# Runs the upstream-derived official suites (tests/official_*.rs), unit tests,
+# and formatting checks.
 
 on:
   push:
@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: official-tests-${{ github.ref }}
@@ -29,51 +29,12 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      # Code actions spawn `bun -e` (routes_misc/automation.rs); ubuntu
-      # runners don't preinstall Bun.
-      - name: Install Bun (code actions)
-        uses: oven-sh/setup-bun@v2
-
-      - name: Run official suites and update README pass rate
-        id: run
-        continue-on-error: true
+      - name: Run official suites
         env:
           CARGO_BUILD_JOBS: "2"
         run: |
-          set +e
           chmod +x scripts/official-pass-rate.sh
           ./scripts/official-pass-rate.sh
-          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
-
-      - name: Commit updated pass rate to README
-        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.run.outputs.exit_code != ''
-        run: |
-          if git diff --quiet -- README.md; then
-            echo "README pass rate unchanged"
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add README.md
-          git commit -m "docs: update official test suite pass rate [skip ci]"
-          # Stack on whatever landed meanwhile (e.g. benchmark bot commit).
-          for attempt in 1 2 3; do
-            git fetch origin main
-            git rebase origin/main || exit 1
-            if git push; then
-              exit 0
-            fi
-            echo "push attempt $attempt failed; retrying"
-            sleep 5
-          done
-          echo "failed to push pass-rate commit after retries"
-          exit 1
-
-      - name: Fail if any official test failed
-        if: steps.run.outputs.exit_code != '0'
-        run: |
-          echo "Official test suites failed (see log above). README pass rate was still updated when on main."
-          exit 1
 
   # Unit/integration suites. Runs in parallel with the official suites and
   # mirrors the MSRV declared in Cargo.toml (rust-version = "1.91").
@@ -87,16 +48,15 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.91.0
+          components: rustfmt
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
           key: cargo-test
 
-      # Code actions spawn `bun -e` (routes_misc/automation.rs); ubuntu
-      # runners don't preinstall Bun, so those tests timed out in CI.
-      - name: Install Bun (code actions)
-        uses: oven-sh/setup-bun@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
 
       - name: Run cargo test
         env:
