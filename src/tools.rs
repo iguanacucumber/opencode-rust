@@ -3714,7 +3714,7 @@ fn execute_text(name: &str, args: &Value, cwd: &Path, content: &mut Option<Vec<V
                     let mut out = format!("Read file {file_path}, lines {start_line}-{end_line}{past_suffix}");
                     for (index, line) in selected.iter().enumerate() {
                         out.push('\n');
-                        out.push_str(&format!("{}: {line}", start_line + index));
+                        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{}: {line}", start_line + index));
                     }
                     if end_idx < total {
                         out.push_str(&format!("\n[Output truncated. Continue reading with offset: {}]", end_idx + 1));

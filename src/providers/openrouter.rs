@@ -423,11 +423,11 @@ fn responses_message_item(role: &str, text: &str) -> Value {
 /// Normalise a `tool_calls` value to the list of individual call objects:
 /// an array as-is, a single object wrapped in a one-element list, `null`
 /// as empty. Any other shape is an error.
-fn tool_call_values(tool_calls: &Value) -> anyhow::Result<Vec<Value>> {
+fn tool_call_values(tool_calls: &Value) -> anyhow::Result<&[Value]> {
     match tool_calls {
-        Value::Array(calls) => Ok(calls.clone()),
-        Value::Object(_) => Ok(vec![tool_calls.clone()]),
-        Value::Null => Ok(Vec::new()),
+        Value::Array(calls) => Ok(calls.as_slice()),
+        Value::Object(_) => Ok(std::slice::from_ref(tool_calls)),
+        Value::Null => Ok(&[]),
         _ => anyhow::bail!("openrouter responses: tool_calls must be a JSON array or object"),
     }
 }
@@ -555,15 +555,15 @@ fn responses_input_items_with_custom(
         let mut emitted_call = false;
         if let Some(tool_calls) = &message.tool_calls {
             for call in tool_call_values(tool_calls)? {
-                let name = crate::providers::freeform::custom_call_name(&call);
+                let name = crate::providers::freeform::custom_call_name(call);
                 if let Some(custom) = name.and_then(|name| customs.get(name)) {
-                    let item = custom_tool_call_item(&call, custom)?;
+                    let item = custom_tool_call_item(call, custom)?;
                     if let Some(call_id) = item.get("call_id").and_then(Value::as_str) {
                         custom_call_ids.insert(call_id.to_owned());
                     }
                     input.push(item);
                 } else {
-                    input.push(function_call_item(&call)?);
+                    input.push(function_call_item(call)?);
                 }
                 emitted_call = true;
             }

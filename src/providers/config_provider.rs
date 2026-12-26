@@ -3197,7 +3197,7 @@ struct CachedWireMessage {
 
 #[derive(Default)]
 struct WireCacheState {
-    entries: HashMap<String, HashMap<(u64, u64, u64), CachedWireMessage>>,
+    entries: HashMap<String, HashMap<(u64, u64, u64), Arc<CachedWireMessage>>>,
     order: VecDeque<(String, u64, u64, u64)>,
     bytes: usize,
 }
@@ -3284,12 +3284,16 @@ pub(crate) fn clear_session_wire_cache(session_id: &str) {
     state.order.retain(|(session, _, _, _)| session != session_id);
 }
 
-fn wire_cache_get(session_id: &str, key: (u64, u64, u64)) -> Option<CachedWireMessage> {
+fn wire_cache_get_many(session_id: &str, keys: &[(u64, u64, u64)]) -> Vec<Option<Arc<CachedWireMessage>>> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
     let guard = WIRE_CACHE.lock().unwrap_or_else(|err| err.into_inner());
-    guard.entries.get(session_id).and_then(|entries| entries.get(&key)).cloned()
+    let entries = guard.entries.get(session_id);
+    keys.iter().map(|key| entries.and_then(|entries| entries.get(key)).cloned()).collect()
 }
 
-fn wire_cache_insert(session_id: &str, key: (u64, u64, u64), entry: CachedWireMessage) {
+fn wire_cache_insert(session_id: &str, key: (u64, u64, u64), entry: Arc<CachedWireMessage>) {
     if entry.weight > WIRE_CACHE_MAX_BYTES {
         return;
     }
@@ -3480,17 +3484,25 @@ fn build_chat_body_cached(
     assembler.append_chunks(std::slice::from_ref(&template.prefix));
     let mut first_wire = true;
     let mut pending_parts: Vec<Vec<bytes::Bytes>> = Vec::new();
-    for (message, message_key) in messages.into_iter().zip(message_keys.iter().copied()) {
+    let cache_keys: Vec<(u64, u64, u64)> = message_keys
+        .iter()
+        .map(|message_key| (cache_epoch, scope, *message_key))
+        .collect();
+    let cached_entries = wire_cache_get_many(session_id, &cache_keys);
+    for ((message, cache_key), cached) in messages
+        .into_iter()
+        .zip(cache_keys)
+        .zip(cached_entries)
+    {
         if message.role != "tool" && message.role != "system" && !pending_parts.is_empty() {
             flush_wire_attachments(&mut assembler, &mut pending_parts, &mut first_wire);
         }
-        let cache_key = (cache_epoch, scope, message_key);
-        if let Some(entry) = wire_cache_get(session_id, cache_key) {
-            if let Some(main) = entry.main {
-                emit_wire_message(&mut assembler, &mut first_wire, &main);
+        if let Some(entry) = cached {
+            if let Some(main) = &entry.main {
+                emit_wire_message(&mut assembler, &mut first_wire, main);
             }
-            for part in entry.attachments {
-                pending_parts.push(part);
+            for part in &entry.attachments {
+                pending_parts.push(part.clone());
             }
         } else {
             let (main, attachments) = lower_openai_single_message_owned((*message).clone(), &customs);
@@ -3509,20 +3521,17 @@ fn build_chat_body_cached(
                     .iter()
                     .map(|chunks| chunks.iter().map(bytes::Bytes::len).sum::<usize>())
                     .sum::<usize>();
-            wire_cache_insert(
-                session_id,
-                cache_key,
-                CachedWireMessage {
-                    main: main_chunks.clone(),
-                    attachments: attachment_chunks.clone(),
+            let entry = Arc::new(CachedWireMessage {
+                main: main_chunks,
+                attachments: attachment_chunks,
                     weight,
-                },
-            );
-            if let Some(main) = main_chunks {
-                emit_wire_message(&mut assembler, &mut first_wire, &main);
+            });
+            wire_cache_insert(session_id, cache_key, Arc::clone(&entry));
+            if let Some(main) = &entry.main {
+                emit_wire_message(&mut assembler, &mut first_wire, main);
             }
-            for part in attachment_chunks {
-                pending_parts.push(part);
+            for part in &entry.attachments {
+                pending_parts.push(part.clone());
             }
         }
     }
@@ -3561,11 +3570,11 @@ fn anthropic_text_block(text: &str) -> Value {
 
 /// Normalise a `tool_calls` value: an array as-is, a single object wrapped,
 /// `null` as empty.
-fn tool_call_values(tool_calls: &Value) -> anyhow::Result<Vec<Value>> {
+fn tool_call_values(tool_calls: &Value) -> anyhow::Result<&[Value]> {
     match tool_calls {
-        Value::Array(calls) => Ok(calls.clone()),
-        Value::Object(_) => Ok(vec![tool_calls.clone()]),
-        Value::Null => Ok(Vec::new()),
+        Value::Array(calls) => Ok(calls.as_slice()),
+        Value::Object(_) => Ok(std::slice::from_ref(tool_calls)),
+        Value::Null => Ok(&[]),
         _ => anyhow::bail!("config anthropic: tool_calls must be a JSON array or object"),
     }
 }
@@ -3668,7 +3677,7 @@ fn anthropic_content_blocks(message: &ChatMessage) -> anyhow::Result<Vec<Value>>
     }
     if let Some(tool_calls) = &message.tool_calls {
         for call in tool_call_values(tool_calls)? {
-            let (id, name, input) = tool_call_parts(&call)?;
+            let (id, name, input) = tool_call_parts(call)?;
             blocks.push(json!({ "type": "tool_use", "id": id, "name": name, "input": input }));
         }
     }
@@ -3782,7 +3791,7 @@ fn google_content_parts(message: &ChatMessage) -> anyhow::Result<Vec<Value>> {
     }
     if let Some(tool_calls) = &message.tool_calls {
         for call in tool_call_values(tool_calls)? {
-            let (id, name, input) = tool_call_parts(&call)?;
+            let (id, name, input) = tool_call_parts(call)?;
             parts.push(json!({
                 "functionCall": {
                     "id": id,
@@ -4336,7 +4345,7 @@ pub fn build_bedrock_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[
             let mut blocks = bedrock_text_blocks(message.content.as_ref());
             if let Some(tool_calls) = &message.tool_calls {
                 for call in tool_call_values(tool_calls)? {
-                    let (id, name, input) = tool_call_parts(&call)?;
+                    let (id, name, input) = tool_call_parts(call)?;
                     blocks.push(json!({
                         "toolUse": {
                             "toolUseId": id,

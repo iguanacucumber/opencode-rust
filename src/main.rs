@@ -479,8 +479,9 @@ fn request_dir(s: &AppState, pairs: &[(String, String)], headers: &axum::http::H
 }
 
 fn loc_gate(dir: &str) -> Option<axum::response::Response> {
+    let err = config::location_error(dir)?;
     let _ = crate::location_tracker::prune_missing();
-    config::location_error(dir).map(|v| (StatusCode::NOT_FOUND, Json(v)).into_response())
+    Some((StatusCode::NOT_FOUND, Json(err)).into_response())
 }
 
 async fn location(
@@ -2671,16 +2672,31 @@ fn is_websocket_upgrade(req: &axum::extract::Request) -> bool {
 /// forward `x-opencode-test-peer`, trusted only when
 /// `OPENCODE_RUST_TRUST_PEER_HEADER=1` (the harness sets it for that file).
 fn request_peer_remote(req: &axum::extract::Request) -> bool {
+    static TRUST_PEER_HEADER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let trust_peer_header = *TRUST_PEER_HEADER
+        .get_or_init(|| std::env::var("OPENCODE_RUST_TRUST_PEER_HEADER").is_ok_and(|v| v == "1"));
     // The trusted test header wins over ConnectInfo: the harness spoofs
     // `remoteAddress` while the real socket is loopback.
-    if std::env::var("OPENCODE_RUST_TRUST_PEER_HEADER").is_ok_and(|v| v == "1") {
+    if trust_peer_header {
         if let Some(peer) = req.headers().get("x-opencode-test-peer").and_then(|v| v.to_str().ok()) {
             return peer_is_remote(peer);
         }
     }
     req.extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .is_some_and(|info| peer_is_remote(&info.0.ip().to_string()))
+        .is_some_and(|info| peer_ip_is_remote(info.0.ip()))
+}
+
+fn peer_ip_is_remote(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => !v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback())
+        }
+    }
 }
 
 fn peer_is_remote(peer: &str) -> bool {
@@ -2903,12 +2919,22 @@ fn unauthorized_response(req: &axum::extract::Request) -> axum::response::Respon
 
 /// Credential source shared by the `/api` auth gate and remote-access
 /// pairing check: an `auth_token` query credential wins over the Basic header.
+fn query_auth_token(raw: &str) -> Option<String> {
+    for kv in raw.split('&').filter(|kv| !kv.is_empty()) {
+        let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
+        let key_matches = !key.contains(['%', '+']) && key == "auth_token" || (key.contains(['%', '+']) && qdecode(key) == "auth_token");
+        if key_matches {
+            return Some(if value.contains(['%', '+']) { qdecode(value) } else { value.to_string() });
+        }
+    }
+    None
+}
+
 fn request_credentials(req: &axum::extract::Request) -> Option<(String, String)> {
     let query_token = req
         .uri()
         .query()
-        .map(parse_raw_query)
-        .and_then(|pairs| query_one(&pairs, "auth_token"))
+        .and_then(query_auth_token)
         .filter(|v| !v.is_empty());
     match query_token {
         Some(token) => b64_decode(token.trim())
@@ -3024,10 +3050,11 @@ async fn cors_and_site_middleware(
     // `experimental.server.pair` on `*`, requests from other machines and
     // from paired devices are refused. Password sign-in and loopback
     // requests are unaffected: clients on the same machine work normally.
+    let credentials = s.password.as_ref().and_then(|_| request_credentials(&req));
     let paired_session = s
         .password
         .as_ref()
-        .is_some_and(|pw| request_credentials(&req).is_some_and(|(u, p)| u == "opencode" && crate::pairing::verify_session(&p, pw)));
+        .is_some_and(|pw| credentials.as_ref().is_some_and(|(u, p)| u == "opencode" && crate::pairing::verify_session(p, pw)));
     if (request_peer_remote(&req) || paired_session)
         && crate::routes_misc::policy_match_effect(&s.directory, "experimental.server.pair", "*").as_deref() == Some("deny")
     {
@@ -3044,27 +3071,30 @@ async fn cors_and_site_middleware(
         // own single-use ticket instead of Basic. Keep this an EXACT route
         // list: substring matching previously exempted the ticket-MINT
         // endpoints too, allowing unauthenticated minting (r19 auth audit G1).
-        let query_pairs_now = req.uri().query().map(parse_raw_query).unwrap_or_default();
         let ticket_exempt_route = is_pty_ws_connect(path_now)
             || path_now == "/api/experimental/client-mcp"
             || path_now == "/api/experimental/machine/file/write"
             || path_now == "/api/experimental/machine/file/list";
         let ticket_exempt = (ticket_exempt_route
-            && query_single_nonempty(&query_pairs_now, "ticket").is_some())
+            && req
+                .uri()
+                .query()
+                .map(parse_raw_query)
+                .is_some_and(|pairs| query_single_nonempty(&pairs, "ticket").is_some()))
             // A machine file read may carry a signed ticket for the exact single
             // path query on GET/HEAD; duplicate or missing path/ticket params
             // authenticate nothing (upstream singleSearchParam + verifyFileTicket).
             || (path_now == "/api/experimental/machine/file/read"
                 && matches!(req.method(), &axum::http::Method::GET | &axum::http::Method::HEAD)
-                && match (
-                    query_single_nonempty(&query_pairs_now, "ticket"),
-                    query_single_nonempty(&query_pairs_now, "path"),
+                && req.uri().query().map(parse_raw_query).is_some_and(|pairs| match (
+                    query_single_nonempty(&pairs, "ticket"),
+                    query_single_nonempty(&pairs, "path"),
                 ) {
                     (Some(ticket), Some(path)) => {
                         crate::routes_misc::machine_ticket_valid(&ticket, &path, pw, crate::types::now_ms())
                     }
                     _ => false,
-                })
+                }))
             // Browser stream tunnel upgrades carry a short-lived attachment
             // ticket instead of credentials.
             || (path_now == "/api/experimental/browser/tunnel"
@@ -3078,7 +3108,9 @@ async fn cors_and_site_middleware(
         if (path_now == "/api" || path_now.starts_with("/api/")) && !path_now.starts_with("/auth/") && !is_preflight_now && !ticket_exempt {
             // Upstream credential source: an `auth_token` query value
             // (itself the base64 credential) wins over the Basic header.
-            let authorized = request_credential_authorized(&req, pw, &s.pairing);
+            let authorized = credentials
+                .as_ref()
+                .is_some_and(|(u, p)| credential_authorized(u, p, pw, &s.pairing));
             if !authorized {
                 return unauthorized_response(&req);
             }

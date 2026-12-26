@@ -1642,7 +1642,7 @@ struct Inner {
     phase: Phase,
     modern: bool,
     capabilities: ServerCapabilities,
-    tools: Vec<Value>,
+    tools: Arc<Vec<Value>>,
     tools_dirty: bool,
     resources: Vec<Value>,
     resource_templates: Vec<Value>,
@@ -2276,7 +2276,7 @@ impl ServerHandle {
                 phase: Phase::Starting,
                 modern: false,
                 capabilities: ServerCapabilities::default(),
-                tools: Vec::new(),
+                tools: Arc::new(Vec::new()),
                 tools_dirty: false,
                 resources: Vec::new(),
                 resource_templates: Vec::new(),
@@ -2725,7 +2725,7 @@ impl ServerHandle {
             } else {
                 Phase::Failed(error.clone())
             };
-            inner.tools.clear();
+            inner.tools = Arc::new(Vec::new());
             inner.tools_dirty = false;
             inner.resources.clear();
             inner.resource_templates.clear();
@@ -3256,7 +3256,7 @@ impl ServerHandle {
             if matches!(inner.phase, Phase::Starting) {
                 let (tools_dirty, resources_dirty, prompts_dirty) = (inner.tools_dirty, inner.resources_dirty, inner.prompts_dirty);
                 inner.phase = Phase::Connected;
-                inner.tools = tools;
+                inner.tools = Arc::new(tools);
                 inner.tools_dirty = tools_dirty;
                 inner.resources = resources;
                 inner.resource_templates = resource_templates;
@@ -3649,7 +3649,7 @@ impl ServerHandle {
                 Ok(tools) => {
                     let mut inner = lock(&self.inner);
                     if matches!(inner.phase, Phase::Connected) {
-                        inner.tools = tools;
+                        inner.tools = Arc::new(tools);
                     }
                     drop(inner);
                     self.cv.notify_all();
@@ -4780,7 +4780,7 @@ fn stop_handle(handle: Arc<ServerHandle>) {
         let mut inner = lock(&handle.inner);
         let pending = std::mem::take(&mut inner.pending);
         inner.phase = Phase::Disconnected;
-        inner.tools.clear();
+        inner.tools = Arc::new(Vec::new());
         inner.tools_dirty = false;
         inner.resources.clear();
         inner.resource_templates.clear();
@@ -4913,7 +4913,7 @@ pub fn await_local_mcp_startup(dir: &str, grace: Duration) {
 /// refreshed lazily here before the snapshot is taken. Servers that are
 /// disconnected, starting, or failed contribute nothing (no partial/unsafe
 /// catalog).
-pub fn local_mcp_tools(dir: &str) -> Vec<(String, Vec<Value>)> {
+pub fn local_mcp_tools_shared(dir: &str) -> Vec<(String, Arc<Vec<Value>>)> {
     let mut handles: Vec<Arc<ServerHandle>> = {
         let registry = lock(&*REGISTRY);
         registry
@@ -4929,9 +4929,9 @@ pub fn local_mcp_tools(dir: &str) -> Vec<(String, Vec<Value>)> {
         let tools = {
             let inner = lock(&handle.inner);
             if matches!(inner.phase, Phase::Connected) && inner.capabilities.tools {
-                inner.tools.clone()
+                Arc::clone(&inner.tools)
             } else {
-                Vec::new()
+                Arc::new(Vec::new())
             }
         };
         if !tools.is_empty() {
@@ -4939,6 +4939,13 @@ pub fn local_mcp_tools(dir: &str) -> Vec<(String, Vec<Value>)> {
         }
     }
     out
+}
+
+pub fn local_mcp_tools(dir: &str) -> Vec<(String, Vec<Value>)> {
+    local_mcp_tools_shared(dir)
+        .into_iter()
+        .map(|(name, tools)| (name, tools.as_ref().clone()))
+        .collect()
 }
 
 fn sorted_handles_for_dir(dir: &str) -> Vec<Arc<ServerHandle>> {
@@ -5087,7 +5094,7 @@ pub fn local_mcp_server_tools(dir: &str, server: &str) -> Option<Vec<Value>> {
     handle.refresh_dirty_catalogs();
     let inner = lock(&handle.inner);
     if matches!(inner.phase, Phase::Connected) && inner.capabilities.tools {
-        Some(inner.tools.clone())
+        Some(inner.tools.as_ref().clone())
     } else if matches!(inner.phase, Phase::Connected) {
         Some(Vec::new())
     } else {
@@ -5577,6 +5584,9 @@ pub fn local_mcp_skills(dir: &str) -> Vec<Value> {
 /// Version digest of the MCP-origin skill `id` when currently listed for
 /// `dir`; `None` for filesystem skills or unknown ids.
 pub(crate) fn mcp_skill_version(dir: &str, id: &str) -> Option<String> {
+    if !id.starts_with("mcp:") {
+        return None;
+    }
     local_mcp_skills_with_versions(dir)
         .into_iter()
         .find(|(skill, _)| skill.get("id").and_then(Value::as_str) == Some(id))

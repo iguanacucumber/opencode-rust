@@ -281,11 +281,11 @@ fn is_provider_setting_key(key: &str) -> bool {
 /// Normalise a `tool_calls` value to the list of individual call
 /// objects: an array as-is, a single object wrapped in a one-element
 /// list, `null` as empty. Any other shape is an error.
-fn go_tool_call_values(tool_calls: &Value) -> anyhow::Result<Vec<Value>> {
+fn go_tool_call_values(tool_calls: &Value) -> anyhow::Result<&[Value]> {
     match tool_calls {
-        Value::Array(calls) => Ok(calls.clone()),
-        Value::Object(_) => Ok(vec![tool_calls.clone()]),
-        Value::Null => Ok(Vec::new()),
+        Value::Array(calls) => Ok(calls.as_slice()),
+        Value::Object(_) => Ok(std::slice::from_ref(tool_calls)),
+        Value::Null => Ok(&[]),
         _ => anyhow::bail!("opencode-go: tool_calls must be a JSON array or object"),
     }
 }
@@ -369,7 +369,7 @@ fn anthropic_content_blocks(message: &ChatMessage) -> anyhow::Result<Vec<Value>>
     }
     if let Some(tool_calls) = &message.tool_calls {
         for call in go_tool_call_values(tool_calls)? {
-            let (id, name, input) = go_tool_call_parts(&call, "anthropic")?;
+            let (id, name, input) = go_tool_call_parts(call, "anthropic")?;
             blocks.push(json!({ "type": "tool_use", "id": id, "name": name, "input": input }));
         }
     }
@@ -546,14 +546,14 @@ pub fn build_responses_body(model: &ModelInfo, messages: &[ChatMessage], tools: 
         }
         let calls = match &message.tool_calls {
             Some(tool_calls) => go_tool_call_values(tool_calls)?,
-            None => Vec::new(),
+            None => &[],
         };
         let text = go_content_text(message.content.as_ref());
         if !text.is_empty() {
             input.push(responses_message_item(&message.role, &text));
         }
         let mut emitted_call = false;
-        for call in &calls {
+        for call in calls {
             let (id, name, arguments) = go_tool_call_parts(call, "responses")?;
             if let Some(custom) = customs.get(&name) {
                 custom_call_ids.insert(id.clone());
@@ -1713,11 +1713,15 @@ fn parse_responses_payload(payload: &str) -> Vec<anyhow::Result<StreamEvent>> {
             truncate_body(payload, 512)
         ))];
     }
+    parse_responses_payload_value(&event)
+}
+
+fn parse_responses_payload_value(event: &Value) -> Vec<anyhow::Result<StreamEvent>> {
     let event_type = event.get("type").and_then(Value::as_str);
     if event_type == Some("error") || event_type == Some("response.failed") {
         return vec![Err(anyhow::anyhow!(
             "openai responses stream error: {}",
-            responses_error_message(&event)
+            responses_error_message(event)
         ))];
     }
     if event_type == Some("response.completed") {
@@ -1728,7 +1732,7 @@ fn parse_responses_payload(payload: &str) -> Vec<anyhow::Result<StreamEvent>> {
         {
             return vec![Err(anyhow::anyhow!(
                 "openai responses stream error: {}",
-                responses_error_message(&event)
+                responses_error_message(event)
             ))];
         }
         let mut events = Vec::new();
@@ -1736,29 +1740,29 @@ fn parse_responses_payload(payload: &str) -> Vec<anyhow::Result<StreamEvent>> {
             events.push(Ok(StreamEvent::Usage(usage.clone())));
         }
         events.push(Ok(StreamEvent::Done {
-            finish_reason: Some(responses_finish_reason(response.unwrap_or(&event))),
+            finish_reason: Some(responses_finish_reason(response.unwrap_or(event))),
         }));
         return events;
     }
     if event.get("error").is_some_and(|error| !error.is_null()) {
         return vec![Err(anyhow::anyhow!(
             "openai responses stream error: {}",
-            responses_error_message(&event)
+            responses_error_message(event)
         ))];
     }
     match event_type {
-        Some("response.output_text.delta") => native_delta_text(&event)
+        Some("response.output_text.delta") => native_delta_text(event)
             .filter(|text| !text.is_empty())
             .map_or_else(Vec::new, |text| vec![Ok(StreamEvent::TextDelta(text))]),
-        Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => native_delta_text(&event)
+        Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => native_delta_text(event)
             .filter(|text| !text.is_empty())
             .map_or_else(Vec::new, |text| vec![Ok(StreamEvent::ReasoningDelta(text))]),
         Some("response.function_call_arguments.delta") => {
-            native_delta_text(&event)
+            native_delta_text(event)
                 .filter(|text| !text.is_empty())
                 .map_or_else(Vec::new, |text| {
                     vec![Ok(StreamEvent::ToolCallDelta {
-                        index: native_index(&event),
+                        index: native_index(event),
                         id: None,
                         name: None,
                         args_delta: text,
@@ -1770,7 +1774,7 @@ fn parse_responses_payload(payload: &str) -> Vec<anyhow::Result<StreamEvent>> {
             match item.and_then(|item| item.get("type")).and_then(Value::as_str) {
                 Some("function_call") => {
                     vec![Ok(StreamEvent::ToolCallDelta {
-                        index: native_index(&event),
+                        index: native_index(event),
                         id: native_str(item.and_then(|item| item.get("call_id")))
                             .or_else(|| native_str(item.and_then(|item| item.get("id")))),
                         name: native_str(item.and_then(|item| item.get("name"))),
@@ -2047,16 +2051,17 @@ impl GoResponsesCustomParser {
             if payload.is_empty() {
                 continue;
             }
-            let handled = if payload != "[DONE]" {
-                serde_json::from_str::<Value>(payload)
-                    .ok()
-                    .filter(Value::is_object)
-                    .is_some_and(|event| self.handle_custom_event(&event, &mut events))
+            let parsed = if payload != "[DONE]" {
+                serde_json::from_str::<Value>(payload).ok().filter(Value::is_object)
             } else {
-                false
+                None
             };
+            let handled = parsed.as_ref().is_some_and(|event| self.handle_custom_event(event, &mut events));
             if !handled {
-                events.extend(parse_responses_payload(payload));
+                match &parsed {
+                    Some(event) => events.extend(parse_responses_payload_value(event)),
+                    None => events.extend(parse_responses_payload(payload)),
+                }
             }
         }
         events

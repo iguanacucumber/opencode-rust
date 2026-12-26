@@ -53,16 +53,16 @@ Measured 2026-12-26 on Linux x86_64 (AMD Ryzen 7 7840HS, 16 logical CPUs): media
 
 | Metric | opencode-rust | official OpenCode (v2.6.7) |
 |---|---:|---:|
-| Cold startup → first `/api/info` 200 | **5.5 ms** | 146.2 ms |
-| Idle RSS (ready + 0.2 s) | **20.9 MiB** (21,448 KiB) | 142.2 MiB (145,640 KiB) |
-| RSS after warming `/api/model` | **21.1 MiB** (21,600 KiB) | 279.8 MiB (286,528 KiB) |
-| `/api/info` latency (avg / p95) | **0.081 / 0.122 ms** | 1.674 / 4.508 ms |
-| `/api/model` latency (avg / p95) | **0.074 / 0.085 ms** | 1.315 / 1.845 ms |
-| Binary size | **34.0 MiB** (35,674,080 B) | 258.7 MiB (271,288,496 B) |
-| Long-context workload wall (200K ctx, 8 × 256 KiB images, 8 parallel subagents; median of 3) | **220.5 ms** | 1,237.0 ms |
-| Long-context workload peak RSS | **48.8 MiB** (49,988 KiB) | 511.8 MiB (524,032 KiB) |
-| Long-context workload final RSS | **44.2 MiB** (45,276 KiB) | 485.7 MiB (497,356 KiB) |
-| Long-context workload CPU | **60.0 ms** (30.0 user + 30.0 sys) | 2,160.0 ms (2,020.0 user + 140.0 sys) |
+| Cold startup → first `/api/info` 200 | **6.4 ms** | 153.6 ms |
+| Idle RSS (ready + 0.2 s) | **20.9 MiB** (21,372 KiB) | 142.1 MiB (145,532 KiB) |
+| RSS after warming `/api/model` | **21.1 MiB** (21,564 KiB) | 289.3 MiB (296,240 KiB) |
+| `/api/info` latency (avg / p95) | **0.074 / 0.105 ms** | 1.678 / 4.402 ms |
+| `/api/model` latency (avg / p95) | **0.081 / 0.139 ms** | 1.347 / 2.116 ms |
+| Binary size | **34.0 MiB** (35,686,496 B) | 258.7 MiB (271,288,496 B) |
+| Long-context workload wall (200K ctx, 8 × 256 KiB images, 8 parallel subagents; median of 3) | **232.3 ms** | 1,265.9 ms |
+| Long-context workload peak RSS | **48.8 MiB** (49,976 KiB) | 558.7 MiB (572,148 KiB) |
+| Long-context workload final RSS | **44.2 MiB** (45,220 KiB) | 535.5 MiB (548,312 KiB) |
+| Long-context workload CPU | **70.0 ms** (40.0 user + 30.0 sys) | 2,210.0 ms (2,060.0 user + 150.0 sys) |
 
 Startup is spawn → first authenticated `/api/info` 200 (5 ms poll); latency is client-observed wall time for new loopback connections; RSS is `/proc/<pid>/status` `VmRSS`. Long-context workload loads a project skill, local plugin, and local MCP server; measured context is 199,972 (Rust) vs 206,541 (official) tokens, with 8/8 concurrent subagents on both. Reproduce with `python3 scripts/bench-compare.py --official-bin /path/to/opencode`.
 
