@@ -6,7 +6,7 @@ route boundary, leaf-first (providers → session → tools → remaining tags).
 
 - Unit of parity: one HTTP request → status + JSON body (+ SSE event sequence).
 - Measured by: differential harness (`scripts/conformance.sh`, `tests/conformance.rs`)
-  comparing Rust server vs TS v2.5.1 server over recorded inputs, with denominator.
+  comparing Rust server vs TS v2.6.7 server over recorded inputs, with denominator.
 - Not acceptable differences: status codes, JSON field names/presence/types,
   error `_tag` values, SSE event `type` values, tool names/schemas, persisted
   session/message shapes.
