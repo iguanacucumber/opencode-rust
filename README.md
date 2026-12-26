@@ -1,47 +1,58 @@
 # opencode
 
-Unofficial Rust rewrite of the [OpenCode](https://github.com/anomalyco/opencode) server (v2.6.7): a single native binary that implements the OpenCode V2 HTTP API without Bun or Node. Not affiliated with Anomaly/OpenCode.
+Unofficial Rust rewrite of the [OpenCode](https://github.com/anomalyco/opencode) server (v2.6.7). One native binary serves the OpenCode V2 HTTP API without Bun or Node. Not affiliated with Anomaly/OpenCode.
 
-> **Stop the official OpenCode server and back up your data first.** This server can read, migrate, remove, or otherwise change the OpenCode session database. If you point it at the same data directory or database file, keep a backup copy of that data before running it.
+> **Back up your data first.** Stop the official OpenCode server. Copy your data directory or database before running this server. It can read, migrate, change, or remove the OpenCode session database.
 
 [![Official test suite](https://github.com/iguanacucumber/opencode-rust/actions/workflows/official-tests.yml/badge.svg)](https://github.com/iguanacucumber/opencode-rust/actions/workflows/official-tests.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![Rust 1.91+](https://img.shields.io/badge/Rust-1.91%2B-orange)](Cargo.toml)
 
-You can use it in place of the official TypeScript server. Install it as `opencode`, keep your `opencode.json`, `opencode.jsonc`, and `.opencode/` config files, and use the `OPENCODE_*` server aliases listed below without changing existing settings. Legacy `OPENCODE_RUST_*` names still work as fallbacks.
+This is a drop-in replacement for the official TypeScript server. Install it as `opencode`.
+
+Keep your existing config files and `OPENCODE_*` settings. The server checks `OPENCODE_*` names first. Legacy `OPENCODE_RUST_*` names still work.
+
+![Terminal demo: start opencode on port 4096 and query /api/info with curl](docs/readme-demo.svg)
 
 ## Quick start
 
-From a clone of this repository, you need Rust 1.91+ and a C toolchain (tested on Linux).
+You need Rust 1.91+ and a C toolchain. The commands below were tested on Linux.
 
-Build and install the binary as `opencode`:
+Build the binary:
 
 ```sh
 cargo build --release
+```
+
+Install it as `opencode`:
+
+```sh
 mkdir -p ~/.local/bin
 install -m 755 target/release/opencode-rust ~/.local/bin/opencode
 ```
 
-This overwrites `~/.local/bin/opencode` if it already exists. Make sure `~/.local/bin` is on your `PATH`, then start the server:
+This overwrites an existing `~/.local/bin/opencode`. Make sure `~/.local/bin` is on your `PATH`.
+
+Start the server:
 
 ```sh
 opencode --port 4096
 ```
 
-From another terminal, check that it responds:
+Check it from another terminal:
 
 ```sh
 curl -s localhost:4096/api/info
 ```
 
-A 200 response means the server is running. The JSON includes the server `version`, bound `urls`, `pid`, and `capabilities`. Stop the server with Ctrl-C.
+A 200 response confirms startup. The JSON includes `version`, `urls`, `pid`, and `capabilities`. Press Ctrl-C to stop the server.
 
-For an isolated trial, keep the database and project files away from your real OpenCode data:
+For an isolated trial, use a scratch DB and project directory:
 
 ```sh
 mkdir -p /tmp/opencode-trial/project
 OPENCODE_DB=/tmp/opencode-trial/opencode.db OPENCODE_DIRECTORY=/tmp/opencode-trial/project opencode --port 4097
 ```
 
-The server starts without provider keys. Set them before sending requests that call a provider. Common variables include `OPENCODE_API_KEY` for OpenCode Go and `OPENROUTER_API_KEY` for OpenRouter; other providers use their standard API key variables or entries in `opencode.json`.
+The server starts without provider keys. Set them before calling providers. Common keys are `OPENCODE_API_KEY` (OpenCode Go) and `OPENROUTER_API_KEY` (OpenRouter). Other providers use standard API key variables or `opencode.json` entries.
 
 ## Configuration
 
@@ -55,13 +66,21 @@ The server starts without provider keys. Set them before sending requests that c
 | `OPENCODE_MAX_STEPS` | `50` | Maximum agent steps per run. |
 | `OPENCODE_PROFILE` | `default` | Runtime profile: `default` or `workerd` (a Durable Object-style substrate). |
 
-The server reads the `OPENCODE_*` name first and falls back to the older `OPENCODE_RUST_*` name, so existing `OPENCODE_RUST_PORT`, `OPENCODE_RUST_DB`, and similar settings continue to work.
+The server reads the `OPENCODE_*` name first. It falls back to older `OPENCODE_RUST_*` names. Existing `OPENCODE_RUST_PORT`, `OPENCODE_RUST_DB`, and similar settings still work.
 
-Config files use the official names and layout: `opencode.jsonc` and `opencode.json` in the project directory (and its ancestors), `.opencode/opencode.jsonc` and `.opencode/opencode.json`, and global files in `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`). JSONC comments and trailing commas are accepted. Later layers override earlier ones: global files load first, then project files from ancestors down to the project directory, then `.opencode/` files; within a directory, `.jsonc` loads before `.json`.
+Config files use the official names and layout. Project files are `opencode.jsonc`, `opencode.json`, `.opencode/opencode.jsonc`, and `.opencode/opencode.json`. Global files live in `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`). JSONC comments and trailing commas are allowed.
+
+Later layers override earlier ones. Global files load first. Then project files load from ancestors down to the project directory.
+
+Then `.opencode/` files load. Within a directory, `.jsonc` loads before `.json`.
 
 ## Status
 
-Parity target: OpenCode v2.6.7. All 214 V2 spec routes are registered, though full behavioral parity is not claimed: no ported tests are pending, seven upstream test files are not run, and some upstream-runner tests use compatibility shims. The pass-rate suite below ports upstream's v2.5.1 black-box tests, so 100% there does not mean every v2.6.7 behavior is verified. Details: [docs/UPSTREAM-TESTS.md](docs/UPSTREAM-TESTS.md), `scripts/official-full.sh`, and [docs/PORTING.md](docs/PORTING.md).
+Parity target: OpenCode v2.6.7. All 214 V2 spec routes are registered. Full behavioral parity is not claimed.
+
+No ported tests are pending. Seven upstream test files are not run. Some upstream-runner tests use compatibility shims.
+
+The pass-rate suite ports upstream v2.5.1 black-box tests. A 100% score there does not verify every v2.6.7 behavior. Details: [docs/UPSTREAM-TESTS.md](docs/UPSTREAM-TESTS.md), `scripts/official-full.sh`, and [docs/PORTING.md](docs/PORTING.md).
 
 <!-- OFFICIAL-TESTS:START -->
 ### Official test suite pass rate: **100.0%** (439/439 active tests pass, 0 pending)
@@ -90,7 +109,11 @@ _Auto-updated by CI (`official-tests` workflow) on 2026-12-26. Suites port upstr
 
 ## Performance
 
-Measured on 2026-12-26 on Linux x86_64 (AMD Ryzen 7 7840HS, 16 logical CPUs). Figures are medians of 5 fresh launches (3 for the long-context workload), with isolated empty data directories, no external network, and Basic auth on both servers; latency figures use 100 sequential requests. The official binary was `opencode v2.6.7`. Lower is better in every row.
+Measured on 2026-12-26 on Linux x86_64. CPU: AMD Ryzen 7 7840HS, 16 logical CPUs. Figures are medians.
+
+Most figures use 5 fresh launches; long-context uses 3. Both servers used isolated empty data directories, no external network, and Basic auth. Latency uses 100 sequential requests.
+
+The official binary was `opencode v2.6.7`. Lower is better in every row.
 
 | Metric | Rust server | Official TypeScript server (v2.6.7) |
 |---|---:|---:|
@@ -105,13 +128,19 @@ Measured on 2026-12-26 on Linux x86_64 (AMD Ryzen 7 7840HS, 16 logical CPUs). Fi
 | Long-context workload final RSS | 44.2 MiB (45,220 KiB) | 535.5 MiB (548,312 KiB) |
 | Long-context workload CPU | 70.0 ms (40.0 user + 30.0 sys) | 2,210.0 ms (2,060.0 user + 150.0 sys) |
 
-Startup runs from spawn to the first authenticated `/api/info` 200 (5 ms poll). Latency is client-observed wall time on new loopback connections; RSS comes from `/proc/<pid>/status` `VmRSS`. The long-context workload loads a project skill, local plugin, and local MCP server; measured context is 199,972 tokens for the Rust server and 206,541 for the official server, with 8 of 8 concurrent subagents on both. Reproduce with `python3 scripts/bench-compare.py --official-bin /path/to/opencode`.
+Startup runs from spawn to the first authenticated `/api/info` 200. Polling is every 5 ms. Latency is client-observed wall time on new loopback connections. RSS comes from `/proc/<pid>/status` `VmRSS`.
+
+The long-context workload loads a project skill, local plugin, and local MCP server. Measured context is 199,972 tokens for Rust and 206,541 for the official server. Both ran 8 concurrent subagents. Reproduce with `python3 scripts/bench-compare.py --official-bin /path/to/opencode`.
 
 ## Features and limitations
 
-Providers: Go, OpenRouter, OpenAI-compatible APIs, Vertex, and Bedrock. Sessions and tools persist in SQLite. The server also implements terminal (PTY) sessions, Space sync, Machine links for remote workers (Noise XX over WebSocket, QUIC, or Iroh), artifact and media storage, scheduled automations, MCP over stdio and remote HTTP, and a QuickJS plugin host for local packages with partial Effect API compatibility.
+The server supports Go, OpenRouter, OpenAI-compatible APIs, Vertex, and Bedrock. Sessions and tools persist in SQLite.
 
-Known limits: the plugin host runs local packages in QuickJS with memory, stack, and time limits but no OS sandbox ([docs/r47-waivers-final.md](docs/r47-waivers-final.md)); `OPENCODE_PROFILE=workerd` (legacy `OPENCODE_RUST_PROFILE` still works) is a Rust substrate rather than a JavaScript isolate; and live provider, voice, and video paths are checked manually, not in CI.
+It also provides terminal (PTY) sessions, Space sync, and Machine links for remote workers. It includes artifact and media storage, scheduled automations, and MCP over stdio and remote HTTP.
+
+Machine links use Noise XX over WebSocket, QUIC, or Iroh. A QuickJS plugin host runs local packages with partial Effect API compatibility.
+
+The plugin host has memory, stack, and time limits. It has no OS sandbox ([docs/r47-waivers-final.md](docs/r47-waivers-final.md)). `OPENCODE_PROFILE=workerd` (legacy `OPENCODE_RUST_PROFILE` still works) is a Rust substrate, not a JavaScript isolate. Live provider, voice, and video paths are checked manually, not in CI.
 
 ## Development
 
