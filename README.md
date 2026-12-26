@@ -25,18 +25,18 @@ Parity target: OpenCode v2.6.7. 214/214 V2 spec operations registered; behaviora
 <!-- BENCH:START -->
 ### CI release benchmark (auto-updated)
 
-_Auto-updated by CI (`bench` job, `scripts/bench-release.sh` + `scripts/bench-workload.py`) on 2026-12-22 — commit `8f3461b`, binary sha256 `d604b772e743…`, host Linux x86_64 (2 CPUs). CI runners vary; treat as a trend signal, not comparable to the local measurements above._
+_Auto-updated by CI (`bench` job, `scripts/bench-release.sh` + `scripts/bench-workload.py`) on 2026-12-26 — commit `bc9951c`, binary sha256 `b8146710460c…`, host Linux x86_64 (2 CPUs). CI runners vary; treat as a trend signal, not comparable to the local measurements above._
 
 | Metric | CI release bench |
 |---|---:|
-| Cold startup → first `/api/info` (50 ms poll) | 82.9 ms |
-| Idle RSS (ready + 0.2 s, pre-refresh) | 26.4 MiB (26988 KiB) |
-| `/api/model` latency (n=100, sequential curl) | 0.631 ms avg (p95 0.679) |
-| `/api/info` latency (n=100, sequential curl) | 0.264 ms avg (p95 0.301) |
-| Binary size | 33.8 MiB (35,466,000 B) |
-| Long-context workload (200K ctx, 8 × 256 KiB images, 8 parallel subagents, skill `bench` + plugin `bench-plugin` + MCP `benchmcp`) | 199,972 ctx tokens, 8/8 concurrent subagents, 473.5 ms wall |
-| Long-context workload RAM | 48.1 MiB peak (VmHWM 49300 KiB), 45.5 MiB final (VmRSS 46640 KiB) |
-| Long-context workload CPU | 180.0 ms (80.0 user + 100.0 sys), 38.0% of wall |
+| Cold startup → first `/api/info` (50 ms poll) | 78.6 ms |
+| Idle RSS (ready + 0.2 s, pre-refresh) | 26.7 MiB (27324 KiB) |
+| `/api/model` latency (n=100, sequential curl) | 0.613 ms avg (p95 0.668) |
+| `/api/info` latency (n=100, sequential curl) | 0.260 ms avg (p95 0.292) |
+| Binary size | 33.9 MiB (35,586,064 B) |
+| Long-context workload (200K ctx, 8 × 256 KiB images, 8 parallel subagents, skill `bench` + plugin `bench-plugin` + MCP `benchmcp`) | 199,972 ctx tokens, 8/8 concurrent subagents, 602.2 ms wall |
+| Long-context workload RAM | 48.0 MiB peak (VmHWM 49104 KiB), 45.4 MiB final (VmRSS 46440 KiB) |
+| Long-context workload CPU | 160.0 ms (70.0 user + 90.0 sys), 26.6% of wall |
 <!-- BENCH:END -->
 
 <!-- OFFICIAL-TESTS:START -->
