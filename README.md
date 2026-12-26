@@ -7,7 +7,7 @@
 > **Back up your data first.** Stop the official OpenCode server. Copy your data directory or database before running this server. It can read, migrate, change, or remove the OpenCode session database.
 
 <p align="center">
-  <img src="docs/demo.svg" width="820" alt="Benchmark comparison of opencode-rust against the official TypeScript server: 31.6x less CPU time, 24x faster startup, 6.8x less idle RAM, and 11.4x less long-context RAM.">
+  <img src="docs/demo.svg" width="1000" alt="Benchmark comparison of opencode-rust against the official TypeScript server: 31.6x less CPU time, 24x faster startup, 6.8x less idle RAM, and 11.4x less long-context RAM.">
 </p>
 <p align="center"><i>One command to start. Sub-millisecond responses. Measured against the official TypeScript server v2.6.7.</i></p>
 
