@@ -10,11 +10,6 @@
       <stop offset="0" stop-color="#FFB067"/>
       <stop offset="1" stop-color="#F74C00"/>
     </linearGradient>
-    <linearGradient id="sweep" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#FF7A45" stop-opacity="0"/>
-      <stop offset="0.5" stop-color="#FF7A45" stop-opacity="0.18"/>
-      <stop offset="1" stop-color="#3178C6" stop-opacity="0"/>
-    </linearGradient>
     <filter id="glow" x="-200%" y="-200%" width="500%" height="500%">
       <feGaussianBlur stdDeviation="2.5" result="blur"/>
       <feMerge>
@@ -22,9 +17,6 @@
         <feMergeNode in="SourceGraphic"/>
       </feMerge>
     </filter>
-    <clipPath id="panelClip">
-      <rect x="1" y="1" width="998" height="438" rx="17"/>
-    </clipPath>
     <clipPath id="ramIdleRust">
       <rect x="300" y="280" width="60" height="16">
         <animate attributeName="width" dur="50s" repeatCount="indefinite" calcMode="discrete" keyTimes="0;0.03353;0.03706;0.04059;0.04412;1" values="0;12;28;44;60;60"/>
@@ -100,11 +92,6 @@
     .bar-official { animation-name: growOfficial; }
     .bar-cpu { animation-name: growCpu; }
     .bar-speed { animation-name: growSpeed; }
-    .sweep {
-      opacity: 0;
-      transform: skewX(-18deg);
-      animation: sweep 50s ease-out infinite;
-    }
     @keyframes bench {
       0%, 0.4% { opacity: 0; transform: translateY(6px); }
       2%, 96% { opacity: 1; transform: translateY(0); }
@@ -134,28 +121,19 @@
       0% { transform: scale(1); opacity: .8; }
       100% { transform: scale(2.8); opacity: 0; }
     }
-    @keyframes sweep {
-      0%, 1% { opacity: 0; transform: translateX(0) skewX(-18deg); }
-      3% { opacity: .5; transform: translateX(120px) skewX(-18deg); }
-      11.5% { opacity: .5; transform: translateX(980px) skewX(-18deg); }
-      12.6%, 100% { opacity: 0; transform: translateX(980px) skewX(-18deg); }
-    }
     @media (prefers-reduced-motion: reduce) {
       .bench, .speedup, .bar-rust, .bar-official {
         animation: none;
         opacity: 1;
         transform: none;
       }
-      .pulse, .sweep {
+      .pulse {
         animation: none;
         opacity: 0;
       }
     }
   </style>
   <rect x="0.5" y="0.5" width="999" height="439" rx="18" fill="#0b0f17" stroke="#30363d"/>
-  <g clip-path="url(#panelClip)">
-    <rect class="sweep" x="-120" y="0" width="140" height="440" fill="url(#sweep)"/>
-  </g>
   <circle cx="42" cy="42" r="5" fill="#FF7A45" filter="url(#glow)"/>
   <circle class="pulse" cx="42" cy="42" r="5" fill="none" stroke="#FF7A45" stroke-width="1.5"/>
   <text class="brand" x="62" y="48" fill="#FF9A62">opencode-rust</text>
