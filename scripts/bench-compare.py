@@ -309,11 +309,11 @@ def median_metrics(runs: list[dict[str, object]]) -> dict[str, float]:
 
 
 def format_mib(kib: float) -> str:
-    return f"{kib / 1024:.1f} MiB ({kib:,.0f} KiB)"
+    return f"{kib / 1024:.1f} MiB"
 
 
 def format_bytes(size: int) -> str:
-    return f"{size / (1024 * 1024):.1f} MiB ({size:,} B)"
+    return f"{size / (1024 * 1024):.1f} MiB"
 
 
 def binary_version(binary: Path) -> str:
@@ -473,15 +473,15 @@ def main() -> int:
     }
 
     def format_workload_rss(metrics: dict[str, float], key: str) -> str:
-        return f"{metrics[key] / 1024:.1f} MiB ({metrics[key]:,.0f} KiB)"
+        return f"{metrics[key] / 1024:.1f} MiB"
 
     workload_label = (
         f"{args.context_tokens // 1000}K ctx, {args.images} × "
-        f"{args.image_bytes // 1024} KiB images, {args.subagents} parallel subagents"
+        f"{args.image_bytes // 1024} KB images, {args.subagents} parallel subagents"
     )
     table = [
-        f"Measured {printed['date_utc']} on {host}; median of {args.runs} fresh launches, "
-        f"{args.requests} sequential requests per latency sample; isolated empty data dirs, no network, Basic auth on both.",
+        f"Measured {printed['date_utc']} on {host}; median of {args.runs} fresh launches; "
+        f"isolated empty data dirs, no network, Basic auth on both.",
         "",
         "| Metric | opencode-rust | official OpenCode "
         f"({printed['official_version']}) |",
@@ -489,13 +489,11 @@ def main() -> int:
         f"| Cold startup → first `/api/info` 200 | {rust['startup_ms']:.1f} ms | {official['startup_ms']:.1f} ms |",
         f"| Idle RSS (ready + 0.2 s) | {format_mib(rust['idle_kib'])} | {format_mib(official['idle_kib'])} |",
         f"| RSS after warming `/api/model` | {format_mib(rust['post_warm_kib'])} | {format_mib(official['post_warm_kib'])} |",
-        f"| `/api/info` latency (avg / p95) | {rust['info_avg_ms']:.3f} / {rust['info_p95_ms']:.3f} ms | {official['info_avg_ms']:.3f} / {official['info_p95_ms']:.3f} ms |",
-        f"| `/api/model` latency (avg / p95) | {rust['model_avg_ms']:.3f} / {rust['model_p95_ms']:.3f} ms | {official['model_avg_ms']:.3f} / {official['model_p95_ms']:.3f} ms |",
         f"| Binary size | {format_bytes(rust_size)} | {format_bytes(official_size)} |",
         f"| Long-context workload wall ({workload_label}; median of {args.workload_runs}) | {rust_workload['wall_ms']:.1f} ms | {official_workload['wall_ms']:.1f} ms |",
         f"| Long-context workload peak RSS | {format_workload_rss(rust_workload, 'peak_rss_kb')} | {format_workload_rss(official_workload, 'peak_rss_kb')} |",
         f"| Long-context workload final RSS | {format_workload_rss(rust_workload, 'final_rss_kb')} | {format_workload_rss(official_workload, 'final_rss_kb')} |",
-        f"| Long-context workload CPU | {rust_workload['cpu_ms']:.1f} ms ({rust_workload['cpu_user_ms']:.1f} user + {rust_workload['cpu_sys_ms']:.1f} sys) | {official_workload['cpu_ms']:.1f} ms ({official_workload['cpu_user_ms']:.1f} user + {official_workload['cpu_sys_ms']:.1f} sys) |",
+        f"| Long-context workload CPU (user) | {rust_workload['cpu_user_ms']:.1f} ms | {official_workload['cpu_user_ms']:.1f} ms |",
     ]
     table.extend(
         [

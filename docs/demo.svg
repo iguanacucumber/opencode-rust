@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 440" width="1000" height="440" role="img" aria-labelledby="demo-title demo-desc">
   <title id="demo-title">Benchmark comparison: opencode-rust vs official TypeScript server</title>
-  <desc id="demo-desc">Compared with the official TypeScript server v2.6.7, opencode-rust uses 31.6 times less long-context CPU time, starts 24 times faster, uses 6.8 times less idle RAM, and uses 11.4 times less long-context peak RAM.</desc>
+  <desc id="demo-desc">Compared with the official TypeScript server v2.6.7, opencode-rust uses 51.5 times less long-context user CPU time, starts 24 times faster, uses 6.8 times less idle RAM, and uses 11.4 times less long-context peak RAM.</desc>
   <defs>
     <clipPath id="ramIdleRust">
       <rect x="300" y="282" width="60" height="12">
@@ -102,7 +102,7 @@
     }
     @keyframes growCpu {
       0%, 3% { transform: scaleX(0); }
-      3.304%, 97.6% { transform: scaleX(1); }
+      3.186%, 97.6% { transform: scaleX(1); }
       100% { transform: scaleX(0); }
     }
     @keyframes growSpeed {
@@ -135,16 +135,16 @@
   <g class="bench">
     <text class="section" x="38" y="108" fill="#8b949e"><tspan fill="#FF9A62">Rust server</tspan> vs <tspan fill="#4C9AFF">official TypeScript server</tspan> (v2.6.7)</text>
     <text class="section" x="958" y="108" fill="#8b949e" text-anchor="end">lower is better</text>
-    <text class="metric" x="38" y="150" fill="#e6edf3">CPU time</text>
-    <text class="speedup" x="38" y="177" fill="#FF9A62">31.6× less CPU</text>
+    <text class="metric" x="38" y="150" fill="#e6edf3">User CPU time</text>
+    <text class="speedup" x="38" y="177" fill="#FF9A62">51.5× less CPU</text>
     <text class="rowlabel" x="210" y="136" fill="#FF9A62">Rust</text>
     <rect x="300" y="124" width="508" height="12" rx="2" fill="#161b22"/>
-    <rect class="bar-rust bar-cpu" x="300" y="124" width="16" height="12" rx="2" fill="#FF7A45"/>
-    <text class="value" x="840" y="136" fill="#FF9A62">70.0 ms</text>
+    <rect class="bar-rust bar-cpu" x="300" y="124" width="10" height="12" rx="2" fill="#FF7A45"/>
+    <text class="value" x="840" y="136" fill="#FF9A62">40.0 ms</text>
     <text class="rowlabel" x="210" y="164" fill="#4C9AFF">Official</text>
     <rect x="300" y="152" width="508" height="12" rx="2" fill="#161b22"/>
     <rect class="bar-official" x="300" y="152" width="508" height="12" rx="2" fill="#3178C6"/>
-    <text class="value-official" x="840" y="164" fill="#4C9AFF">2,210.0 ms</text>
+    <text class="value-official" x="840" y="164" fill="#4C9AFF">2,060.0 ms</text>
     <text class="metric" x="38" y="228" fill="#e6edf3">Startup speed</text>
     <text class="speedup" x="38" y="255" fill="#FF9A62">24× faster</text>
     <text class="rowlabel" x="210" y="214" fill="#FF9A62">Rust</text>
