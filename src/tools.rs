@@ -636,7 +636,7 @@ fn has_bare_lf(text: &str) -> bool {
 
 /// Dominant line ending in `text`, or `fallback` (upstream
 /// `plugin/edit.ts:106-112`); ties and no-newline fall back.
-fn line_ending(text: &str, fallback: &str) -> String {
+pub(crate) fn line_ending(text: &str, fallback: &str) -> String {
     if !text.contains("\r\n") {
         return if text.contains('\n') {
             "\n".to_string()
