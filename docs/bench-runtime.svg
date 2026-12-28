@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 440" width="1000" height="440" role="img" aria-labelledby="title description">
+  <title id="title">opencode-rust before and after the runtime fixes</title>
+  <desc id="description">Median user CPU time stayed at 60 ms. Startup varied across runs. Idle RSS increased by 0.54 MiB and long-context peak RSS by 0.72 MiB.</desc>
+  <defs>
+    <pattern id="before" width="16" height="1" patternUnits="userSpaceOnUse" x="300">
+      <rect width="12" height="1" fill="#3178C6"/>
+    </pattern>
+    <pattern id="after" width="16" height="1" patternUnits="userSpaceOnUse" x="300">
+      <rect width="12" height="1" fill="#FF7A45"/>
+    </pattern>
+  </defs>
+  <style>
+    text { font: 600 16px "Inter", "Segoe UI", system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+    .metric { font-size: 19px; font-weight: 700; fill: #e6edf3; }
+    .muted { font-size: 15px; fill: #a4afbd; }
+    .before { fill: #68acff; }
+    .after { fill: #ff9a62; }
+    @media (prefers-reduced-motion: no-preference) {
+      .bars { transform-origin: 300px 0; animation: grow 750ms ease-out; }
+      @keyframes grow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+    }
+  </style>
+  <rect x="0.5" y="0.5" width="999" height="439" rx="8" fill="#0b0f17" stroke="#30363d"/>
+  <rect x="37" y="37" width="10" height="10" rx="2" fill="#FF7A45"/>
+  <text class="after" x="62" y="48">opencode-rust</text>
+  <text class="muted" x="958" y="48" text-anchor="end">30 launches · 18 long-context runs per build</text>
+  <line x1="32" y1="68" x2="968" y2="68" stroke="#30363d" stroke-width="2"/>
+  <text x="38" y="104"><tspan class="before">Before · 1abd5d7</tspan><tspan fill="#8b949e">  vs  </tspan><tspan class="after">After · 230e91b</tspan></text>
+  <text class="muted" x="958" y="104" text-anchor="end">medians · lower is better</text>
+  <text class="metric" x="38" y="147">User CPU time</text>
+  <text class="muted" x="38" y="172">Unchanged</text>
+  <text class="before" x="210" y="138">Before</text>
+  <rect x="300" y="126" width="508" height="12" rx="2" fill="#161b22"/>
+  <rect class="bars" x="300" y="126" width="508.00" height="12" rx="2" fill="#3178C6"/>
+  <text class="before" x="840" y="138">60.00 ms</text>
+  <text class="after" x="210" y="166">After</text>
+  <rect x="300" y="154" width="508" height="12" rx="2" fill="#161b22"/>
+  <rect class="bars" x="300" y="154" width="508.00" height="12" rx="2" fill="#FF7A45"/>
+  <text class="after" x="840" y="166">60.00 ms</text>
+  <text class="metric" x="38" y="225">Cold startup</text>
+  <text class="muted" x="38" y="250">−4.34 ms</text>
+  <text class="before" x="210" y="216">Before</text>
+  <rect x="300" y="204" width="508" height="12" rx="2" fill="#161b22"/>
+  <rect class="bars" x="300" y="204" width="508.00" height="12" rx="2" fill="#3178C6"/>
+  <text class="before" x="840" y="216">31.97 ms</text>
+  <text class="after" x="210" y="244">After</text>
+  <rect x="300" y="232" width="508" height="12" rx="2" fill="#161b22"/>
+  <rect class="bars" x="300" y="232" width="439.06" height="12" rx="2" fill="#FF7A45"/>
+  <text class="after" x="840" y="244">27.63 ms</text>
+  <text class="metric" x="38" y="303">Idle RSS</text>
+  <text class="muted" x="38" y="328">+0.54 MiB</text>
+  <text class="before" x="210" y="294">Before</text>
+  <rect x="300" y="282" width="508" height="12" rx="2" fill="#161b22"/>
+  <rect class="bars" x="300" y="282" width="494.64" height="12" rx="2" fill="url(#before)"/>
+  <text class="before" x="840" y="294">19.82 MiB</text>
+  <text class="after" x="210" y="322">After</text>
+  <rect x="300" y="310" width="508" height="12" rx="2" fill="#161b22"/>
+  <rect class="bars" x="300" y="310" width="508.00" height="12" rx="2" fill="url(#after)"/>
+  <text class="after" x="840" y="322">20.35 MiB</text>
+  <text class="metric" x="38" y="381">Peak RSS</text>
+  <text class="muted" x="38" y="406">+0.72 MiB</text>
+  <text class="before" x="210" y="372">Before</text>
+  <rect x="300" y="360" width="508" height="12" rx="2" fill="#161b22"/>
+  <rect class="bars" x="300" y="360" width="500.24" height="12" rx="2" fill="url(#before)"/>
+  <text class="before" x="840" y="372">46.71 MiB</text>
+  <text class="after" x="210" y="400">After</text>
+  <rect x="300" y="388" width="508" height="12" rx="2" fill="#161b22"/>
+  <rect class="bars" x="300" y="388" width="508.00" height="12" rx="2" fill="url(#after)"/>
+  <text class="after" x="840" y="400">47.43 MiB</text>
+</svg>

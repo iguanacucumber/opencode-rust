@@ -30,7 +30,7 @@ opencode --port 4096
 ## Highlights
 
 - Drop-in replacement: same `opencode` command, config files, and `OPENCODE_*` settings.
-- **100% pass rate of the official test suite. 442 / 442 tests.**
+- **100% pass rate of the official test suite. 444 / 444 tests.**
 - Single native binary. No Bun or Node runtime.
 - **24× faster** startup and **5.4× faster** long-context work.
 - **6.8× less idle memory** and a **9.1× smaller binary**.
@@ -57,6 +57,29 @@ The official binary was `opencode v2.6.7`. Lower is better in every row.
 Startup runs from spawn to the first authenticated `/api/info` 200. Polling is every 5 ms. RSS comes from `/proc/<pid>/status` `VmRSS`.
 
 The long-context workload loads a project skill, local plugin, and local MCP server. Measured context is 199,972 tokens for Rust and 206,541 for the official server. Both ran 8 concurrent subagents. Reproduce with `python3 scripts/bench-compare.py --official-bin /path/to/opencode`.
+
+### Rust before and after the runtime fixes
+
+<p align="center">
+  <img src="docs/bench-runtime.svg" width="1000" alt="Before and after the runtime fixes. Median user CPU time stayed at 60 ms. Idle RSS rose by 0.54 MiB and peak RSS by 0.72 MiB.">
+</p>
+
+Measured on 2026-12-28 on Linux x86_64 with an Intel Xeon Platinum 8573C, a 2-CPU quota and 8 GiB of RAM. Both versions used Rust 1.101.0 and the same locked release build. The table shows medians from 30 fresh launches and 18 long-context runs per version. Lower is better in every row.
+
+| Metric | Before · `1abd5d7` | After · `230e91b` | Change |
+|---|---:|---:|---:|
+| Cold startup to first `/api/info` 200 | 31.97 ms | **27.63 ms** | −13.57% |
+| Idle RSS (ready + 0.2 s) | **19.82 MiB** | 20.35 MiB | +2.70% |
+| RSS after warming `/api/model` | **19.99 MiB** | 20.53 MiB | +2.68% |
+| Binary size | 29.0392 MiB | **29.0389 MiB** | −384 bytes |
+| Long-context workload wall time | **585.05 ms** | 594.40 ms | +1.60% |
+| Long-context workload peak RSS | **46.71 MiB** | 47.43 MiB | +1.55% |
+| Long-context workload final RSS | **42.33 MiB** | 42.71 MiB | +0.88% |
+| Long-context workload CPU (user) | 60.0 ms | 60.0 ms | 0.00% |
+
+Both builds ran the same workload with 199,972 estimated tokens, 8 × 256 KiB images, 8 concurrent subagents, a skill, a plugin and a local MCP server. Each pair alternated which build ran first. Both used the Rust launch mode of [the benchmark script](scripts/bench-compare.py).
+
+Startup was faster in 16 of 30 pairs. The 5 ms polling interval and run-to-run variation make the timing difference inconclusive. Peak RSS increased in 17 of 18 pairs. In a separate cache check, a matching ETag in the second `If-None-Match` field changed the response from HTTP 200 with a 2,267-byte body to HTTP 304 with no body.
 
 ## Configuration
 
