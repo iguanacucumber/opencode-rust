@@ -2732,6 +2732,12 @@ impl ServerHandle {
     #[allow(clippy::needless_pass_by_value)]
     fn fail_common(&self, error: String, dead: bool) -> bool {
         let mut inner = lock(&self.inner);
+        // A catalog refresh can fail because stop_handle just cancelled
+        // its pending request. Shutdown already owns cleanup in this phase;
+        // racing it here would kill the child before cancellation drains.
+        if matches!(inner.phase, Phase::Disconnected) {
+            return false;
+        }
         let active = inner.phase.is_active();
         if active {
             inner.phase = if dead {
@@ -6699,6 +6705,9 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {"prompts": []}})
     elif method == "tools/list":
         log({"event": "tools/list", "count": len(tools)})
+        if modern and listen_id is not None:
+            # Keep a catalog refresh pending when the test disconnects.
+            time.sleep(0.025)
         cursor = (msg.get("params") or {}).get("cursor")
         if list_error:
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32001, "message": "list exploded"}})
