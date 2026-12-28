@@ -359,6 +359,40 @@ fn etag_middleware_validators_cors_and_directory_scope() {
 }
 
 #[test]
+fn repeated_if_none_match_fields_form_one_list() {
+    let server = spawn_server("etag-list", None);
+    // Exercise both the precomputed model validator and the middleware.
+    for path in ["/api/model", "/api/config"] {
+        let etag = request("GET", server.port, path, &[], None).unwrap().header("etag").unwrap();
+        for (first, second, expected) in [("\"other\"", etag.as_str(), 304), (etag.as_str(), "\"unclosed", 200)] {
+            let response = request(
+                "GET",
+                server.port,
+                path,
+                &[("If-None-Match", first), ("If-None-Match", second)],
+                None,
+            )
+            .unwrap();
+            assert_eq!(response.status, expected, "{path}: {first}, {second}");
+        }
+    }
+}
+
+#[test]
+fn gzip_can_appear_in_a_second_accept_encoding_field() {
+    let server = spawn_server("encoding-list", None);
+    let response = request(
+        "GET",
+        server.port,
+        "/api/model",
+        &[("Accept-Encoding", "br"), ("Accept-Encoding", "gzip")],
+        None,
+    )
+    .unwrap();
+    assert_eq!(response.header("content-encoding").as_deref(), Some("gzip"));
+}
+
+#[test]
 fn session_permission_list_deleted_location_returns_empty_without_booting() {
     let server = spawn_server("permission-list", None);
     let deleted = server.root.join("deleted-location");
