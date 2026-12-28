@@ -2700,14 +2700,28 @@ impl ServerHandle {
         lock(&self.child).take()
     }
 
-    fn stop_process(&self) {
-        {
-            let mut writer = lock(&self.writer_tx);
-            drop(writer.take());
+    fn stop_process(&self, cancellation_queued: bool) {
+        // Own the child before closing stdin so EOF on the reader cannot
+        // race us to kill the process while the writer drains its queue.
+        let child = self.take_child();
+        drop(lock(&self.writer_tx).take());
+        let Some(mut child) = child else {
+            return;
+        };
+        if cancellation_queued {
+            // A successful send_frame only enqueues the notification. Let
+            // cooperative servers consume it and exit on EOF, but never
+            // wait indefinitely on a blocked writer or unresponsive child.
+            let deadline = Instant::now() + Duration::from_millis(150);
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
         }
-        if let Some(mut child) = self.take_child() {
-            terminate_child_tree(&mut child);
-        }
+        terminate_child_tree(&mut child);
     }
 
     fn stop_child_with_status(&self) -> Option<ExitStatus> {
@@ -2741,7 +2755,7 @@ impl ServerHandle {
             let _ = tx.send(Err(error.clone()));
         }
         self.cv.notify_all();
-        self.stop_process();
+        self.stop_process(false);
         active
     }
 
@@ -2854,9 +2868,13 @@ impl ServerHandle {
         !self.listen_stopped.load(Ordering::SeqCst) && matches!(self.phase(), Phase::Connected)
     }
 
-    fn stop_list_listener(&self) {
-        self.listen_stopped.store(true, Ordering::SeqCst);
-        let attempt = lock(&self.listen_attempt).take();
+    /// Returns true if the local writer accepted a cancellation notification.
+    fn stop_list_listener(&self) -> bool {
+        let attempt = {
+            let mut slot = lock(&self.listen_attempt);
+            self.listen_stopped.store(true, Ordering::SeqCst);
+            slot.take()
+        };
         if let Some(attempt) = attempt {
             attempt.cancel.store(true, Ordering::SeqCst);
             attempt.events.close();
@@ -2866,9 +2884,10 @@ impl ServerHandle {
                     "method": "notifications/cancelled",
                     "params": {"requestId": attempt.id},
                 });
-                let _ = self.send_frame(&frame);
+                return self.send_frame(&frame).is_ok();
             }
         }
+        false
     }
 
     fn clear_listen_attempt(&self, id: u64) {
@@ -4776,6 +4795,9 @@ fn launch_new(handle: Arc<ServerHandle>) -> Result<(), String> {
 
 #[allow(clippy::needless_pass_by_value)]
 fn stop_handle(handle: Arc<ServerHandle>) {
+    // Capture the active subscription before a phase change lets the
+    // listener clear its request ID.
+    let cancellation_queued = handle.stop_list_listener();
     {
         let mut inner = lock(&handle.inner);
         let pending = std::mem::take(&mut inner.pending);
@@ -4788,7 +4810,6 @@ fn stop_handle(handle: Arc<ServerHandle>) {
         inner.prompts.clear();
         inner.prompts_dirty = false;
         drop(inner);
-        handle.stop_list_listener();
         let stopped = format!("MCP server '{}' stopped", handle.name);
         handle.clear_event_streams(&stopped);
         for (_, tx) in pending {
@@ -4796,7 +4817,7 @@ fn stop_handle(handle: Arc<ServerHandle>) {
         }
         handle.cv.notify_all();
     }
-    handle.stop_process();
+    handle.stop_process(cancellation_queued);
 }
 
 fn ensure_entry(dir: &str, name: &str, config: ServerConfig) -> Result<(), String> {
@@ -6660,6 +6681,9 @@ for line in sys.stdin:
     elif method == "notifications/initialized":
         pass
     elif method == "notifications/cancelled":
+        if modern:
+            # Exercise disconnect while the child is still handling the notification.
+            time.sleep(0.025)
         log({"event": "cancelled", "params": msg.get("params") or {}})
     elif method == "subscriptions/listen":
         listen_id = mid
