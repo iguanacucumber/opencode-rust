@@ -630,7 +630,8 @@ async fn list_models(
             .read()
             .map(|g| (g.body.clone(), g.etag.clone()))
             .unwrap_or_else(|_| (bytes::Bytes::new(), String::new()));
-        let if_none_match = headers.get(axum::http::header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+        let validators = http_cache::list_header(&headers, axum::http::header::IF_NONE_MATCH);
+        let if_none_match = validators.as_ref().and_then(|v| v.to_str().ok());
         let not_modified = !etag.is_empty() && crate::http_cache::matches_if_none_match(if_none_match, &etag);
         let mut builder = axum::response::Response::builder()
             .status(if not_modified { StatusCode::NOT_MODIFIED } else { StatusCode::OK })
@@ -3728,28 +3729,7 @@ async fn cors_and_site_middleware(
                 let headers = resp.headers_mut();
                 headers.insert("access-control-allow-origin", v);
                 headers.insert("access-control-expose-headers", axum::http::HeaderValue::from_static("etag, vary"));
-                let vary = headers.get("vary").and_then(|v| v.to_str().ok()).map(str::to_string);
-                let merged = match vary {
-                    Some(existing) if !existing.trim().is_empty() => {
-                        let mut tokens: Vec<String> = existing
-                            .split(',')
-                            .map(|t| t.trim().to_string())
-                            .filter(|t| !t.is_empty())
-                            .collect();
-                        if tokens.iter().any(|t| t == "*") {
-                            "*".to_string()
-                        } else {
-                            if !tokens.iter().any(|t| t.eq_ignore_ascii_case("origin")) {
-                                tokens.push("Origin".to_string());
-                            }
-                            tokens.join(", ")
-                        }
-                    }
-                    _ => "Origin".to_string(),
-                };
-                if let Ok(v) = axum::http::HeaderValue::from_str(&merged) {
-                    headers.insert("vary", v);
-                }
+                http_cache::set_vary(headers, &["Origin"]);
             }
         }
     }

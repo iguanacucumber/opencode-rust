@@ -50,18 +50,32 @@ fn is_event_stream(value: &str) -> bool {
         .eq_ignore_ascii_case("text/event-stream")
 }
 
-fn no_store(headers: &HeaderMap) -> bool {
-    headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).is_some_and(|v| {
-        v.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == '=')
-            .any(|part| part.eq_ignore_ascii_case("no-store"))
-    })
+/// RFC 9110 §5.2: repeated list fields are equivalent to one comma-separated
+/// field in wire order. Keep the single-field path allocation-free.
+pub(crate) fn list_header(headers: &HeaderMap, name: HeaderName) -> Option<HeaderValue> {
+    let mut values = headers.get_all(name).iter().peekable();
+    let first = values.next()?;
+    if values.peek().is_none() {
+        return Some(first.clone());
+    }
+    let mut combined = first.to_str().ok()?.to_owned();
+    for value in values {
+        combined.push_str(", ");
+        combined.push_str(value.to_str().ok()?);
+    }
+    HeaderValue::from_str(&combined).ok()
 }
 
-fn no_transform(headers: &HeaderMap) -> bool {
-    headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).is_some_and(|v| {
-        v.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == '=')
-            .any(|part| part.eq_ignore_ascii_case("no-transform"))
-    })
+fn cache_directive(headers: &HeaderMap, directive: &str) -> bool {
+    headers
+        .get_all(header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| {
+            value
+                .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == '=')
+                .any(|part| part.eq_ignore_ascii_case(directive))
+        })
 }
 
 fn strip_weak(tag: &str) -> &str {
@@ -142,9 +156,9 @@ fn merge_vary(existing: Option<&str>, additions: &[&str]) -> String {
     tokens.join(", ")
 }
 
-fn set_vary(headers: &mut HeaderMap, additions: &[&str]) {
-    let existing = headers.get(header::VARY).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let merged = merge_vary(existing.as_deref(), additions);
+pub(crate) fn set_vary(headers: &mut HeaderMap, additions: &[&str]) {
+    let existing = list_header(headers, header::VARY);
+    let merged = merge_vary(existing.as_ref().and_then(|v| v.to_str().ok()), additions);
     if let Ok(value) = HeaderValue::from_str(&merged) {
         headers.insert(header::VARY, value);
     }
@@ -283,8 +297,8 @@ fn gzip_event_stream(body: Body) -> Body {
 /// `etagMiddleware` + buffered response compression.
 pub async fn cache_compression_middleware(req: Request, next: Next) -> Response {
     let method = req.method().clone();
-    let accept_encoding = req.headers().get(header::ACCEPT_ENCODING).cloned();
-    let if_none_match_header = req.headers().get(header::IF_NONE_MATCH).cloned();
+    let accept_encoding = list_header(req.headers(), header::ACCEPT_ENCODING);
+    let if_none_match_header = list_header(req.headers(), header::IF_NONE_MATCH);
     let path = req.uri().path();
     let raw_origin_form = req.uri().scheme().is_none() && req.uri().authority().is_none() && path.starts_with('/');
     let is_event_path = path == "/api/event";
@@ -331,7 +345,7 @@ pub async fn cache_compression_middleware(req: Request, next: Next) -> Response 
         && resp.status() == StatusCode::OK
         && !resp.headers().contains_key(header::ETAG)
         && !resp.headers().contains_key(header::CONTENT_ENCODING)
-        && !no_store(resp.headers());
+        && !cache_directive(resp.headers(), "no-store");
     let mut skip_etag = !etag_allowed;
     if etag_allowed {
         let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -380,7 +394,7 @@ pub async fn cache_compression_middleware(req: Request, next: Next) -> Response 
     // ETag already hashed the uncompressed body; 304 has returned above.
     let can_compress = resp.status() == StatusCode::OK
         && !resp.headers().contains_key(header::CONTENT_ENCODING)
-        && !no_transform(resp.headers())
+        && !cache_directive(resp.headers(), "no-transform")
         && resp.body().size_hint().exact().is_some()
         && resp
             .headers()
@@ -494,6 +508,20 @@ mod tests {
             assert!(!matches_if_none_match(Some(value), &etag), "must miss {value:?}");
         }
         assert!(!matches_if_none_match(None, &etag));
+    }
+
+    #[test]
+    fn response_cache_fields_are_not_lost_when_repeated() {
+        let mut headers = HeaderMap::new();
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+        headers.append(header::VARY, HeaderValue::from_static("Authorization"));
+        set_vary(&mut headers, &["Accept-Encoding"]);
+        assert_eq!(headers[header::VARY], "Origin, Authorization, Accept-Encoding");
+
+        headers.append(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+        headers.append(header::CACHE_CONTROL, HeaderValue::from_static("no-store, no-transform"));
+        assert!(cache_directive(&headers, "no-store"));
+        assert!(cache_directive(&headers, "no-transform"));
     }
 
     #[test]

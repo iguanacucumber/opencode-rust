@@ -33,9 +33,15 @@ eof_line: "*** End of File" LF
 static LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum NewLine {
+    Context(usize),
+    Added(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UpdateFileChunk {
     old_lines: Vec<String>,
-    new_lines: Vec<String>,
+    new_lines: Vec<NewLine>,
     change_context: Option<String>,
     end_of_file: bool,
 }
@@ -353,15 +359,9 @@ fn parse_update(
             });
         }
         let chunk = chunks.last_mut().expect("chunk exists");
-        if line.is_empty() {
-            chunk.old_lines.push(String::new());
-            chunk.new_lines.push(String::new());
-            index += 1;
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix(' ') {
-            chunk.old_lines.push(rest.to_string());
-            chunk.new_lines.push(rest.to_string());
+        if line.is_empty() || line.starts_with(' ') {
+            chunk.new_lines.push(NewLine::Context(chunk.old_lines.len()));
+            chunk.old_lines.push(line.strip_prefix(' ').unwrap_or(line).to_string());
             index += 1;
             continue;
         }
@@ -371,7 +371,7 @@ fn parse_update(
             continue;
         }
         if let Some(rest) = line.strip_prefix('+') {
-            chunk.new_lines.push(rest.to_string());
+            chunk.new_lines.push(NewLine::Added(rest.to_string()));
             index += 1;
             continue;
         }
@@ -426,6 +426,8 @@ enum Compare {
 }
 
 fn compare(left: &str, right: &str, mode: Compare) -> bool {
+    // Source lines retain the CR of CRLF for lossless context copies.
+    let left = left.strip_suffix('\r').unwrap_or(left);
     match mode {
         Compare::Exact => left == right,
         Compare::Rstrip => left.trim_end() == right.trim_end(),
@@ -474,7 +476,12 @@ fn seek(lines: &[String], pattern: &[String], start: usize, eof: bool) -> Option
     None
 }
 
-fn compute_replacements(lines: &[String], path: &str, chunks: &[UpdateFileChunk]) -> Result<Vec<(usize, usize, Vec<String>)>, String> {
+fn compute_replacements(
+    lines: &[String],
+    path: &str,
+    chunks: &[UpdateFileChunk],
+    crlf: bool,
+) -> Result<Vec<(usize, usize, Vec<String>)>, String> {
     let mut replacements: Vec<(usize, usize, Vec<String>)> = Vec::new();
     let mut line_index = 0usize;
     for chunk in chunks {
@@ -483,19 +490,15 @@ fn compute_replacements(lines: &[String], path: &str, chunks: &[UpdateFileChunk]
                 .ok_or_else(|| format!("Failed to find context '{context}' in {path}"))?;
             line_index = found + 1;
         }
-        if chunk.old_lines.is_empty() {
-            replacements.push((lines.len(), 0, chunk.new_lines.clone()));
-            continue;
-        }
-        let mut old_lines = chunk.old_lines.clone();
-        let mut new_lines = chunk.new_lines.clone();
-        let mut found = seek(lines, &old_lines, line_index, chunk.end_of_file);
-        if found.is_none() && old_lines.last().is_some_and(|line| line.is_empty()) {
-            old_lines.pop();
-            if new_lines.last().is_some_and(|line| line.is_empty()) {
-                new_lines.pop();
-            }
-            found = seek(lines, &old_lines, line_index, chunk.end_of_file);
+        let mut old_lines = chunk.old_lines.as_slice();
+        let mut found = if old_lines.is_empty() {
+            Some(lines.len())
+        } else {
+            seek(lines, old_lines, line_index, chunk.end_of_file)
+        };
+        if found.is_none() && old_lines.last().is_some_and(String::is_empty) {
+            old_lines = &old_lines[..old_lines.len() - 1];
+            found = seek(lines, old_lines, line_index, chunk.end_of_file);
         }
         if found.is_none() && chunk.old_lines.iter().all(|line| line.is_empty()) {
             let expected = if chunk.old_lines.len() == 1 {
@@ -508,8 +511,22 @@ fn compute_replacements(lines: &[String], path: &str, chunks: &[UpdateFileChunk]
         let Some(found) = found else {
             return Err(format!("Failed to find expected lines in {path}:\n{}", chunk.old_lines.join("\n")));
         };
+        // A fuzzy match locates the hunk, but must never rewrite context.
+        // A missing trailing blank context line may have been dropped above.
+        let matched = &lines[found..found + old_lines.len()];
+        let new_lines = chunk
+            .new_lines
+            .iter()
+            .filter_map(|line| match line {
+                NewLine::Context(index) => matched.get(*index).cloned(),
+                NewLine::Added(text) if crlf => Some(format!("{text}\r")),
+                NewLine::Added(text) => Some(text.clone()),
+            })
+            .collect();
         replacements.push((found, old_lines.len(), new_lines));
-        line_index = found + old_lines.len();
+        if !old_lines.is_empty() {
+            line_index = found + old_lines.len();
+        }
     }
     replacements.sort_by_key(|(start, _, _)| *start);
     Ok(replacements)
@@ -521,7 +538,8 @@ pub(crate) fn derive(path: &str, chunks: &[UpdateFileChunk], original: &str) -> 
     if lines.last().is_some_and(|line| line.is_empty()) {
         lines.pop();
     }
-    let replacements = compute_replacements(&lines, path, chunks)?;
+    let crlf = crate::tools::line_ending(&source_text, "\n") == "\r\n";
+    let replacements = compute_replacements(&lines, path, chunks, crlf)?;
     for (start, remove, insert) in replacements.into_iter().rev() {
         let end = (start + remove).min(lines.len());
         lines.splice(start..end, insert);
@@ -623,7 +641,10 @@ fn structured_diff(source: &str, before: &str, after: &str) -> (String, u64, u64
     if body.is_empty() {
         return (header, 0, 0);
     }
-    let range = format!("@@ -1,{} +1,{} @@", before_lines.len().max(1), after_lines.len().max(1));
+    // A zero-length range points to the line before the insertion/deletion.
+    let old_start = prefix + usize::from(!old_mid.is_empty());
+    let new_start = prefix + usize::from(!new_mid.is_empty());
+    let range = format!("@@ -{old_start},{deletions} +{new_start},{additions} @@");
     (format!("{header}{range}\n{}\n", body.join("\n")), additions, deletions)
 }
 
@@ -646,6 +667,10 @@ fn file_diff(source: &str, file: &str, before: &str, after: &str, status: &str) 
 struct Target {
     path: PathBuf,
     resource: String,
+}
+
+fn same_target(left: &Path, right: &Path) -> bool {
+    left == right || matches!((left.canonicalize(), right.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 fn target_for(cwd: &Path, given: &str) -> Target {
@@ -800,7 +825,7 @@ pub(crate) fn apply(cwd: &Path, patch_text: &str) -> Result<PatchOutcome, String
                 let (content, bom) = derive(path, chunks, &original).map_err(|error| format!("patch verification failed: {error}"))?;
                 let next = join_bom(&content, bom);
                 let move_target = move_path.as_deref().map(|destination| target_for(cwd, destination));
-                let move_target = move_target.filter(|candidate| candidate.path != target.path);
+                let move_target = move_target.filter(|candidate| !same_target(&candidate.path, &target.path));
                 if let Some(move_target) = &move_target {
                     updates.insert(target.path.clone(), None);
                     updates.insert(move_target.path.clone(), Some(next.clone()));
@@ -857,6 +882,8 @@ pub(crate) fn apply(cwd: &Path, patch_text: &str) -> Result<PatchOutcome, String
         if let PreparedKind::Update {
             move_target: Some(move_target),
         } = &change.kind
+            // Parent directories created during this patch can reveal a self-move.
+            && !same_target(&change.target.path, &move_target.path)
         {
             if let Err(error) = std::fs::remove_file(&change.target.path) {
                 return Err(failure(
@@ -1049,6 +1076,67 @@ mod tests {
     impl ExpectErr for Result<PatchOutcome, String> {
         fn lookup_err(self) -> String {
             self.err().expect("patch fails")
+        }
+    }
+
+    #[test]
+    fn move_through_parent_alias_keeps_the_updated_file() {
+        let dir = temp_dir("alias");
+        std::fs::create_dir(dir.join("nested")).unwrap();
+        write(&dir, "same.txt", "before\n");
+        apply(
+            &dir,
+            "*** Begin Patch\n*** Update File: same.txt\n*** Move to: nested/../same.txt\n@@\n-before\n+after\n*** End Patch",
+        )
+        .expect("self move applies");
+        assert_eq!(std::fs::read_to_string(dir.join("same.txt")).unwrap(), "after\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fuzzy_context_keeps_original_whitespace_and_typography() {
+        let dir = temp_dir("context");
+        write(&dir, "file.txt", "  “Title”  \r\nold\n  end  \n");
+        apply(
+            &dir,
+            "*** Begin Patch\n*** Update File: file.txt\n@@\n \"Title\"\n-old\n+new\n end\n*** End Patch",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("file.txt")).unwrap(),
+            "  “Title”  \r\nnew\n  end  \n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_preserves_windows_line_endings_and_bom() {
+        let dir = temp_dir("crlf");
+        write(&dir, "file.txt", "\u{FEFF}first\r\nold\r\nlast\r\n");
+        let outcome = apply(
+            &dir,
+            "*** Begin Patch\n*** Update File: file.txt\n@@\n first\n-old\n+new\n+extra\n last\n*** End Patch",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("file.txt")).unwrap(),
+            "\u{FEFF}first\r\nnew\r\nextra\r\nlast\r\n"
+        );
+        assert_eq!(outcome.metadata["files"][0]["additions"], 2);
+        assert_eq!(outcome.metadata["files"][0]["deletions"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_ranges_match_only_the_emitted_lines() {
+        for (before, after, range) in [
+            ("a\nb\nc\n", "a\nx\nc\n", "@@ -2,1 +2,1 @@"),
+            ("a\nc\n", "a\nb\nc\n", "@@ -1,0 +2,1 @@"),
+            ("a\nb\nc\n", "a\nc\n", "@@ -2,1 +1,0 @@"),
+            ("a\n", "b\na\n", "@@ -0,0 +1,1 @@"),
+        ] {
+            let (diff, _, _) = structured_diff("file", before, after);
+            assert!(diff.contains(range), "{diff}");
         }
     }
 
