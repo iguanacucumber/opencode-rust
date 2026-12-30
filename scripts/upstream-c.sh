@@ -2,8 +2,7 @@
 # Run upstream C-partial server tests against the Rust server via the shim.
 # Bash + curl + awk + fuser only. Sequential, nice -n 10 everywhere.
 # Adapted from scripts/upstream-b.sh with this class's file list + port.
-# The upstream harness is local-only; rebuild it per
-# docs/r19-harness-restore.md before relying on these results.
+# The upstream harness is local-only and not included in this repository.
 #
 # Assumes target/debug/opencode-rust already exists (build nothing by
 # default). Pass --build to run `cargo build` first with CARGO_BUILD_JOBS=2.
@@ -226,7 +225,7 @@ if ! command -v fuser >/dev/null 2>&1; then
 fi
 if [ ! -d "$SERVER_DIR" ]; then
 	err "upstream server dir not found: $SERVER_DIR"
-	err "the harness is local-only: restore it per docs/r19-harness-restore.md,"
+	err "the harness is local-only and not included in this repository,"
 	err "or set UPSTREAM_DIR (currently $UPSTREAM_DIR) or UPSTREAM_SERVER_DIR"
 	exit 2
 fi

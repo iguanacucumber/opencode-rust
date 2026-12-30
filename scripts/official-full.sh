@@ -8,9 +8,7 @@
 # Historical v2.5.1 derivation (69 files) and classification counts in the
 # comments below are kept for context; new v2.6.7 rows are marked NOT-RUN
 # where the upstream bun runner is not wired, with their Rust test port noted.
-# Classification per docs/official-classification.md (A=18, B=2, C=49)
-# refreshed by docs/r10-cclass.md (C Yes/Partial/No post-shim runnability)
-# and docs/r11-structural.md (media Partial->Yes*, usage Partial*).
+# Classification: A=18, B=2, C=49 (media/usage reclassified after shim runs).
 # artifact/session-shell/voice moved to C-partial upstream-c after r16/r17
 # verified passes (1/1, 2/2, 1/1); remote-access joined upstream-c in r19
 # after the v15 trust-peer forwarder + native session tokens (3/3);
@@ -86,8 +84,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UPSTREAM_DIR="${UPSTREAM_DIR:-/tmp/opencode/upstream}"
 
 # One row per upstream test file, alphabetical: file|class|runner|reason
-# Reason = short structural/blocker note (docs/official-classification.md
-# harness column, refined by docs/r10-cclass.md / r11-structural.md for C).
+# Reason = short structural/blocker note and current Rust test status.
 ROWS=(
 	"artifact.test.ts|C|upstream-c|r48 Rust-served end to end: Rust plugin_host s3 provider + routes, env-gated transform seam removes provider, Rust PATCH 404 ProviderNotFoundError (1/1)"
 	"auth.test.ts|C|upstream-c|r51 Rust-served: env-gated sync ServerAuth shim (curl seam) to Rust pairing ops (4/4)"
@@ -253,14 +250,7 @@ print_table() {
 	local runnable=$((total - n_notrun))
 
 	printf 'official-full: upstream server tests (embedded list, no tests run)\n'
-	printf 'sources: docs/official-classification.md + docs/r10-cclass.md (+ r11-structural.md;\n'
-	printf '         artifact/session-shell/voice reclassified by r16/r17 upstream-c passes;\n'
-	printf '         remote-access added by r19 v15 trust-peer + native session parity;\n'
-	printf '         provider added r21 shim pending-plugin registry, upstream-c 1/1;\n'
-	printf '         rpc r23, workspace r24, client-mcp r26, schema-error r27, admit r30 upstream-c;\n'
-	printf '         persistent-pty r26 upstream-a; process r41 upstream-a gated 4/4, 2 legs vacuous TS-boot;\n'
-	printf '         machine-routes r46 upstream-a 7/7 Rust-served; createRoutes forwarder r46 Rust-serves\n'
-	printf '         integration-policy/codemode-api/remote-access/provider)\n'
+	printf 'Embedded classification list; rows note the Rust test port and current status.\n'
 	printf 'list: derived from /tmp/opencode/upstream/packages/server/test/*.test.ts at script-author time (%s embedded)\n' "$total"
 	printf '\n'
 	printf '## Counts\n'
