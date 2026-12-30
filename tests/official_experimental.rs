@@ -7623,7 +7623,7 @@ fn machine_tool_list_prompt_loop_leg() {
     // result in the session names the online machine.
     let captured = captured.lock().unwrap_or_else(|err| err.into_inner());
     assert!(!captured.is_empty(), "scripted provider captured no request");
-    assert_contains(&captured[0], "machine_list", "machine_list offered to the provider");
+    assert_contains(&captured[0], "tools.machine.list", "machine_list visible in the Code Mode catalog");
     assert_contains(&messages, "\"name\":\"machine_list\"", "machine_list tool part name");
     assert_contains(&messages, "gpu", "machine_list result contains the paired machine");
     assert_contains(&messages, "online", "machine_list result status online");

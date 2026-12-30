@@ -614,7 +614,12 @@ fn permission_saved_crud_via_always_reply() {
     let saved = get(port, "/api/permission/saved");
     assert_eq!(saved.status, 200, "saved list body: {}", saved.body);
     assert_contains(&saved.body, "\"action\":\"deploy\"", "saved action");
-    assert_contains(&saved.body, "\"projectID\":\"global\"", "saved projectID");
+    let saved_project = extract_string_field(&saved.body, "projectID");
+    assert_eq!(saved_project.len(), 40, "saved projectID is a sha1");
+    assert!(
+        saved_project.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        "saved projectID hex: {saved_project}"
+    );
     assert_contains(&saved.body, "\"created\":", "saved time.created");
     let src_id = saved_id_for_resource(&saved.body, "src/*");
     assert!(src_id.starts_with("psv_"), "saved id must be psv_*, got {src_id}");

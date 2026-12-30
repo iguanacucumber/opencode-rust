@@ -701,7 +701,10 @@ fn plugin_local_inventory_and_gui_bundle() {
     let local = body
         .find("\"id\":\"fixture.gui\"")
         .unwrap_or_else(|| panic!("loaded local plugin missing: {body}"));
-    assert!(browser < local, "plugin.list order must be builtin first then local: {body}");
+    assert!(
+        local < browser,
+        "plugin.list order is pre-builtins, local plugins, then post-builtins: {body}"
+    );
     assert_contains(&body, "\"type\":\"local\"", "local plugin source type");
     assert_contains(
         &body,

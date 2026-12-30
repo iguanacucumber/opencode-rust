@@ -73,20 +73,17 @@ macro_rules! stub_get {
 /// builtin entry in deterministic id order; never-loaded locations only
 /// report the builtin (lazy loading is preserved).
 fn plugin_inventory(location: &str) -> Vec<Value> {
-    let mut inventory = vec![
-        json!({
-            "id": "opencode.browser",
-            "source": {"type": "builtin"},
-            "features": {"server": true},
-            "state": {"status": "active"},
-        }),
-        json!({
-            "id": "opencode.goal",
-            "source": {"type": "builtin"},
-            "features": {"server": true},
-            "state": {"status": "active"},
-        }),
-    ];
+    let mut inventory: Vec<Value> = crate::builtin_plugins::BUILTIN_PLUGIN_PRE
+        .iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "source": {"type": "builtin"},
+                "features": {"server": true},
+                "state": {"status": "active"},
+            })
+        })
+        .collect();
     for plugin in crate::plugin_rpc::loaded_plugins(location) {
         let mut features = serde_json::Map::new();
         features.insert("server".to_string(), json!(true));
@@ -101,6 +98,14 @@ fn plugin_inventory(location: &str) -> Vec<Value> {
             "state": {"status": "active"},
         }));
     }
+    inventory.extend(crate::builtin_plugins::BUILTIN_PLUGIN_POST.iter().map(|id| {
+        json!({
+            "id": id,
+            "source": {"type": "builtin"},
+            "features": {"server": true},
+            "state": {"status": "active"},
+        })
+    }));
     for failure in crate::plugin_rpc::failed_plugins(location) {
         let mut state = serde_json::Map::new();
         state.insert("status".to_string(), json!("failed"));
@@ -900,8 +905,11 @@ async fn usage_limits(State(s): State<crate::AppState>) -> impl IntoResponse {
     };
     Json(located(&s.directory, data)).into_response()
 }
-stub_get!(migration_status, json!({"status":"done"}));
+async fn migration_status() -> Json<Value> {
+    Json(json!({"status": "completed"}))
+}
 async fn debug_locations() -> Json<Value> {
+    crate::location_tracker::register(&crate::config::resolved_global_config_dir().display().to_string());
     Json(Value::Array(crate::location_tracker::list()))
 }
 
@@ -2113,7 +2121,10 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/session/{sessionID}/terminal/read", get(persistent_read))
         .route("/api/integration", get(integration_list))
         .route("/api/integration/{integrationID}", get(integration_get))
-        .route("/api/experimental/integration/wellknown", post(integration_wellknown))
+        .route(
+            "/api/experimental/integration/wellknown",
+            get(integration_wellknown_get).post(integration_wellknown),
+        )
         .route("/api/integration/{integrationID}/connect/key", post(integration_connect_key))
         .route(
             "/api/integration/{integrationID}/connect/external",

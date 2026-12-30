@@ -641,29 +641,33 @@ fn revert_stage_clear_commit_http_semantics() {
     let port = server.port;
     let (id, _) = create_session(port, "{\"title\":\"Revert\"}");
 
-    let (status, body) = http_post_status_body(
+    let (status, body) = http_request(
+        "POST",
         port,
-        &format!("/api/session/{id}/synthetic"),
-        "{\"text\":\"keep me\",\"resume\":false}",
+        &format!("/api/session/{id}/shell"),
+        Some("{\"command\":\"echo keep me\"}"),
     );
-    assert_eq!(status, 200, "seed one body: {body}");
-    let (status, body) = http_post_status_body(
+    assert_eq!(status, 204, "seed one body: {body}");
+    let (status, body) = http_request(
+        "POST",
         port,
-        &format!("/api/session/{id}/synthetic"),
-        "{\"text\":\"drop me\",\"resume\":false}",
+        &format!("/api/session/{id}/shell"),
+        Some("{\"command\":\"echo drop me\"}"),
     );
-    assert_eq!(status, 200, "seed two body: {body}");
+    assert_eq!(status, 204, "seed two body: {body}");
     let (status, messages) = http_get(port, &format!("/api/session/{id}/message"));
     assert_eq!(status, 200, "seeded messages: {messages}");
+    let parsed: serde_json::Value = serde_json::from_str(&messages).expect("messages json");
     let id_for_text = |text: &str| -> String {
-        let pos = messages.find(text).unwrap_or_else(|| panic!("message {text} in {messages}"));
-        let before = &messages[..pos];
-        let key = before.rfind("\"id\":\"").expect("message id before text") + 6;
-        let end = before[key..].find('"').expect("closing id quote");
-        before[key..key + end].to_string()
+        parsed["data"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item.to_string().contains(text)))
+            .and_then(|item| item["id"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("message {text} in {messages}"))
     };
-    let msg_keep = id_for_text("keep me");
-    let msg_drop = id_for_text("drop me");
+    let msg_keep = id_for_text("echo keep me");
+    let msg_drop = id_for_text("echo drop me");
     assert_ne!(msg_keep, msg_drop, "distinct seeded message ids");
 
     // Nothing staged: clear/commit are both idempotent 204 no-ops.

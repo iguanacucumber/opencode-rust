@@ -1246,7 +1246,10 @@ fn admit_synthetic_compact_deleted_location_active() {
 
     let (status, body) = http_get(port, &format!("/api/session/{session_id}/message"));
     assert_eq!(status, 200, "GET messages after admission body: {body}");
-    assert_contains(&body, "\"type\":\"synthetic\"", "admitted synthetic message");
+    assert!(
+        !body.contains("\"type\":\"synthetic\""),
+        "pending synthetic stays out of the transcript: {body}"
+    );
     assert_contains(&body, "\"type\":\"compaction\"", "admitted compaction message");
 
     // Upstream asserts the pending inbox types are exactly
@@ -1475,14 +1478,14 @@ fn session_fork_active_route() {
     let port = server.port;
     let (session_id, _) = create_session(port, "{\"title\":\"Fork source\"}");
 
-    // Seed one history message via the existing synthetic route so the
-    // fork has history to copy (omitted `before` copies the full history).
+    // Seed one completed shell message so the fork has history to copy
+    // (omitted `before` copies the full history).
     let (status, body) = http_post_status_body(
         port,
-        &format!("/api/session/{session_id}/synthetic"),
-        "{\"text\":\"Fork history\",\"resume\":false}",
+        &format!("/api/session/{session_id}/shell"),
+        "{\"command\":\"echo Fork history\"}",
     );
-    assert_eq!(status, 200, "POST synthetic seed body: {body}");
+    assert_eq!(status, 204, "POST shell seed body: {body}");
 
     let (status, body) = http_post_status_body(port, &format!("/api/session/{session_id}/fork"), "{}");
     assert_eq!(status, 200, "POST fork body: {body}");
@@ -1490,9 +1493,9 @@ fn session_fork_active_route() {
     let fork_id = extract_id(&body);
     assert_ne!(fork_id, session_id, "fork must mint a new session id: {body}");
     assert!(fork_id.starts_with("ses_"), "fork id must be ses_*: {fork_id}");
-    // Session.Info per spec: a fork is a child of its source and records
-    // the fork provenance {sessionID, boundary}.
-    assert_contains(&body, &format!("\"parentID\":\"{session_id}\""), "fork parentID is source session");
+    // Session.Info records fork provenance {sessionID, boundary}; the
+    // response does not add a top-level parentID on a fork.
+    assert!(!body.contains("\"parentID\""), "fork response has no top-level parentID: {body}");
     assert_contains(&body, "\"fork\":{", "fork info carries fork object");
     assert_contains(
         &body,
@@ -1524,8 +1527,7 @@ fn session_fork_active_route() {
 fn session_agent_switch_active_route() {
     let server = start_server();
     let port = server.port;
-    let (session_id, created) = create_session(port, "{}");
-    assert_contains(&created, "\"agent\":\"build\"", "new session default agent (precondition)");
+    let (session_id, _created) = create_session(port, "{}");
 
     let (status, body) = http_post_status_body(port, &format!("/api/session/{session_id}/agent"), "{\"agent\":\"plan\"}");
     assert_eq!(status, 204, "POST agent switch body: {body}");
@@ -1623,13 +1625,13 @@ fn session_context_active_route() {
     assert_eq!(status, 200, "GET context (empty) body: {body}");
     assert_contains(&body, "\"data\":[", "context data array (empty session)");
 
-    // Seed a message; context is "all messages after the last compaction".
+    // Seed a completed shell message; context is "all messages after the last compaction".
     let (status, body) = http_post_status_body(
         port,
-        &format!("/api/session/{session_id}/synthetic"),
-        "{\"text\":\"Context seed text\",\"resume\":false}",
+        &format!("/api/session/{session_id}/shell"),
+        "{\"command\":\"echo Context seed text\"}",
     );
-    assert_eq!(status, 200, "POST synthetic seed body: {body}");
+    assert_eq!(status, 204, "POST shell seed body: {body}");
 
     let (status, body) = http_get(port, &format!("/api/session/{session_id}/context"));
     assert_eq!(status, 200, "GET context (seeded) body: {body}");
@@ -1916,23 +1918,19 @@ fn session_message_get_found_missing_active_route() {
     let port = server.port;
     let (session_id, _) = create_session(port, "{}");
 
-    // Seed via synthetic. NOTE: POST /synthetic today returns the INBOX
-    // item id (src/main.rs `session_synthetic` returns the enqueue item;
-    // the stored message id is minted separately in
-    // `Engine::add_synthetic`), so the found-case id is taken from the
-    // message list — the messages()-backed lookup the route is specified
-    // against (docs/r5-session-notes.md row 11).
+    // Seed a completed shell transcript message (synthetic admissions stay
+    // in the inbox until delivered).
     let (status, body) = http_post_status_body(
         port,
-        &format!("/api/session/{session_id}/synthetic"),
-        "{\"text\":\"Message get seed\",\"resume\":false}",
+        &format!("/api/session/{session_id}/shell"),
+        "{\"command\":\"echo Message get seed\"}",
     );
-    assert_eq!(status, 200, "POST synthetic seed body: {body}");
+    assert_eq!(status, 204, "POST shell seed body: {body}");
 
     let (status, body) = http_get(port, &format!("/api/session/{session_id}/message"));
     assert_eq!(status, 200, "GET message list (seeded) body: {body}");
     let listed = ids_in_order(&body);
-    assert!(!listed.is_empty(), "seeded synthetic must appear in message list: {body}");
+    assert!(!listed.is_empty(), "seeded shell must appear in message list: {body}");
     let message_id = listed[0].clone();
     assert!(message_id.starts_with("msg_"), "seeded message id must be msg_*: {message_id}");
 
@@ -1940,8 +1938,8 @@ fn session_message_get_found_missing_active_route() {
     assert_eq!(status, 200, "GET message by id body: {body}");
     assert_contains(&body, "\"data\":", "message get data envelope");
     assert_contains(&body, &message_id, "message get id");
-    assert_contains(&body, "\"type\":\"synthetic\"", "message get synthetic type");
-    assert_contains(&body, "Message get seed", "message get text");
+    assert_contains(&body, "\"type\":\"shell\"", "message get shell type");
+    assert_contains(&body, "Message get seed", "message get output");
 
     let missing_message = fake_id("msg");
     let (status, body) = http_get(port, &format!("/api/session/{session_id}/message/{missing_message}"));

@@ -1082,21 +1082,152 @@ fn scratch_project_id_for_directory(directory: &str) -> Option<String> {
     is_uuid_v4(name).then(|| format!("scratch-{name}"))
 }
 
-/// Project id for a root session at `directory` on a server rooted at
-/// `server_directory`: scratch UUID folders under `Global.data/scratch` get
-/// `scratch-<uuid>`; `"global"` is only for the server directory itself;
-/// else `proj_<first 16 hex of sha256(project key)>` so equal origins (and
-/// linked worktrees of one checkout) share an id across clones.
-pub(crate) fn project_id_for_directory(directory: &str, server_directory: &str) -> String {
+fn sha1_hex_text(text: &str) -> String {
+    use sha1::{Digest as _, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(text.as_bytes());
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Upstream `parseRemote`: normalized identity key (`host/path` lowercased
+/// host, path lowercased for case-insensitive hosts, optional `.git` suffix
+/// stripped), plus whether an SCP-like remote omitted the user.
+fn parse_upstream_remote(input: &str) -> Option<(String, bool)> {
+    const CASE_INSENSITIVE: &[&str] = &[
+        "github.com",
+        "gitlab.com",
+        "bitbucket.org",
+        "dev.azure.com",
+        "ssh.dev.azure.com",
+        "vs-ssh.visualstudio.com",
+    ];
+    let value = input.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let (host, pathname, userless_scp) = if value.contains("://") {
+        let rest = value.split_once("://")?.1;
+        if rest.to_ascii_lowercase().starts_with("file:") || value.to_ascii_lowercase().starts_with("file:") {
+            return None;
+        }
+        let (authority, path) = match rest.split_once('/') {
+            Some((authority, path)) => (authority, format!("/{path}")),
+            None => (rest, String::new()),
+        };
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        let host = authority.split(':').next().unwrap_or(authority);
+        (host.to_string(), path, false)
+    } else if value.to_ascii_lowercase().starts_with("file:") {
+        return None;
+    } else {
+        // scp-like form: [user@]host:path.
+        let (left, path) = value.split_once(':')?;
+        if left.contains('/') || left.contains('\\') {
+            return None;
+        }
+        let userless = !left.contains('@');
+        let host = left.rsplit('@').next().unwrap_or(left);
+        (host.to_string(), path.to_string(), userless)
+    };
+    let lower_host = host.to_ascii_lowercase();
+    let ci = CASE_INSENSITIVE.contains(&lower_host.as_str());
+    let mut clean = pathname.trim_start_matches('/').trim_end_matches('/').to_string();
+    let strip_suffix = |value: &str| -> String {
+        let suffix = ".git";
+        if ci {
+            if value.len() >= suffix.len() && value[value.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+                return value[..value.len() - suffix.len()].trim_end_matches('/').to_string();
+            }
+        } else if let Some(stripped) = value.strip_suffix(suffix) {
+            return stripped.trim_end_matches('/').to_string();
+        }
+        value.to_string()
+    };
+    clean = strip_suffix(&clean);
+    if lower_host.is_empty() || clean.is_empty() {
+        return None;
+    }
+    let normalized_path = if ci { clean.to_ascii_lowercase() } else { clean };
+    Some((format!("{lower_host}/{normalized_path}"), userless_scp))
+}
+
+fn git_stdout(directory: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").args(["-C", directory]).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// Resolved project identity `(id, directory, canonical)` matching upstream
+/// `Project.resolve`: scratch UUID folders keep `scratch-<uuid>`, git
+/// repositories use remote-origin hash, cached `opencode` id, or root commit
+/// with canonical main checkout, and every other directory hashes its
+/// resolved absolute path as `sha1("directory:" + path)`.
+pub(crate) fn project_identity_for_directory(directory: &str) -> (String, String, String) {
     if let Some(scratch) = scratch_project_id_for_directory(directory) {
-        return scratch;
+        return (scratch, directory.to_string(), directory.to_string());
     }
-    if same_directory(directory, server_directory) {
-        return "global".to_string();
+    if let Some(toplevel) = git_stdout(directory, &["rev-parse", "--show-toplevel"]) {
+        let worktree = canonical_or_self(Path::new(&toplevel)).display().to_string();
+        let git_dir = git_stdout(directory, &["rev-parse", "--git-dir"]).map(|value| {
+            let path = PathBuf::from(&value);
+            let resolved = if path.is_absolute() {
+                path
+            } else {
+                Path::new(directory).join(path)
+            };
+            canonical_or_self(&resolved)
+        });
+        let common_dir = git_stdout(directory, &["rev-parse", "--git-common-dir"]).map(|value| {
+            let path = PathBuf::from(&value);
+            let resolved = if path.is_absolute() {
+                path
+            } else {
+                Path::new(directory).join(path)
+            };
+            canonical_or_self(&resolved)
+        });
+        let canonical = if git_dir.is_some() && git_dir == common_dir {
+            worktree.clone()
+        } else if let Some(main) = common_dir.as_ref().and_then(|common| common.parent()).map(canonical_or_self) {
+            main.display().to_string()
+        } else {
+            worktree.clone()
+        };
+        let origin = git_stdout(&worktree, &["remote", "get-url", "origin"]);
+        let origin_id = origin
+            .as_deref()
+            .and_then(parse_upstream_remote)
+            .map(|(normalized, _)| sha1_hex_text(&format!("git-remote:{normalized}")));
+        let cached = common_dir.as_ref().and_then(|common| {
+            std::fs::read_to_string(common.join("opencode")).ok().and_then(|raw| {
+                let value = raw.trim();
+                if !value.is_empty() && !value.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}') {
+                    Some(value.to_string())
+                } else {
+                    None
+                }
+            })
+        });
+        let root = git_stdout(&worktree, &["rev-list", "--max-parents=0", "HEAD"]).and_then(|lines| {
+            let mut commits: Vec<&str> = lines.split('\n').map(str::trim).filter(|line| !line.is_empty()).collect();
+            commits.sort();
+            commits.first().map(|commit| (*commit).to_string())
+        });
+        let fallback = sha1_hex_text(&format!("directory:{canonical}"));
+        let id = origin_id.or(cached).or(root).unwrap_or(fallback);
+        return (id, worktree, canonical);
     }
-    let key = project_key_for_directory(directory);
-    let digest = crate::storage::sha256_hex(key.as_bytes());
-    format!("proj_{}", &digest[..16])
+    let resolved = canonical_or_self(Path::new(directory)).display().to_string();
+    let id = sha1_hex_text(&format!("directory:{resolved}"));
+    (id, resolved.clone(), resolved)
+}
+
+/// Project id for a directory (upstream `Project.resolve` identity).
+pub(crate) fn project_id_for_directory(directory: &str, _server_directory: &str) -> String {
+    project_identity_for_directory(directory).0
 }
 
 const MEDIA_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -1387,19 +1518,23 @@ impl Engine {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| self.directory.clone());
-        let agent = input
-            .agent
-            .clone()
-            .or_else(|| {
-                parent
-                    .as_ref()
-                    .and_then(|p| p.get("agent").and_then(|v| v.as_str()).map(|s| s.to_string()))
-            })
-            .unwrap_or_else(|| "build".into());
+        let agent = input.agent.clone().or_else(|| {
+            parent
+                .as_ref()
+                .and_then(|p| p.get("agent").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        });
         let model = input
             .model
             .clone()
-            .or_else(|| parent.as_ref().and_then(|p| p.get("model").cloned()));
+            .or_else(|| parent.as_ref().and_then(|p| p.get("model").cloned()))
+            .map(|mut model| {
+                if model.get("variant").and_then(Value::as_str).is_none() {
+                    if let Some(object) = model.as_object_mut() {
+                        object.insert("variant".to_string(), Value::String("default".to_string()));
+                    }
+                }
+                model
+            });
         let metadata = side::write_stored(
             input
                 .metadata
@@ -1417,20 +1552,20 @@ impl Engine {
             .and_then(|p| p.get("projectID").and_then(|v| v.as_str()).map(|s| s.to_string()))
             .unwrap_or_else(|| crate::routes_misc::register_project_directory(&self.directory, &directory));
         let id = explicit_id.unwrap_or_else(|| gen_id("ses"));
-        let (pid, mid) = model
-            .as_ref()
-            .and_then(|m| Some((m.get("providerID")?.as_str()?.to_string(), m.get("id")?.as_str()?.to_string())))
-            .unwrap_or_else(|| self.default_model_for(&directory));
         let now = now_ms();
         let mut info = serde_json::json!({
             "id": id, "projectID": project_id, "directory": directory,
             "location": location,
-            "agent": agent,
-            "model": {"id": mid, "providerID": pid},
             "cost": 0,
             "tokens": {"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
             "time": {"created": now, "updated": now}
         });
+        if let Some(agent) = &agent {
+            info["agent"] = Value::String(agent.clone());
+        }
+        if let Some(model) = &model {
+            info["model"] = model.clone();
+        }
         if let Some(title) = input.title.clone() {
             info["title"] = Value::String(title);
         }
@@ -2482,17 +2617,13 @@ impl Engine {
             self.publish_session_envelope(&new_id, "session.forked", &envelope);
         } else {
             self.emit_session_event(&new_id, "session.forked", event_data);
-            // Upstream fork-notice plugin: pending synthetic notice ordered after
-            // copied history and before the first prompt on the fork.
+            // Upstream fork-notice plugin: pending synthetic inbox notice ordered
+            // after copied history and before the first prompt on the fork. It is
+            // admitted to the inbox only, not written to the transcript.
             let notice_id = format!("msg_fork_notice_{new_id}");
             let notice = FORK_NOTICE.to_string();
-            if self
-                .add_synthetic_full(Some(&notice_id), &new_id, notice.clone(), Some("Fork notice"), None)
-                .is_ok()
-            {
-                let payload = serde_json::json!({"text": notice, "description": "Fork notice"});
-                let _ = self.enqueue_with_id_checked_wake(&new_id, &notice_id, "synthetic", payload, "steer", false);
-            }
+            let payload = serde_json::json!({"text": notice, "description": "Fork notice"});
+            let _ = self.enqueue_with_id_checked_wake(&new_id, &notice_id, "synthetic", payload, "steer", false);
         }
         self.release_loaded_transcript(id);
         Ok(info)
@@ -3439,8 +3570,16 @@ impl Engine {
     /// `model` is wire-shaped (a `{"id","providerID"}` object `Value`);
     /// stored verbatim in `info["model"]` and upserted. Publishes the durable
     /// `session.model.selected` event with the previous model ref.
-    pub fn switch_model(&self, id: &str, model: Value) -> anyhow::Result<Value> {
+    pub fn switch_model(&self, id: &str, mut model: Value) -> anyhow::Result<Value> {
         let info = self.find_info(id).context("session not found")?;
+        if model.is_object()
+            && model
+                .get("variant")
+                .and_then(Value::as_str)
+                .is_none_or(|variant| variant.is_empty())
+        {
+            model["variant"] = serde_json::json!("default");
+        }
         let previous = info.get("model").filter(|value| value.is_object()).cloned();
         let same = previous.as_ref().is_some_and(|current| {
             fn field<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -3815,6 +3954,74 @@ impl Engine {
         Ok(msg)
     }
 
+    /// Append the `type: "shell"` transcript message for a session shell
+    /// (`SessionMessage.Shell`). Stored without `sessionID`/`role`, matching
+    /// the upstream wire message shape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_shell_message(
+        &self,
+        message_id: &str,
+        session_id: &str,
+        shell_id: &str,
+        command: &str,
+        metadata: Option<Value>,
+        created: i64,
+    ) -> anyhow::Result<Value> {
+        let info = self.find_info(session_id).context("session not found")?;
+        self.ensure_info_loaded(session_id, &info);
+        let mut msg = serde_json::json!({
+            "id": message_id,
+            "time": {"created": created},
+            "type": "shell",
+            "shellID": shell_id,
+            "command": command,
+            "status": "running",
+        });
+        if let Some(metadata) = metadata {
+            msg["metadata"] = metadata;
+        }
+        self.push_message_checked(session_id, msg.clone())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(msg)
+    }
+
+    /// Update a stored shell message from `session.shell.ended`.
+    pub fn finish_shell_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        status: &str,
+        exit: Option<i32>,
+        output: Value,
+        completed: i64,
+    ) -> Option<Value> {
+        let mut msg = self.message_by_id(session_id, message_id)?;
+        if let Some(obj) = msg.as_object_mut() {
+            obj.insert("status".to_string(), json!(status));
+            if let Some(code) = exit {
+                obj.insert("exit".to_string(), json!(code));
+            }
+            obj.insert("output".to_string(), output);
+            if let Some(time) = obj.get_mut("time").and_then(Value::as_object_mut) {
+                time.insert("completed".to_string(), json!(completed));
+            }
+        }
+        if let Err(error) = self.db.update_message_data_json(session_id, message_id, &msg) {
+            tracing::warn!(session = session_id, message = message_id, %error, "failed to persist shell message update");
+        }
+        let mut sessions = lock_unpoisoned(&self.sessions);
+        if let Some(state) = sessions.get_mut(session_id)
+            && state.messages_loaded
+            && let Some(existing) = state
+                .messages
+                .iter_mut()
+                .find(|existing| existing.get("id").and_then(Value::as_str) == Some(message_id))
+        {
+            *existing = msg.clone();
+        }
+        Some(msg)
+    }
+
     /// Deliver a subagent completion notice to the child's parent as a
     /// durable synthetic message plus pending synthetic inbox item.
     /// Returns the parent id + whether the parent has a staged revert
@@ -3981,6 +4188,7 @@ impl Engine {
             agent,
             provider_id,
             model_id,
+            "default",
             "stop",
             None,
             Vec::new(),
@@ -4040,6 +4248,7 @@ impl Engine {
             agent,
             provider_id,
             model_id,
+            "default",
             "stop",
             None,
             content,
@@ -4514,26 +4723,25 @@ impl Engine {
             .is_some_and(|items| items.iter().any(|item| item.kind == "user"))
     }
 
-    /// Store the user message for a `run_prompt` call (inbox payload or
-    /// direct text) before model/provider resolution.
-    async fn deliver_user_prompt(
+    /// Store one user message in the transcript (from an inbox item or a
+    /// direct `run_prompt` call).
+    #[allow(clippy::too_many_arguments)]
+    async fn store_user_message(
         &self,
         session_id: &str,
         sess_dir: &str,
         agent: &str,
         pid: &str,
         mid: &str,
-        text: String,
+        user_id: String,
+        mut text: String,
+        inbox_files: Vec<Value>,
+        inbox_skills: Vec<Value>,
+        inbox_agents: Vec<Value>,
+        inbox_metadata: Option<Value>,
         direct_files: Vec<Value>,
-        steer_only: bool,
+        from_inbox: bool,
     ) -> anyhow::Result<()> {
-        let Some((user_id, mut text, inbox_files, inbox_skills, inbox_agents, inbox_metadata, from_inbox)) =
-            self.next_user_message_with_skills_and_source_mode(session_id, text, steer_only)
-        else {
-            return Err(anyhow::anyhow!(
-                "pending steer input is no longer available for session {session_id}"
-            ));
-        };
         // Direct `run_prompt` calls did not pass through the HTTP prompt
         // admission path, so run the `session.prompt` plugin hook here.
         if !from_inbox && crate::plugin_host::has_active_hook_async(sess_dir, "session", "prompt").await {
@@ -4552,26 +4760,12 @@ impl Engine {
                 Err(error) => tracing::warn!(target: "plugin_host", error = %error, "session.prompt plugin hook failed"),
             }
         }
-        // Attachments: inbox payload files first, then any direct
-        // files. Externalizing stores each blob content-addressed
-        // and yields media-ref parts appended after the text part;
-        // the same refs are mirrored into top-level `files` in the
-        // upstream user-message shape (`{uri: "media:<hash>", mime,
-        // bytes?, name?, source?}` — the wire projection keeps
-        // `files` for user messages and drops `content`).
         let mut all_files = inbox_files;
         all_files.extend(direct_files);
         let media_blob_on = crate::config::experimental_media_blob(sess_dir);
         let file_refs = if media_blob_on {
-            // Blob-store failure propagates (upstream `save` orDie):
-            // no user message is stored without its files; the
-            // spawned caller surfaces `session.execution.failed`.
             self.externalize_attachments(session_id, &user_id, &all_files)?
         } else {
-            // Flag off (upstream `blob.ts:329` `externalizePayload`
-            // returns input unchanged): keep attachments inline
-            // verbatim — no blob row and no new ref; `media:` refs
-            // already stored stay refs.
             all_files
         };
         let mut content: Vec<Value> = vec![serde_json::json!({"type":"text","text": text})];
@@ -4597,9 +4791,6 @@ impl Engine {
                                     .cloned()
                                     .unwrap_or_else(|| serde_json::json!("application/octet-stream")),
                             );
-                            // Upstream stored FileRef shape is
-                            // {uri,mime,name,source?} — `bytes` is a wire
-                            // projection (re-added on read), not stored.
                             for key in ["name", "source"] {
                                 if let Some(v) = r.get(key) {
                                     entry.insert(key.to_string(), v.clone());
@@ -4610,9 +4801,6 @@ impl Engine {
                         .collect(),
                 )
             } else {
-                // Inline-retained entries verbatim (upstream stored
-                // file as given): the ref mapping above would drop
-                // inline `data`/`url` payloads.
                 Value::Array(file_refs.clone())
             };
         }
@@ -4641,12 +4829,131 @@ impl Engine {
             user_msg["metadata"] = metadata;
         }
         self.push_message(session_id, user_msg);
-        let delivered = serde_json::json!({"inboxID": user_id});
-        self.emit_session_event(session_id, "session.inbox.delivered", delivered);
         Ok(())
     }
 
-    /// Resolve the `(message id, text, files)` for the user message
+    /// Pop the oldest pending user/synthetic inbox item eligible for
+    /// execution, preserving admission order.
+    fn take_inbox_item_for_execution(&self, id: &str, steer_only: bool) -> Option<InboxItem> {
+        self.ensure_inbox_loaded(id);
+        let popped = {
+            let mut guard = lock_unpoisoned(&self.inbox);
+            let items = guard.get_mut(id)?;
+            let pos = items
+                .iter()
+                .position(|item| (item.kind == "user" || item.kind == "synthetic") && (!steer_only || item.delivery == "steer"))?;
+            Some(items.remove(pos))
+        };
+        if let Some(item) = &popped {
+            if let Err(e) = self.db.mark_inbox_consumed(&item.id) {
+                tracing::error!("failed to mark inbox item {} consumed for session {id}: {e}", item.id);
+            }
+        }
+        popped
+    }
+
+    /// Deliver all pending inbox items (user and synthetic) in admission order
+    /// into the transcript before the next model step; when no item is pending,
+    /// store a direct prompt from `text`/`direct_files`.
+    async fn deliver_user_prompt(
+        &self,
+        session_id: &str,
+        sess_dir: &str,
+        agent: &str,
+        pid: &str,
+        mid: &str,
+        text: String,
+        direct_files: Vec<Value>,
+        steer_only: bool,
+    ) -> anyhow::Result<bool> {
+        let mut delivered_any = false;
+        let mut used_direct_files = false;
+        loop {
+            let Some(item) = self.take_inbox_item_for_execution(session_id, steer_only) else {
+                break;
+            };
+            match item.kind.as_str() {
+                "user" => {
+                    let mut item_text = inbox_payload_text(&item.payload);
+                    if item_text.is_empty() {
+                        item_text = text.clone();
+                    }
+                    let mut files = inbox_payload_files(&item.payload);
+                    if !used_direct_files {
+                        files.extend(direct_files.clone());
+                        used_direct_files = true;
+                    }
+                    let skills = item.payload.get("skills").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let agents = item.payload.get("agents").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let metadata = item.payload.get("metadata").cloned();
+                    self.store_user_message(
+                        session_id,
+                        sess_dir,
+                        agent,
+                        pid,
+                        mid,
+                        item.id.clone(),
+                        item_text,
+                        files,
+                        skills,
+                        agents,
+                        metadata,
+                        Vec::new(),
+                        true,
+                    )
+                    .await?;
+                    self.emit_session_event(
+                        session_id,
+                        "session.inbox.delivered",
+                        serde_json::json!({"sessionID": session_id, "inboxID": item.id}),
+                    );
+                    delivered_any = true;
+                }
+                "synthetic" => {
+                    let exists = self.db.message_exists(session_id, &item.id).unwrap_or(false)
+                        || self
+                            .messages(session_id)
+                            .iter()
+                            .any(|message| message.get("id").and_then(Value::as_str) == Some(item.id.as_str()));
+                    if !exists {
+                        let synthetic_text = item.payload.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                        let description = item.payload.get("description").and_then(Value::as_str);
+                        let metadata = item.payload.get("metadata").cloned();
+                        self.add_synthetic_full(Some(&item.id), session_id, synthetic_text, description, metadata)?;
+                    }
+                    self.emit_session_event(
+                        session_id,
+                        "session.inbox.delivered",
+                        serde_json::json!({"sessionID": session_id, "inboxID": item.id}),
+                    );
+                    delivered_any = true;
+                }
+                _ => {}
+            }
+        }
+        if !delivered_any && !steer_only && (!text.is_empty() || !direct_files.is_empty()) {
+            self.store_user_message(
+                session_id,
+                sess_dir,
+                agent,
+                pid,
+                mid,
+                gen_id("msg"),
+                text,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                direct_files,
+                false,
+            )
+            .await?;
+            delivered_any = true;
+        }
+        Ok(delivered_any)
+    }
+
+    /// Resolve the `(message id, text, files)` for the user message    /// Resolve the `(message id, text, files)` for the user message
     /// `run_prompt` is about to store: when a `user` inbox item is
     /// pending it is popped and its id becomes the message id, its
     /// payload text (when non-empty) becomes the message text, and
@@ -5072,7 +5379,17 @@ impl Engine {
     }
 
     pub(crate) fn emit_session_event(&self, session_id: &str, ty: &str, data: Value) -> Value {
-        let envelope = self.bus.envelope(ty, Some(session_id), data);
+        self.emit_session_event_with_id(session_id, ty, data, None)
+    }
+
+    /// Emit a session event, optionally overriding its event id (upstream
+    /// callers such as session.shell.started derive the event id from a
+    /// caller-supplied message id).
+    pub(crate) fn emit_session_event_with_id(&self, session_id: &str, ty: &str, data: Value, event_id: Option<&str>) -> Value {
+        let mut envelope = self.bus.envelope(ty, Some(session_id), data);
+        if let Some(event_id) = event_id {
+            envelope["id"] = Value::String(event_id.to_string());
+        }
         self.publish_session_envelope(session_id, ty, &envelope);
         envelope
     }
@@ -7077,18 +7394,30 @@ impl Engine {
                 (if pid.is_empty() { "openrouter".to_string() } else { pid }, mid)
             }
         };
+        let model_variant = info
+            .pointer("/model/variant")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_string();
         let cwd = PathBuf::from(&sess_dir);
 
-        if wake_only {
-            if let Some(item) = self.take_next_synthetic_inbox(session_id, steer_only) {
-                let delivered = serde_json::json!({"inboxID": item.id});
-                self.emit_session_event(session_id, "session.inbox.delivered", delivered);
-            } else if steer_only {
-                return Ok(Value::Null);
-            }
-        } else {
-            self.deliver_user_prompt(session_id, &sess_dir, &agent, &pid, &mid, text, direct_files, steer_only)
-                .await?;
+        let delivered_any = self
+            .deliver_user_prompt(
+                session_id,
+                &sess_dir,
+                &agent,
+                &pid,
+                &mid,
+                text,
+                direct_files,
+                wake_only || steer_only,
+            )
+            .await?;
+        if wake_only && !delivered_any {
+            return Ok(Value::Null);
+        }
+        if steer_only && !delivered_any {
+            return Ok(Value::Null);
         }
 
         // Resolve the model/provider for this step. An explicitly
@@ -7149,7 +7478,13 @@ impl Engine {
         // and participate in the same base list/policy filtering.
         let plugin_tool_infos = crate::plugin_host::plugin_tools_async(&sess_dir).await;
         let side_session = self.is_side_session(session_id);
-        let mut base_tool_defs = tools::visible_tool_defs_shared(&sess_dir).as_ref().clone();
+        let mut base_tool_defs = tools::provider_tool_defs_shared(&sess_dir).as_ref().clone();
+        tools::apply_model_tool_policy(
+            &mut base_tool_defs,
+            &model.id,
+            &model.model_id,
+            crate::config::feature_flag_enabled(&sess_dir, "full_codemode"),
+        );
         if let Some(current_info) = self.find_info(session_id)
             && let Some(marker) = current_info.pointer("/metadata/codemodeAgent")
             && marker.get("structured").and_then(Value::as_bool) == Some(true)
@@ -7193,7 +7528,6 @@ impl Engine {
             base_tool_defs.push(def);
         }
         let max_steps = max_steps_from_env();
-        let system = { system_prompt(&sess_dir) };
         let mut last_assistant = Value::Null;
         let mut length_streak: usize = 0;
         let mut agent_permission_rules: Option<Vec<crate::permission_policy::Rule>> = None;
@@ -7273,7 +7607,6 @@ impl Engine {
                     msg_stored_indices.insert(at, side_start);
                 }
             }
-            let mut system_text = system.clone();
             // Local configured + attached client-MCP tools for this step:
             // local runtime tools contribute mapped defs (filtered by
             // `tool.use` deny), attached tools shadow same-named local/base
@@ -7307,9 +7640,13 @@ impl Engine {
                     tool_defs.push(def.clone());
                 }
             }
-            if let Some(session_info) = self.find_info(session_id) {
-                append_available_subagents(&sess_dir, Some(&session_info), &agent, &mut tool_defs);
+            let current_session = self.find_info(session_id);
+            if let Some(session_info) = current_session.as_ref() {
+                append_available_subagents(&sess_dir, Some(session_info), &agent, &mut tool_defs);
             }
+            let tool_names: Vec<String> = tool_defs.iter().map(|def| def.name.clone()).collect();
+            let mut system_text =
+                build_step_system_prompt(&sess_dir, &agent, current_session.as_ref(), &model.name, &pid, &mid, &tool_names);
             match apply_session_context_hook(
                 &sess_dir,
                 session_id,
@@ -7335,20 +7672,6 @@ impl Engine {
                 Ok(false) => {}
                 Err(error) => {
                     tracing::warn!(target: "plugin_host", error = %error, "session.context plugin hook failed");
-                }
-            }
-            if codemode_catalog_enabled(&sess_dir)
-                && let Some(catalog) = crate::codemode::catalog_instructions(
-                    &sess_dir,
-                    crate::config::feature_flag_enabled(&sess_dir, "full_codemode"),
-                    crate::config::feature_flag_enabled(&sess_dir, "codemode_agents"),
-                )
-            {
-                if system_text.is_empty() {
-                    system_text = catalog;
-                } else if !system_text.contains("# Code Mode") {
-                    system_text.push_str("\n\n");
-                    system_text.push_str(&catalog);
                 }
             }
             if !system_text.is_empty() {
@@ -7418,7 +7741,7 @@ impl Engine {
                     "sessionID": session_id,
                     "assistantMessageID": assistant_id,
                     "agent": agent,
-                    "model": {"id": mid, "providerID": pid},
+                    "model": {"id": mid, "providerID": pid, "variant": model_variant},
                     "started": started,
                 });
                 if let Some(snapshot) = &start_snapshot {
@@ -7456,6 +7779,7 @@ impl Engine {
                         &agent,
                         &pid,
                         &mid,
+                        &model_variant,
                         "error",
                         None,
                         Vec::new(),
@@ -7726,6 +8050,7 @@ impl Engine {
                     &agent,
                     &pid,
                     &mid,
+                    &model_variant,
                     "error",
                     finish_raw.as_deref(),
                     content,
@@ -7817,6 +8142,7 @@ impl Engine {
                         &agent,
                         &pid,
                         &mid,
+                        &model_variant,
                         "error",
                         finish_raw.as_deref(),
                         content,
@@ -8818,18 +9144,22 @@ impl Engine {
                             Ok(outcome) => outcome,
                             Err(error) => (format!("Tool execution failed: {error}"), None, None),
                         };
-                    successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), result.clone()));
-                    completed_tool_part_with_content(
-                        &call.id,
-                        &call.name,
-                        input,
-                        &result,
-                        rich_content,
-                        metadata,
-                        started,
-                        now_ms(),
-                        &sess_dir,
-                    )
+                    if let Some(message) = tools::builtin_tool_failure(&result) {
+                        tool_error_part(&call.id, &call.name, input, "tool.execution", &message, started, now_ms(), true)
+                    } else {
+                        successful_calls.push((call.id.clone(), call.name.clone(), call.input.clone(), result.clone()));
+                        completed_tool_part_with_content(
+                            &call.id,
+                            &call.name,
+                            input,
+                            &result,
+                            rich_content,
+                            metadata,
+                            started,
+                            now_ms(),
+                            &sess_dir,
+                        )
+                    }
                 };
                 truncate_tool_error_part(&mut part, &sess_dir);
                 if part["state"]["status"].as_str() == Some("error") {
@@ -8870,6 +9200,7 @@ impl Engine {
                 &agent,
                 &pid,
                 &mid,
+                &model_variant,
                 &finish,
                 finish_raw.as_deref(),
                 content,
@@ -10030,6 +10361,7 @@ fn assistant_message(
     agent: &str,
     provider_id: &str,
     model_id: &str,
+    variant: &str,
     finish: &str,
     raw_finish: Option<&str>,
     content: Vec<Value>,
@@ -10051,7 +10383,7 @@ fn assistant_message(
         "id": id, "sessionID": session_id, "role": "assistant",
         "type": "assistant",
         "finish": finish,
-        "agent": agent, "model": {"id": model_id, "providerID": provider_id},
+        "agent": agent, "model": {"id": model_id, "providerID": provider_id, "variant": variant},
         "content": content, "cost": 0,
         "tokens": token_usage_from_provider(usage),
         "time": time,
@@ -10819,6 +11151,165 @@ fn codemode_catalog_enabled(directory: &str) -> bool {
                 .split(',')
                 .any(|token| matches!(token.trim().trim_start_matches('-'), "all" | "full_codemode" | "codemode_agents"))
         })
+}
+
+/// Upstream `SessionSystemPrompt` + built-in/resource instruction parts:
+/// base harness prompt (or the selected agent's system prompt), model
+/// identity, agent instructions, Code Mode catalog, available skills,
+/// instruction files, date, environment, temp directory, and worktree hint.
+pub(crate) fn build_step_system_prompt(
+    directory: &str,
+    agent_id: &str,
+    session: Option<&Value>,
+    model_name: &str,
+    provider_id: &str,
+    model_id: &str,
+    tools: &[String],
+) -> String {
+    const BASE_PROMPT: &str = include_str!("../assets/prompts/system.txt");
+    let agent = crate::config::discover_agents(directory)
+        .into_iter()
+        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(agent_id));
+    let has_tool = |name: &str| tools.iter().any(|tool| tool == name);
+    let base = if let Some(system) = agent
+        .as_ref()
+        .and_then(|entry| entry.get("system"))
+        .and_then(Value::as_str)
+        .filter(|system| !system.is_empty())
+    {
+        system.to_string()
+    } else {
+        let mut guidance: Vec<&str> = Vec::new();
+        if has_tool("shell") {
+            guidance.push("- Prefer dedicated tools over shell commands; fall back to the shell when a tool cannot do what you need.");
+            guidance.push("- Do not chain shell commands with separators like `echo \"====\";` or `printf '---'`; the output becomes noisy in a way that makes the user's side of the conversation worse.");
+        }
+        if has_tool("write") {
+            guidance.push("- Use the write tool to create files or completely replace their content. Prefer using the edit tool for targeted changes.");
+        }
+        if has_tool("edit") {
+            guidance.push("- Use the edit tool for targeted changes to existing text files. It replaces the exact text in `oldString` with `newString`, and the values must differ. By default, `oldString` must occur exactly once. If it occurs multiple times, include more surrounding context to make it unique or set `replaceAll` to true to replace every occurrence.");
+        }
+        BASE_PROMPT.replace("${OPENCODE_TOOL_GUIDANCE}", &guidance.join("\n"))
+    };
+    let mut parts: Vec<String> = vec![base.trim_end().to_string()];
+    // Identity plugin inserts at system index 1 (skipped for Claude Agent).
+    if provider_id != "claude-agent" && !model_name.is_empty() {
+        parts.push(format!(
+            "# Your Model\n- Name: {model_name}\n- Provider ID: {provider_id}\n- Model ID: {model_id}"
+        ));
+    }
+    if let Some(instructions) = agent.as_ref().and_then(|entry| entry.get("instructions")) {
+        let text = match instructions {
+            Value::String(text) => Some(text.clone()),
+            Value::Object(object) => object.get("selected").and_then(Value::as_str).map(str::to_string),
+            _ => None,
+        };
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
+            parts.push(text);
+        }
+    }
+    if has_tool(crate::codemode::TOOL_NAME)
+        && let Some(catalog) = crate::codemode::catalog_instructions(
+            directory,
+            crate::config::feature_flag_enabled(directory, "full_codemode"),
+            crate::config::feature_flag_enabled(directory, "codemode_agents"),
+        )
+    {
+        parts.push(catalog);
+    }
+    // Skill guidance (upstream `SkillInstructions`): sorted by id, filtered by
+    // the effective `skill` permission. Built-in browser skill is denied by
+    // the browser plugin's per-agent `skill browser deny` rule unless a
+    // session grants it.
+    let mut rules = prompt_agent_permission_rules(directory, agent_id);
+    if let Some(session) = session {
+        rules.extend(crate::permission_policy::parse_ruleset(session.get("permissions")));
+    }
+    let policy = crate::permission_policy::from_rules(rules);
+    let mut skills: Vec<(String, String, String)> = crate::mcp_runtime::all_skills(directory)
+        .into_iter()
+        .filter_map(|skill| {
+            let id = skill.get("id").and_then(Value::as_str)?.to_string();
+            let name = skill.get("name").and_then(Value::as_str).unwrap_or(&id).to_string();
+            let description = skill.get("description").and_then(Value::as_str)?.to_string();
+            if skill.get("autoinvoke").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            if crate::permission_policy::evaluate_all_with_aliases(&policy, "skill", &[id.clone()], None) == "deny" {
+                return None;
+            }
+            Some((id, name, description))
+        })
+        .collect();
+    skills.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut skill_guidance = vec![
+        "Skills provide specialized instructions and workflows for specific tasks.".to_string(),
+        "Use the skill tool to load a skill when a task matches its description.".to_string(),
+        "The user may also invoke a skill directly. When that happens, its instructions appear in the conversation as a <skill_content> block, the same shape the skill tool returns. A skill that is already present this way does not need to be invoked again.".to_string(),
+    ];
+    if skills.is_empty() {
+        skill_guidance.push("No skills are currently available.".to_string());
+    } else {
+        skill_guidance.push("<available_skills>".to_string());
+        for (id, name, description) in &skills {
+            skill_guidance.push("  <skill>".to_string());
+            skill_guidance.push(format!("    <id>{id}</id>"));
+            skill_guidance.push(format!("    <name>{name}</name>"));
+            skill_guidance.push(format!("    <description>{description}</description>"));
+            skill_guidance.push("  </skill>".to_string());
+        }
+        skill_guidance.push("</available_skills>".to_string());
+    }
+    parts.push(skill_guidance.join("\n"));
+    let docs = crate::config::instruction_documents(directory);
+    if !docs.is_empty() {
+        let rendered: Vec<String> = docs
+            .into_iter()
+            .map(|(path, content)| format!("Instructions from: {path}\n{content}"))
+            .collect();
+        parts.push(rendered.join("\n\n"));
+    }
+    let date = std::process::Command::new("date")
+        .args(["+%a %b %d %Y"])
+        .output()
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "Thu Jan 01 1970".to_string());
+    parts.push(format!("Today's date: {date}"));
+    let project_root = std::process::Command::new("git")
+        .args(["-C", directory, "rev-parse", "--show-toplevel"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|root| !root.is_empty());
+    let platform = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let workspace_root = project_root.as_deref().unwrap_or(directory);
+    parts.push(format!(
+        "Here is some useful information about the environment you are running in:\n<env>\n  Working directory: {directory}\n  Workspace root folder: {workspace_root}\n  Is directory a git repo: {}\n  Platform: {platform}\n</env>",
+        if project_root.is_some() { "yes" } else { "no" }
+    ));
+    let temp = {
+        let approved = PathBuf::from("/tmp/opencode");
+        if approved.is_dir() {
+            approved.display().to_string()
+        } else {
+            std::env::temp_dir().display().to_string()
+        }
+    };
+    parts.push(format!(
+        "Prefer {temp} over generic system temporary directories such as /tmp; it is pre-created and approved for external access."
+    ));
+    if has_tool(crate::codemode::TOOL_NAME) {
+        parts.push("When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session.move` and make the worktree the session's working directory.".to_string());
+    }
+    parts.join("\n\n")
 }
 
 fn system_prompt(directory: &str) -> String {
@@ -14200,14 +14691,8 @@ impl Engine {
                 if text.starts_with("Error:") {
                     return Err(text);
                 }
-                let (body, exit_code) = if let Some(pos) = text.rfind("\n(exit ")
-                    && text.ends_with(')')
-                {
-                    let code = text[pos + "\n(exit ".len()..text.len() - 1].parse::<i64>().unwrap_or(-1);
-                    (text[..pos].to_string(), code)
-                } else {
-                    (text.clone(), 0)
-                };
+                let exit_code = metadata.as_ref().and_then(|m| m.get("exit")).and_then(Value::as_i64).unwrap_or(0);
+                let body = text.clone();
                 let mut output = json!({
                     "exitCode": exit_code,
                     "truncated": metadata.as_ref().and_then(|m| m.get("truncated")).and_then(Value::as_bool).unwrap_or(false),

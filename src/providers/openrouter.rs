@@ -892,6 +892,7 @@ mod tests {
                         "properties": {"city": {"type": "string"}},
                         "required": ["city"]
                     },
+                    "strict": false,
                 },
             }])
         );

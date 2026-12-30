@@ -2895,6 +2895,8 @@ pub(crate) async fn blob_list(State(s): State<crate::AppState>, Query(q): Query<
     };
     let page: Vec<Value> = rows.into_iter().map(blob_wire_from_db).collect();
     let mut cursor_obj = serde_json::Map::new();
+    cursor_obj.insert("previous".to_string(), Value::Null);
+    cursor_obj.insert("next".to_string(), Value::Null);
     if let Some(first) = page.first() {
         let time = first.pointer("/time/created").and_then(Value::as_i64).unwrap_or(0);
         let id = first.get("id").and_then(Value::as_str).unwrap_or_default();

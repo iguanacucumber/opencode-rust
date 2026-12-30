@@ -523,9 +523,14 @@ fn session_update_events_switch_noops_and_view_watermark() {
     assert_eq!(of_type("session.archived").len(), 1, "archive is idempotent");
     assert_eq!(of_type("session.unarchived").len(), 1, "unarchive is idempotent");
     let agents = of_type("session.agent.selected");
-    assert_eq!(agents.len(), 1, "same/repeat agent switch emits nothing: {agents:#?}");
-    assert_eq!(agents[0]["data"]["agent"], "plan");
-    assert_eq!(agents[0]["data"]["previous"], "build");
+    assert_eq!(
+        agents.len(),
+        2,
+        "initial build switch and build->plan; repeat is a no-op: {agents:#?}"
+    );
+    assert_eq!(agents[0]["data"]["agent"], "build");
+    assert_eq!(agents[1]["data"]["agent"], "plan");
+    assert_eq!(agents[1]["data"]["previous"], "build");
     // View watermark: monotone, only advances after an idle transition, and
     // never changes session recency.
     let (status, body) = http_request("POST", server.port, &format!("{path}/view"), Some(r#"{"idle":0}"#));
@@ -630,8 +635,14 @@ fn session_update_events_switch_noops_and_view_watermark() {
         .filter(|event| event["type"] == "session.model.selected")
         .collect::<Vec<_>>();
     assert_eq!(models.len(), 1, "same/repeat model switch emits nothing: {models:#?}");
-    assert_eq!(models[0]["data"]["model"], json!({"id": "other", "providerID": "mock"}));
-    assert_eq!(models[0]["data"]["previous"], json!({"id": "mock-1", "providerID": "mock"}));
+    assert_eq!(
+        models[0]["data"]["model"],
+        json!({"id": "other", "providerID": "mock", "variant": "default"})
+    );
+    assert_eq!(
+        models[0]["data"]["previous"],
+        json!({"id": "mock-1", "providerID": "mock", "variant": "default"})
+    );
 }
 
 fn wait_for_idle_newer(server: &Server, session_id: &str, previous_idle: i64) {

@@ -634,12 +634,14 @@ fn tool_use_shell_deny_outranks_auto_and_blocks_command() {
 #[test]
 fn tool_use_deny_hides_tool_from_provider_catalog() {
     let (mock, captured) = start_mock_provider_capturing(vec![stop_response("Done")]);
-    let server = start_server(
+    let server = start_server_full(
         &mock,
         json!([
             {"action": "tool.use", "resource": "shell:*", "effect": "deny"},
             {"action": "experimental.tool.auto", "resource": "edit:*", "effect": "deny"},
         ]),
+        json!({"experimental": {"full_codemode": false}}),
+        None,
     );
     let session_id = create_session(&server);
 
@@ -661,8 +663,8 @@ fn tool_use_deny_hides_tool_from_provider_catalog() {
         .iter()
         .filter_map(|tool| tool["function"]["name"].as_str())
         .collect();
-    assert!(!names.contains(&"bash"), "tool.use-denied bash must not be offered: {names:?}");
-    for expected in ["read", "write", "edit", "grep", "glob", "list", "websearch"] {
+    assert!(!names.contains(&"shell"), "tool.use-denied shell must not be offered: {names:?}");
+    for expected in ["read", "write", "edit", "grep", "glob", "websearch", "execute"] {
         assert!(names.contains(&expected), "{expected} must stay in catalog: {names:?}");
     }
 }
@@ -948,7 +950,7 @@ fn permission_ask_reply_always_saved_approval_replays_without_asking() {
     assert_eq!(pending.len(), 1, "{pending:#?}");
     assert_eq!(pending[0]["action"], "edit");
     assert_eq!(pending[0]["resources"], json!(["ask.txt"]));
-    assert_eq!(pending[0]["save"], json!(["ask.txt"]));
+    assert_eq!(pending[0]["save"], json!(["*"]));
     assert!(!server.directory.join("ask.txt").exists(), "tool must not execute before the reply");
 
     let (status, body) = reply_permission(&server, &session_id, &request_id, &json!({"decision": "always"}));
@@ -976,8 +978,9 @@ fn permission_ask_reply_always_saved_approval_replays_without_asking() {
     let (status, body) = http_request("GET", server.port, "/api/permission/saved", None);
     assert_eq!(status, 200, "saved list body: {body}");
     assert!(body.contains("\"action\":\"edit\""), "saved action: {body}");
-    assert!(body.contains("\"resource\":\"ask.txt\""), "saved resource: {body}");
-    assert!(body.contains("\"projectID\":\"global\""), "saved projectID: {body}");
+    assert!(body.contains("\"resource\":\"*\""), "saved resource: {body}");
+    assert!(!body.contains("\"projectID\":\"global\""), "saved projectID: {body}");
+    assert!(body.contains("\"projectID\":\""), "saved projectID: {body}");
     wait_for_no_permission_requests(&server, &session_id);
 }
 

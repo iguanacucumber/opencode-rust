@@ -542,7 +542,7 @@ fn blob_list_newest_first_cursor_filters_and_clamps_limit() {
     let next3 = page3["cursor"]["next"].as_str().expect("page3 cursor.next").to_string();
     let empty = list_blobs(server.port, &format!("limit=2&cursor={next3}")).json();
     assert_eq!(empty["data"], json!([]));
-    assert_eq!(empty["cursor"], json!({}));
+    assert_eq!(empty["cursor"], json!({"next": null, "previous": null}));
 
     // Mime prefix is case-sensitive and literal; cursor carries its filter
     // (passing mime=image/ with a video/ cursor is ignored).
@@ -558,7 +558,7 @@ fn blob_list_newest_first_cursor_filters_and_clamps_limit() {
     )
     .json();
     assert_eq!(video_end["data"], json!([]));
-    assert_eq!(video_end["cursor"], json!({}));
+    assert_eq!(video_end["cursor"], json!({"next": null, "previous": null}));
 
     let odd_filtered = list_blobs(server.port, "mime=text%2Fx-%25%2A").json();
     assert_eq!(blob_info_ids(&odd_filtered), vec![odd.clone()]);

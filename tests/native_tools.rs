@@ -975,11 +975,24 @@ fn patch_tool_applies_multi_file_edit_with_metadata() {
         ),
         stop_response("Patched"),
     ]);
-    let server = start_server(&mock.base_url, json!({}), |dir| {
-        std::fs::write(dir.join("existing.txt"), "before\n").unwrap();
-        std::fs::write(dir.join("obsolete.txt"), "remove\n").unwrap();
-    });
-    let session_id = create_session(&server);
+    let server = start_server(
+        &mock.base_url,
+        json!({
+            "experimental": {"full_codemode": false},
+            "providers": {"mock": {"models": {"gpt-5": {"name": "Mock 1"}}}}
+        }),
+        |dir| {
+            std::fs::write(dir.join("existing.txt"), "before\n").unwrap();
+            std::fs::write(dir.join("obsolete.txt"), "remove\n").unwrap();
+        },
+    );
+    let session_id = {
+        let body = json!({"model": {"id": "gpt-5", "providerID": "mock"}}).to_string();
+        let (status, response) = http_request("POST", server.port, "/api/session", Some(&body));
+        assert_eq!(status, 200, "POST /api/session body: {response}");
+        let value: Value = serde_json::from_str(&response).expect("session response JSON");
+        value["data"]["id"].as_str().expect("session id").to_string()
+    };
     let (status, _) = post_prompt(&server, &session_id, "apply patch");
     assert_eq!(status, 200);
     wait_until("patch completed", || {
@@ -1051,10 +1064,11 @@ fn patch_tool_freeform_lark_custom_stream_executes_and_replays_custom_call() {
     let server = start_server(
         &mock.base_url,
         json!({
+            "experimental": {"full_codemode": false},
             "providers": {
                 "mock": {
                     "models": {
-                        "mock-1": {
+                        "gpt-5": {
                             "capabilities": {"tools": true, "freeform": ["lark"]}
                         }
                     }
@@ -1063,7 +1077,13 @@ fn patch_tool_freeform_lark_custom_stream_executes_and_replays_custom_call() {
         }),
         |_| {},
     );
-    let session_id = create_session(&server);
+    let session_id = {
+        let body = json!({"model": {"id": "gpt-5", "providerID": "mock"}}).to_string();
+        let (status, response) = http_request("POST", server.port, "/api/session", Some(&body));
+        assert_eq!(status, 200, "POST /api/session body: {response}");
+        let value: Value = serde_json::from_str(&response).expect("session response JSON");
+        value["data"]["id"].as_str().expect("session id").to_string()
+    };
     let (status, _) = post_prompt(&server, &session_id, "apply custom patch");
     assert_eq!(status, 200);
     wait_until("freeform patch completed", || {

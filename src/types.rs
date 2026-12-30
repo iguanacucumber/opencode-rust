@@ -256,10 +256,14 @@ pub struct ProviderInfo {
     pub activation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_empty_json_object")]
     pub settings: Value,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+}
+
+fn is_empty_json_object(value: &Value) -> bool {
+    value.as_object().is_some_and(|object| object.is_empty())
 }
 
 #[derive(Debug, Clone, Serialize)]

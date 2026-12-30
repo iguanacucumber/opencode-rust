@@ -848,39 +848,38 @@ mod vcs_tests {
     }
 }
 pub(crate) async fn config_shell(_s: State<crate::AppState>) -> Json<Value> {
-    // Upstream: bare array of ConfigShell.Option {path,name,acceptable}.
-    // `id` is kept as an extra so the pre-existing official_pty shape test
-    // (which pins "id":"bash") keeps passing.
-    let candidates = [
-        "/bin/bash",
-        "/usr/bin/bash",
-        "/usr/local/bin/bash",
-        "/bin/sh",
-        "/usr/bin/sh",
-        "/bin/zsh",
-        "/usr/bin/zsh",
-        "/usr/local/bin/zsh",
-        "/bin/fish",
-        "/usr/bin/fish",
-        "/usr/local/bin/fish",
-    ];
-    let mut seen: Vec<String> = Vec::new();
-    let mut out: Vec<Value> = Vec::new();
-    for path in candidates {
-        if !std::path::Path::new(path).exists() {
+    let mut shells: Vec<String> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string("/etc/shells") {
+        for line in text.lines() {
+            let line = line.trim();
+            if !line.is_empty() && !line.starts_with('#') && !shells.iter().any(|item| item == line) {
+                shells.push(line.to_string());
+            }
+        }
+    }
+    if shells.is_empty() {
+        shells = vec!["/bin/bash".to_string(), "/bin/zsh".to_string(), "/bin/sh".to_string()];
+    }
+    let mut data = Vec::new();
+    for shell in shells {
+        let shell_path = std::path::Path::new(&shell);
+        if !shell_path.is_file() {
             continue;
         }
-        let name = path.rsplit('/').next().unwrap_or(path).to_owned();
-        if seen.contains(&name) {
-            continue;
-        }
-        seen.push(name.clone());
-        out.push(json!({"id": name.clone(), "path": path, "name": name, "acceptable": true}));
+        let base = shell_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&shell)
+            .to_ascii_lowercase();
+        let acceptable = base != "fish" && base != "nu";
+        let name = if base != "fish" && base != "nu" { base } else { shell.clone() };
+        data.push(json!({
+            "path": shell,
+            "name": name,
+            "acceptable": acceptable,
+        }));
     }
-    if out.is_empty() {
-        out.push(json!({"id": "bash", "path": "/bin/bash", "name": "bash", "acceptable": true}));
-    }
-    Json(json!(out))
+    Json(Value::Array(data))
 }
 
 pub(crate) async fn accept_list(State(s): State<crate::AppState>) -> Json<Value> {

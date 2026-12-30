@@ -405,6 +405,7 @@ pub(crate) fn chat_tool(tool: &ToolDef, custom: Option<&CustomTool>) -> Value {
                 "name": tool.name,
                 "description": tool.description,
                 "parameters": tool.parameters,
+                "strict": false,
             },
         })
     }

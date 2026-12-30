@@ -54,10 +54,11 @@ pub fn bundled_voices() -> VoiceCatalog {
     catalog.insert(
         "openai".to_owned(),
         vec![
-            voice_info("gpt-realtime-1.5", "GPT-Realtime-1.5", "realtime", "2026-02-23"),
+            voice_info("gpt-live-1.2", "GPT-Live 1.2", "live", "2026-12-18"),
             voice_info("gpt-live-1.1", "GPT-Live 1.1", "live", "2026-11-19"),
             voice_info("gpt-realtime-2.1", "GPT-Realtime-2.1", "realtime", "2026-07-06"),
             voice_info("gpt-realtime-2.1-mini", "GPT-Realtime-2.1 Mini", "realtime", "2026-07-06"),
+            voice_info("gpt-realtime-1.5", "GPT-Realtime-1.5", "realtime", "2026-02-23"),
         ],
     );
     catalog.insert(
@@ -67,27 +68,34 @@ pub fn bundled_voices() -> VoiceCatalog {
     catalog.insert(
         "google".to_owned(),
         vec![
-            voice_info("gemini-3.8-live", "Gemini 3.8 Live", "bidi-generate-content", "2026-09-15"),
+            voice_info("gemini-live-1", "Gemini Live 1", "bidi-generate-content", "2026-12-16"),
+            voice_info("gemini-4-live", "Gemini 4 Live", "bidi-generate-content", "2026-12-02"),
             voice_info(
                 "gemini-3.8-live-extended-thinking",
                 "Gemini 3.8 Live Extended Thinking",
                 "bidi-generate-content",
                 "2026-09-15",
             ),
-            voice_info("gemini-4-live", "Gemini 4 Live", "bidi-generate-content", "2026-12-02"),
+            voice_info("gemini-3.8-live", "Gemini 3.8 Live", "bidi-generate-content", "2026-09-15"),
             voice_info(
                 "gemini-3.1-flash-live-preview",
                 "Gemini 3.1 Flash Live Preview",
                 "bidi-generate-content",
                 "2026-03-26",
             ),
+            voice_info(
+                "gemini-2.5-flash-native-audio-preview-12-2025",
+                "Gemini 2.5 Flash Native Audio Preview 12-2025",
+                "bidi-generate-content",
+                "2025-12-12",
+            ),
         ],
     );
     catalog.insert(
         "opencode".to_owned(),
         vec![
-            voice_info("gpt-live-1", "GPT-Live 1", "live", "2026-09-10"),
             voice_info("gpt-live-1.1", "GPT-Live 1.1", "live", "2026-11-19"),
+            voice_info("gpt-live-1", "GPT-Live 1", "live", "2026-09-10"),
         ],
     );
     catalog
@@ -1798,6 +1806,20 @@ fn config_model_settings(provider_id: &str, provider: &Value, model: &Value) -> 
             None => settings = json!({"compatibility": compatibility}),
         }
     }
+    let package = model
+        .get("package")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            provider
+                .get("package")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+        })
+        .map(crate::providers::normalize_package_name);
+    if let Some(package) = package.as_deref() {
+        crate::providers::add_provider_identity(provider_id, package, &mut settings);
+    }
     settings
 }
 
@@ -1895,7 +1917,7 @@ pub fn config_models(cfg: &Value) -> Vec<ModelInfo> {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .or_else(|| provider.get("package").and_then(Value::as_str).filter(|s| !s.is_empty()))
-                        .map(|s| s.to_owned()),
+                        .map(crate::providers::normalize_package_name),
                     settings: config_model_settings(provider_id, provider, raw).into(),
                     headers: config_headers(provider, raw).into(),
                     capabilities: capabilities_for(raw).into(),
@@ -2609,8 +2631,8 @@ mod tests {
         assert_eq!(chat.model_id, "chat");
         assert_eq!(chat.model_type, "chat");
         assert_eq!(chat.name, "chat");
-        assert_eq!(chat.package.as_deref(), Some("aisdk:@ai-sdk/openai-compatible"));
-        assert_eq!(*chat.settings, json!({"apiKey": "secret"}));
+        assert_eq!(chat.package.as_deref(), Some("@opencode/ai/providers/openai-compatible"));
+        assert_eq!(*chat.settings, json!({"apiKey": "secret", "provider": "custom"}));
         assert!(chat.enabled);
         assert_eq!(chat.status.as_deref(), Some("active"));
 
@@ -3897,17 +3919,12 @@ mod voice_catalog_tests {
                 .map(|voice| (voice.id.as_str(), voice.api.as_str(), voice.release_date.as_str()))
                 .collect::<Vec<_>>(),
             [
-                ("gpt-realtime-1.5", "realtime", "2026-02-23"),
+                ("gpt-live-1.2", "live", "2026-12-18"),
                 ("gpt-live-1.1", "live", "2026-11-19"),
                 ("gpt-realtime-2.1", "realtime", "2026-07-06"),
                 ("gpt-realtime-2.1-mini", "realtime", "2026-07-06"),
+                ("gpt-realtime-1.5", "realtime", "2026-02-23"),
             ]
-        );
-        assert!(!openai.iter().any(|voice| voice.id == "gpt-live-1"));
-        let opencode = catalog.get("opencode").expect("opencode voices");
-        assert_eq!(
-            opencode.iter().map(|voice| voice.id.as_str()).collect::<Vec<_>>(),
-            ["gpt-live-1", "gpt-live-1.1"]
         );
         assert_eq!(
             catalog.get("xai").expect("xai voices"),
@@ -3921,13 +3938,28 @@ mod voice_catalog_tests {
                 .map(|voice| (voice.id.as_str(), voice.api.as_str(), voice.release_date.as_str()))
                 .collect::<Vec<_>>(),
             [
-                ("gemini-3.8-live", "bidi-generate-content", "2026-09-15"),
-                ("gemini-3.8-live-extended-thinking", "bidi-generate-content", "2026-09-15"),
+                ("gemini-live-1", "bidi-generate-content", "2026-12-16"),
                 ("gemini-4-live", "bidi-generate-content", "2026-12-02"),
+                ("gemini-3.8-live-extended-thinking", "bidi-generate-content", "2026-09-15"),
+                ("gemini-3.8-live", "bidi-generate-content", "2026-09-15"),
                 ("gemini-3.1-flash-live-preview", "bidi-generate-content", "2026-03-26"),
+                (
+                    "gemini-2.5-flash-native-audio-preview-12-2025",
+                    "bidi-generate-content",
+                    "2025-12-12"
+                ),
             ]
         );
-        assert_eq!(catalog.values().map(Vec::len).sum::<usize>(), 11);
+        assert_eq!(
+            catalog
+                .get("opencode")
+                .expect("opencode voices")
+                .iter()
+                .map(|voice| voice.id.as_str())
+                .collect::<Vec<_>>(),
+            ["gpt-live-1.1", "gpt-live-1"]
+        );
+        assert_eq!(catalog.values().map(Vec::len).sum::<usize>(), 14);
     }
 
     #[test]

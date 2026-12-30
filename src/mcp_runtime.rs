@@ -5876,7 +5876,10 @@ pub(crate) fn skill_permission_approval(dir: &str, id: &str) -> (Vec<String>, Ve
     skill_permission_approval_with_version(id, version.as_deref())
 }
 
-/// Filesystem skills plus MCP prompt-backed skills (deduped by id).
+/// Built-in skills + filesystem config skills + MCP prompt-backed skills
+/// (deduped by id). Upstream order: opencode/report first, then disk/MCP
+/// skills (which may override same ids), then the browser skill unless a
+/// skill with that id already exists.
 pub fn all_skills(dir: &str) -> Vec<Value> {
     let mut skills = crate::config::discover_skills(dir);
     for skill in local_mcp_skills(dir) {
@@ -5884,6 +5887,31 @@ pub fn all_skills(dir: &str) -> Vec<Value> {
         if !skills.iter().any(|existing| existing.get("id").and_then(Value::as_str) == id) {
             skills.push(skill);
         }
+    }
+    let mut builtins = crate::skills_builtin::builtin_skills(dir);
+    // Browser is appended last and never overrides an existing id.
+    let browser = builtins.pop();
+    for builtin in builtins {
+        let id = builtin.get("id").and_then(Value::as_str);
+        if !skills.iter().any(|existing| existing.get("id").and_then(Value::as_str) == id) {
+            skills.insert(0, builtin);
+        }
+    }
+    // Keep opencode/report first in upstream order.
+    let order = |id: &str| match id {
+        "opencode" => Some(0),
+        "report" => Some(1),
+        _ => None,
+    };
+    skills.sort_by_key(|skill| {
+        let id = skill.get("id").and_then(Value::as_str).unwrap_or("");
+        order(id).unwrap_or(usize::MAX)
+    });
+    if let Some(browser) = browser
+        && let Some(id) = browser.get("id").and_then(Value::as_str)
+        && !skills.iter().any(|existing| existing.get("id").and_then(Value::as_str) == Some(id))
+    {
+        skills.push(browser);
     }
     skills
 }
@@ -5902,9 +5930,10 @@ pub struct ResolvedSkill {
 /// Resolve a local filesystem skill or an MCP prompt skill (`mcp:<server>:<name>`)
 /// and fetch its body. Must be called from a blocking context.
 pub fn resolve_skill_blocking(directory: &str, id: &str, arguments: Option<&Value>) -> Result<Option<ResolvedSkill>, String> {
-    if let Some(skill) = crate::config::discover_skills(directory)
+    if let Some(skill) = all_skills(directory)
         .into_iter()
         .find(|skill| skill.get("id").and_then(Value::as_str) == Some(id) || skill.get("name").and_then(Value::as_str) == Some(id))
+        .filter(|skill| !skill.get("id").and_then(Value::as_str).is_some_and(|id| id.starts_with("mcp:")))
     {
         let skill_id = skill.get("id").and_then(Value::as_str).unwrap_or(id).to_string();
         return Ok(Some(ResolvedSkill {

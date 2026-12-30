@@ -174,13 +174,14 @@ pub(crate) fn command_template(directory: &str, name: &str) -> Option<String> {
             }
         }
     }
-    if name == "init" {
-        return Some(
-            "Run the init command: inspect this project and create or update AGENTS.md with guided setup notes. Arguments: $ARGUMENTS"
-                .to_string(),
-        );
+    match name {
+        "init" => Some(include_str!("../../assets/commands/initialize.txt").to_string()),
+        "review" => Some(include_str!("../../assets/commands/review.txt").to_string()),
+        "automation" if crate::routes_misc::automations_enabled(directory) => {
+            Some(include_str!("../../assets/commands/automation.txt").to_string())
+        }
+        _ => None,
     }
-    None
 }
 
 pub(crate) async fn session_command(
@@ -288,7 +289,22 @@ pub(crate) async fn session_command(
         )
         .into_response();
     };
-    let substituted = template.replace("$ARGUMENTS", &text);
+    let substituted = if matches!(name.as_str(), "init" | "review") {
+        let project_dir = std::process::Command::new("git")
+            .args(["-C", &dir, "rev-parse", "--show-toplevel"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|root| !root.is_empty())
+            .unwrap_or_else(|| dir.clone());
+        let rendered = template.replace("${path}", &project_dir);
+        rendered.replace("$ARGUMENTS", text.trim())
+    } else if name == "automation" {
+        template.replace("$ARGUMENTS", text.trim())
+    } else {
+        template.replace("$ARGUMENTS", &text)
+    };
     let prompt_event = json!({
         "sessionID": id.clone(),
         "messageID": crate::types::gen_id("msg"),
@@ -693,8 +709,15 @@ pub(crate) async fn session_stats(State(s): State<crate::AppState>, Query(q): Qu
         .iter()
         .map(|g| json!({"model": g.0, "steps": g.1, "tokens": tokens_wire(g.2), "cost": g.3}))
         .collect();
-    let from = from_q.unwrap_or_else(|| range_from.unwrap_or(0));
     let to = to_q.unwrap_or_else(|| range_to.unwrap_or_else(crate::types::now_ms));
+    let from = from_q.unwrap_or_else(|| range_from.unwrap_or(to));
+    if from >= to {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body("InvalidRequestError", "Stats range must end after it starts", Vec::new()),
+        )
+        .into_response();
+    }
     Json(json!({"data": {
         "range": {"from": from, "to": to},
         "sessions": sessions,

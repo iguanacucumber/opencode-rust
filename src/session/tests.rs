@@ -2713,7 +2713,10 @@ fn project_id_is_global_only_for_server_directory() {
             ..Default::default()
         })
         .unwrap();
-    assert_eq!(at_server["projectID"], serde_json::json!("global"));
+    let server_id = at_server["projectID"].as_str().unwrap().to_string();
+    assert_eq!(server_id, project_id_for_directory(&server_str, &server_str));
+    assert_eq!(server_id.len(), 40);
+    assert!(server_id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
 
     let elsewhere = engine
         .create_session_with(CreateSessionInput {
@@ -2722,13 +2725,8 @@ fn project_id_is_global_only_for_server_directory() {
         })
         .unwrap();
     let elsewhere_id = elsewhere["projectID"].as_str().unwrap().to_string();
-    assert!(elsewhere_id.starts_with("proj_"), "projectID={elsewhere_id}");
-    assert_eq!(elsewhere_id.len(), "proj_".len() + 16);
-    assert!(
-        elsewhere_id["proj_".len()..]
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-    );
+    assert_eq!(elsewhere_id.len(), 40);
+    assert!(elsewhere_id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     assert_eq!(elsewhere_id, project_id_for_directory(&other_str, &server_str));
 
     // Nested under the server directory is still not the server dir.
@@ -2806,7 +2804,7 @@ fn same_origin_clones_share_project_id() {
             .unwrap();
         ids.push(info["projectID"].as_str().unwrap().to_string());
     }
-    let expected = format!("proj_{}", &crate::storage::sha256_hex(b"https://github.com/Org/Repo")[..16]);
+    let expected = crate::session::sha1_hex_text("git-remote:github.com/org/repo");
     assert_eq!(ids[0], expected);
     assert_eq!(ids[1], expected);
 
@@ -3037,7 +3035,7 @@ async fn codemode_execute_runs_nested_builtin_tools_and_input_blocks() {
         "END",
         "const w = await tools.write({ path: \"out.txt\", content: inputs.note });",
         "const rd = await tools.read({ path: \"out.txt\" });",
-        "const sh = await tools.bash({ command: \"echo shell-ok\" });",
+        "const sh = await tools.shell({ command: \"echo shell-ok\" });",
         "return { w, hasRead: rd.includes(\"hello from input\"), shell: sh.output };",
     ]
     .join("\n");
@@ -3103,7 +3101,7 @@ async fn codemode_execute_runs_nested_builtin_tools_and_input_blocks() {
         .cloned()
         .unwrap_or_default();
     let names: Vec<&str> = calls.iter().filter_map(|call| call.get("tool").and_then(Value::as_str)).collect();
-    assert_eq!(names, vec!["write", "read", "bash"], "calls: {calls:?}");
+    assert_eq!(names, vec!["write", "read", "shell"], "calls: {calls:?}");
     assert!(
         calls
             .iter()
@@ -3363,9 +3361,12 @@ export default Plugin.define({
     assert!(!requests.is_empty(), "provider was called");
     let (messages, tools) = &requests[0];
     assert_eq!(messages[0].role, "system", "messages: {messages:?}");
-    assert_eq!(
-        messages[0].content.as_ref().and_then(Value::as_str),
-        Some("CTX-HOOK"),
+    assert!(
+        messages[0]
+            .content
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|content| content.ends_with("CTX-HOOK")),
         "context hook system part applied: {messages:?}"
     );
     let user_text = messages
@@ -3835,7 +3836,7 @@ async fn tool_updates_session_records_marker_and_replays_baseline() {
     let mut entries: Vec<Value> = Vec::new();
     let mut removed_tool: Option<ToolDef> = None;
     for tool in &first_tools {
-        if tool.name == "list" && removed_tool.is_none() {
+        if tool.name == "question" && removed_tool.is_none() {
             removed_tool = Some(tool.clone());
             continue;
         }
@@ -3843,7 +3844,7 @@ async fn tool_updates_session_records_marker_and_replays_baseline() {
         let hash = crate::storage::sha256_hex(encoded.as_bytes());
         entries.push(serde_json::json!([tool.name, hash]));
     }
-    let removed_tool = removed_tool.expect("list tool offered");
+    let removed_tool = removed_tool.expect("question tool offered");
     assert_eq!(entries.len() + 1, baseline.len(), "baseline tracked every offered tool");
     db.save_tool_state(&id, &stored_model, epoch_start, &Value::Array(entries).to_string(), "[]", &[])
         .expect("rewrite baseline without list");
@@ -3854,7 +3855,7 @@ async fn tool_updates_session_records_marker_and_replays_baseline() {
         assert_eq!(requests.len(), 2, "second prompt issued a request");
         let (messages, tools) = &requests[1];
         assert!(
-            tools.iter().all(|tool| tool.name != "list"),
+            tools.iter().all(|tool| tool.name != "question"),
             "requested tools replay the recorded baseline: {tools:?}"
         );
         let marker = messages
@@ -3869,20 +3870,20 @@ async fn tool_updates_session_records_marker_and_replays_baseline() {
     let (_, _, _, changes_json) = db.load_tool_state(&id).expect("load state").expect("state kept");
     let changes: Value = serde_json::from_str(&changes_json).expect("changes JSON");
     assert_eq!(changes.as_array().map(Vec::len), Some(1), "one change recorded: {changes}");
-    assert_eq!(changes[0]["add"][0][0], json!("list"));
+    assert_eq!(changes[0]["add"][0][0], json!("question"));
 
     engine.run_prompt(&id, "third".to_string()).await.expect("third prompt");
     {
         let requests = provider.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
         let (messages, tools) = &requests[2];
-        assert!(tools.iter().all(|tool| tool.name != "list"));
+        assert!(tools.iter().all(|tool| tool.name != "question"));
         let marker = messages
             .iter()
             .find_map(crate::providers::tool_updates::parse_marker)
             .expect("recorded marker replayed");
         assert_eq!(marker.add.len(), 1);
-        assert_eq!(marker.add[0].name, "list");
+        assert_eq!(marker.add[0].name, "question");
     }
     let _ = std::fs::remove_dir_all(&root);
 }

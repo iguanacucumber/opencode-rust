@@ -3361,23 +3361,13 @@ fn configured_agent_permissions(raw: &Value, home: Option<&str>) -> Vec<Value> {
 /// Built-in agents, matching upstream `Agent.Info.default` permissions:
 /// allow everything except reading `.env` files (`*.env.example` allowed).
 fn builtin_agents() -> Vec<Value> {
+    const PROMPT_SUMMARY: &str = "Summarize what was done in this conversation. Write like a pull request description.\n\nRules:\n- 2-3 sentences max\n- Describe the changes made, not the process\n- Do not mention running tests, builds, or other validation steps\n- Do not explain what the user asked for\n- Write in first person (I added..., I fixed...)\n- Never ask questions or add new questions\n- If the conversation ends with an unanswered question to the user, preserve that exact question\n- If the conversation ends with an imperative statement or request to the user (e.g. \"Now please run the command and paste the console output\"), always include that exact request in the summary";
     let mut build_permissions = default_agent_permissions();
     build_permissions.push(permission_rule("question", "*", "allow"));
-    let mut plan_permissions = default_agent_permissions();
-    plan_permissions.push(permission_rule("question", "*", "allow"));
-    plan_permissions.push(permission_rule("edit", "*", "deny"));
-    plan_permissions.push(permission_rule("opencode_api", "*", "deny"));
-    let plan_dir = home_dir().unwrap_or_else(|| PathBuf::from(".opencode"));
-    let plan_dir = if home_dir().is_some() {
-        plan_dir.join(".opencode").join("plan")
-    } else {
-        plan_dir.join("plan")
-    };
-    let plan_allow = format!("{}/*", plan_dir.to_string_lossy().trim_end_matches(['/', '\\']));
-    plan_permissions.push(permission_rule("edit", &plan_allow, "allow"));
     let mut general_permissions = default_agent_permissions();
     general_permissions.push(permission_rule("question", "*", "deny"));
-    let explore_permissions = vec![
+    let mut explore_permissions = default_agent_permissions();
+    explore_permissions.extend([
         permission_rule("*", "*", "deny"),
         permission_rule("shell", "*", "allow"),
         permission_rule("grep", "*", "allow"),
@@ -3388,11 +3378,31 @@ fn builtin_agents() -> Vec<Value> {
         permission_rule("read", "*.env", "ask"),
         permission_rule("read", "*.env.*", "ask"),
         permission_rule("read", "*.env.example", "allow"),
+        permission_rule("execute", "*", "allow"),
         permission_rule("subagent", "*", "deny"),
         permission_rule("external_directory", "*", "allow"),
-        permission_rule("execute", "*", "allow"),
-    ];
-    let deny_all = vec![permission_rule("*", "*", "deny")];
+    ]);
+    let mut title_permissions = default_agent_permissions();
+    title_permissions.push(permission_rule("*", "*", "deny"));
+    let mut summary_permissions = default_agent_permissions();
+    summary_permissions.push(permission_rule("*", "*", "deny"));
+    let mut plan_permissions = default_agent_permissions();
+    plan_permissions.push(permission_rule("question", "*", "allow"));
+    plan_permissions.push(permission_rule("edit", "*", "deny"));
+    let plan_dir = home_dir().unwrap_or_else(|| PathBuf::from(".opencode"));
+    let plan_dir = if home_dir().is_some() {
+        plan_dir.join(".opencode").join("plan")
+    } else {
+        plan_dir.join("plan")
+    };
+    let plan_allow = format!("{}/*", plan_dir.to_string_lossy().trim_end_matches(['/', '\\']));
+    plan_permissions.push(permission_rule("edit", &plan_allow, "allow"));
+    plan_permissions.push(permission_rule("opencode_api", "*", "deny"));
+    let plan_selected = format!(
+        "You are in Plan mode. Discuss the plan with the user directly in the conversation. Do not create or update plan files unless the user explicitly asks you to; when they do, write them only in:\n{}\n\nDo not modify any other files or ask a subagent to do so.\n\nYou remain in Plan mode until the user switches agents. If the user asks you to implement changes, do not do so. Tell them they need to switch agents.",
+        plan_dir.display()
+    );
+    let plan_unselected = "You are no longer the Plan agent, so you are NO LONGER in Plan mode. The previous Plan restrictions no longer apply. Any Plan mode instructions from earlier in this conversation are no longer active.";
     vec![
         json!({
             "id": "build",
@@ -3431,7 +3441,7 @@ fn builtin_agents() -> Vec<Value> {
             "name": "Title",
             "mode": "primary",
             "hidden": true,
-            "permissions": deny_all,
+            "permissions": title_permissions,
             "system": crate::session::title::TITLE_SYSTEM_PROMPT
         }),
         json!({
@@ -3439,15 +3449,17 @@ fn builtin_agents() -> Vec<Value> {
             "name": "Summary",
             "mode": "primary",
             "hidden": true,
-            "permissions": deny_all
+            "permissions": summary_permissions,
+            "system": PROMPT_SUMMARY
         }),
         json!({
             "id": "plan",
             "name": "Plan",
-            "description": "Planning agent (read-only).",
+            "description": "Read-only agent for exploring the codebase and planning work before implementation.",
             "mode": "primary",
             "hidden": false,
-            "permissions": plan_permissions
+            "permissions": plan_permissions,
+            "instructions": {"selected": plan_selected, "unselected": plan_unselected}
         }),
     ]
 }
@@ -3632,6 +3644,14 @@ pub(crate) fn discover_agents_shared_with_sig(directory: &str, cfg_raw: Arc<Valu
     }
     for agent in scan_agent_files(&Path::new(directory).join(".opencode").join("agents"), &markdown_permissions) {
         upsert_agent(&mut agents, agent);
+    }
+    // Upstream `BrowserPlugin` (`opencode.browser`) runs after config agents
+    // and appends these denials to every agent last.
+    for agent in agents.iter_mut() {
+        if let Some(perms) = agent.get_mut("permissions").and_then(Value::as_array_mut) {
+            perms.push(permission_rule("browser", "*", "deny"));
+            perms.push(permission_rule("skill", "browser", "deny"));
+        }
     }
     // Agent.Info.request (Provider.Request) is required by the schema:
     // default to empty settings/headers/body when an agent omits it.
@@ -4179,6 +4199,115 @@ pub fn instructions(directory: &str) -> Vec<String> {
     out
 }
 
+/// Instruction files rendered into the model system prompt, in upstream
+/// `ConfigInstructionPlugin` order: global `AGENTS.md` (or
+/// `~/.claude/CLAUDE.md`), then project ancestors nearest-first up to the
+/// git project root choosing the first of `AGENTS.md`/`CLAUDE.md` per
+/// directory, then configured `instructions` entries.
+pub(crate) fn instruction_documents(directory: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push = |path: &Path| {
+        let key = std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .display()
+            .to_string();
+        if !seen.insert(key) {
+            return;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        if !meta.is_file() || meta.len() > 512 * 1024 {
+            return;
+        }
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if !text.trim().is_empty() {
+                out.push((path.display().to_string(), text));
+            }
+        }
+    };
+    let global = resolved_global_config_dir();
+    let global_agents = global.join("AGENTS.md");
+    if global_agents.is_file() {
+        push(&global_agents);
+    } else if let Some(home) = home_dir() {
+        let claude = home.join(".claude").join("CLAUDE.md");
+        if claude.is_file() {
+            push(&claude);
+        }
+    }
+    let dir = absolutize_path(Path::new(directory));
+    let project_root = std::process::Command::new("git")
+        .args(["-C", &dir.display().to_string(), "rev-parse", "--show-toplevel"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim().to_string()))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| dir.clone());
+    let mut current = dir.clone();
+    loop {
+        let agents = current.join("AGENTS.md");
+        if agents.is_file() {
+            push(&agents);
+        } else {
+            let claude = current.join("CLAUDE.md");
+            if claude.is_file() {
+                push(&claude);
+            }
+        }
+        if current == project_root || !current.pop() {
+            break;
+        }
+    }
+    for pattern in config_instruction_patterns(directory) {
+        let lower = pattern.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            continue;
+        }
+        if pattern.contains('*') || pattern.contains('?') {
+            let expanded = if let Some(rest) = pattern.strip_prefix("~/") {
+                home_dir()
+                    .map(|home| home.join(rest))
+                    .map(|p| expand_glob_any(Path::new("/"), &p.to_string_lossy()))
+                    .unwrap_or_default()
+            } else if Path::new(&pattern).is_absolute() {
+                let absolute = Path::new(&pattern);
+                if absolute.exists() && !pattern.contains('*') && !pattern.contains('?') {
+                    vec![absolute.to_path_buf()]
+                } else {
+                    let parent = absolute.parent().filter(|p| p.is_dir());
+                    match parent {
+                        Some(parent) => expand_glob_any(parent, absolute.file_name().and_then(|n| n.to_str()).unwrap_or("")),
+                        None => expand_glob_any(Path::new("/"), &pattern),
+                    }
+                }
+            } else {
+                expand_glob_any(&dir, &pattern)
+            };
+            let mut expanded = expanded;
+            expanded.sort();
+            for path in expanded {
+                push(&path);
+            }
+        } else {
+            let path = if let Some(rest) = pattern.strip_prefix("~/") {
+                match home_dir() {
+                    Some(home) => home.join(rest),
+                    None => continue,
+                }
+            } else if Path::new(&pattern).is_absolute() {
+                PathBuf::from(&pattern)
+            } else {
+                dir.join(&pattern)
+            };
+            push(&path);
+        }
+    }
+    out
+}
+
 /// Absolute form of `directory` for error bodies: absolute inputs are
 /// preserved verbatim, relative (or empty) inputs are made absolute
 /// against the process cwd (lexically, via [`absolutize_path`]).
@@ -4295,9 +4424,16 @@ fn scan_command_files(dir: &Path) -> Vec<Value> {
 }
 
 fn discover_commands_in(directory: &str, entries: &[Value]) -> Vec<Value> {
-    // Lowest precedence: the builtin `init` (the sole entry the old
-    // hardcoded `list_commands` in main.rs served).
-    let mut commands = vec![command_info("init", Some("guided AGENTS.md setup"))];
+    // Lowest precedence: built-in command plugin commands.
+    let mut commands = vec![
+        command_info("init", Some("guided AGENTS.md setup")),
+        command_info("review", Some("review changes [commit|branch|pr], defaults to uncommitted")),
+        command_info("goal", Some("keep working until an objective is met [pause|resume|clear]")),
+        command_info(
+            "automation",
+            Some("create an automation, or list, update, pause, resume and delete this project's automations"),
+        ),
+    ];
     // Then `<directory>/.opencode/{command,commands}/*.md`. `commands/` is
     // scanned before `command/` so the singular directory wins on a
     // duplicate stem, mirroring the lookup order in
@@ -5645,7 +5781,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(
             Value::Array(commands),
-            json!([{"name": "init", "description": "guided AGENTS.md setup"}])
+            json!([
+                {"name": "init", "description": "guided AGENTS.md setup"},
+                {"name": "review", "description": "review changes [commit|branch|pr], defaults to uncommitted"},
+                {"name": "goal", "description": "keep working until an objective is met [pause|resume|clear]"},
+                {"name": "automation", "description": "create an automation, or list, update, pause, resume and delete this project's automations"}
+            ])
         );
     }
 
@@ -5674,7 +5815,7 @@ mod tests {
         let entries = config_documents_in(&project.display().to_string(), &global);
         let commands = discover_commands_in(&project.display().to_string(), &entries);
         let _ = std::fs::remove_dir_all(&base);
-        assert_eq!(commands.len(), 3, "commands: {commands:?}");
+        assert_eq!(commands.len(), 5, "commands: {commands:?}");
         assert_eq!(commands[0], json!({"name": "init", "description": "guided AGENTS.md setup"}));
         let review = command_by_name(&commands, "review").unwrap_or_else(|| panic!("commands: {commands:?}"));
         assert_eq!(review, &json!({"name": "review", "description": "Review code"}));

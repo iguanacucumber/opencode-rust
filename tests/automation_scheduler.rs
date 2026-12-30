@@ -600,7 +600,8 @@ fn rust_automation_api_mirrors_upstream_automation_table() {
             },
         )
         .expect("upstream automation row after create");
-    assert_eq!(row.0, "global");
+    assert_eq!(row.0.len(), 40, "project id is a 40-char sha1: {}", row.0);
+    assert!(row.0.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     assert_eq!(row.1.as_deref(), Some(session_id.as_str()));
     assert_eq!(row.2, server.directory.display().to_string());
     assert_eq!(row.3, "sync");

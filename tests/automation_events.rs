@@ -1434,25 +1434,25 @@ fn staged_revert_keeps_unconsumed_prompt_and_coalesces_manual_run() {
     let server = start_server(&provider_config(&provider, &mock.url, json!({})));
     let session_id = create_session(server.port, json!({}));
 
-    // Seed a message, then stage a revert at it. Synthetic admissions stay
-    // pending and do not wake the reverted session.
+    // Seed a completed shell message, then stage a revert at it. Synthetic
+    // admissions stay pending and do not wake the reverted session.
     let (status, body) = http_request(
         server.port,
         "POST",
-        &format!("/api/session/{session_id}/synthetic"),
-        Some(r#"{"text":"boundary","resume":false}"#),
+        &format!("/api/session/{session_id}/shell"),
+        Some(r#"{"command":"echo boundary"}"#),
     );
-    assert_eq!(status, 200, "seed synthetic body: {body}");
+    assert_eq!(status, 204, "seed shell body: {body}");
     let transcript = messages(server.port, &session_id);
     let boundary_id = transcript["data"]
         .as_array()
         .and_then(|items| {
             items
                 .iter()
-                .find(|message| message["type"] == "synthetic" && message["text"] == "boundary")
+                .find(|message| message["type"] == "shell" && message["command"] == "echo boundary")
         })
         .and_then(|message| message["id"].as_str())
-        .expect("boundary synthetic id")
+        .expect("boundary shell message id")
         .to_owned();
     let (status, body) = http_request(
         server.port,
@@ -1505,16 +1505,20 @@ fn staged_revert_keeps_unconsumed_prompt_and_coalesces_manual_run() {
 
     run_once(1, "fired");
     let message_id = format!("msg_{automation_id}_1");
-    let transcript = messages(server.port, &session_id);
-    let synthetic = transcript["data"]
-        .as_array()
-        .and_then(|items| items.iter().find(|message| message["id"] == message_id))
-        .unwrap_or_else(|| panic!("first prompt synthetic missing: {transcript}"));
-    assert_eq!(synthetic["type"], "synthetic", "handoff type: {synthetic}");
-    assert_eq!(synthetic["description"], "Automation \"poll\"", "handoff description: {synthetic}");
     let (status, inbox) = http_request(server.port, "GET", &format!("/api/session/{session_id}/inbox"), None);
     assert_eq!(status, 200, "inbox body: {inbox}");
-    assert!(inbox.contains(&message_id), "handoff stays pending behind staged revert: {inbox}");
+    let inbox_json: Value = serde_json::from_str(&inbox).expect("inbox json");
+    let item = inbox_json["data"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == message_id))
+        .unwrap_or_else(|| panic!("first prompt synthetic missing from inbox: {inbox}"));
+    assert_eq!(item["type"], "synthetic", "handoff type: {item}");
+    assert_eq!(item["payload"]["description"], "Automation \"poll\"", "handoff description: {item}");
+    let transcript = messages(server.port, &session_id);
+    assert!(
+        !transcript.to_string().contains(&message_id),
+        "pending handoff must not be written to the transcript: {transcript}"
+    );
     assert!(
         provider.bodies().is_empty(),
         "staged revert must not wake the session: {:?}",
@@ -1525,15 +1529,22 @@ fn staged_revert_keeps_unconsumed_prompt_and_coalesces_manual_run() {
     // handoff is still unconsumed; run count stays one and the output is kept.
     run_once(1, "skipped");
     let transcript = messages(server.port, &session_id);
-    let occurrences = transcript.to_string().matches(&format!("\"id\":\"{message_id}\"")).count();
-    assert_eq!(occurrences, 1, "no second prompt admitted: {transcript}");
+    assert!(
+        !transcript.to_string().contains(&message_id),
+        "pending handoff stays out of transcript: {transcript}"
+    );
     assert!(
         !transcript.to_string().contains(&format!("msg_{automation_id}_2")),
         "coalesced run must not mint run 2: {transcript}"
     );
     let (status, inbox) = http_request(server.port, "GET", &format!("/api/session/{session_id}/inbox"), None);
     assert_eq!(status, 200, "inbox after coalesce body: {inbox}");
-    assert!(inbox.contains(&message_id), "unconsumed handoff remains pending: {inbox}");
+    let occurrences = inbox.matches(&format!("\"id\":\"{message_id}\"")).count();
+    assert_eq!(occurrences, 1, "no second prompt admitted: {inbox}");
+    assert!(
+        !inbox.contains(&format!("msg_{automation_id}_2")),
+        "coalesced run must not mint run 2: {inbox}"
+    );
     assert!(
         provider.bodies().is_empty(),
         "coalesced skip must not start a model request: {:?}",

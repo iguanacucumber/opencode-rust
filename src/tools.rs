@@ -33,13 +33,42 @@ const DEFAULT_READ_LIMIT: usize = 2_000;
 /// Upstream `webfetch.MAX_RESPONSE_BYTES` / `MAX_MARKDOWN_BYTES`.
 const MAX_WEBFETCH_BYTES: usize = 5 * 1024 * 1024;
 
+const OFFICIAL_TOOL_DEFS_JSON: &str = include_str!("../assets/official_tools.json");
+
+/// Tool definitions as exposed by stock OpenCode v2.7.0 to an
+/// OpenAI-compatible provider (captured from the upstream server).
+fn official_tool_defs() -> &'static [ToolDef] {
+    static CACHED: std::sync::OnceLock<Vec<ToolDef>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| serde_json::from_str(OFFICIAL_TOOL_DEFS_JSON).expect("assets/official_tools.json must be valid ToolDefs"))
+        .as_slice()
+}
+
 pub fn tool_defs() -> Vec<ToolDef> {
     tool_defs_shared().to_vec()
 }
 
 pub(crate) fn tool_defs_shared() -> &'static [ToolDef] {
     static CACHED: std::sync::OnceLock<Vec<ToolDef>> = std::sync::OnceLock::new();
-    CACHED.get_or_init(build_tool_defs).as_slice()
+    CACHED
+        .get_or_init(|| {
+            let mut defs = build_tool_defs();
+            // Legacy definitions remain for internal dispatch/aliases, while the
+            // provider-facing definitions match upstream v2.7.0 exactly.
+            for official in official_tool_defs() {
+                if let Some(existing) = defs.iter_mut().find(|def| def.name == official.name) {
+                    let mut official = official.clone();
+                    if official.freeform.is_none() {
+                        official.freeform = existing.freeform.clone();
+                    }
+                    *existing = official;
+                } else {
+                    defs.push(official.clone());
+                }
+            }
+            defs
+        })
+        .as_slice()
 }
 
 /// Upstream `HandoffTool` (tool/plugin/handoff.ts): offered only in `/btw`
@@ -85,12 +114,6 @@ fn build_tool_defs() -> Vec<ToolDef> {
             name: "edit".into(),
             description: "Replace exact text in a file. oldString must match exactly once unless replaceAll is true; if there is no exact match, the edit retries ignoring typographic quote/dash/space variants, then trailing whitespace on each line. Existing CRLF or LF line endings are preserved.".into(),
             parameters: serde_json::json!({"type":"object","properties":{"filePath":{"type":"string"},"oldString":{"type":"string"},"newString":{"type":"string"},"replaceAll":{"type":"boolean"}},"required":["filePath","oldString","newString"]}),
-            freeform: None,
-        },
-        ToolDef {
-            name: "bash".into(),
-            description: "Run a shell command".into(),
-            parameters: serde_json::json!({"type":"object","properties":{"command":{"type":"string"},"workdir":{"type":"string"},"cwd":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}),
             freeform: None,
         },
         ToolDef {
@@ -445,6 +468,36 @@ fn i64_arg(args: &Value, key: &str) -> Option<i64> {
 /// (`packages/core/src/tool/plugin/read.ts`, `edit.ts`, `write.ts`).
 fn file_path_arg<'a>(args: &'a Value) -> Option<&'a str> {
     non_empty_str_arg(args, "filePath").or_else(|| non_empty_str_arg(args, "path"))
+}
+
+/// Classify a built-in tool's rendered failure text (the legacy executor
+/// returns errors as strings). Used by the session prompt loop and Code Mode
+/// to settle tool parts as `status: "error"` like upstream ToolFailure.
+pub(crate) fn builtin_tool_failure(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("Error:")
+        || trimmed.starts_with("File not found:")
+        || trimmed.starts_with("Search path does not exist:")
+        || trimmed.starts_with("Search path is not a directory:")
+        || trimmed.starts_with("Limit must be")
+        || trimmed.starts_with("Cannot read binary file:")
+        || trimmed.starts_with("Unable to ")
+        || trimmed.starts_with("Invalid arguments for tool")
+        || trimmed.starts_with("No such file")
+        || trimmed.starts_with("Could not find oldString")
+        || trimmed.starts_with("Found ") && trimmed.contains("matches for oldString")
+        || trimmed.starts_with("Path is a directory, not a file:")
+        || trimmed.starts_with("oldString must not be empty")
+        || trimmed.starts_with("A negative offset only works for files")
+        || trimmed.starts_with("Media exceeds ")
+    {
+        return Some(trimmed.to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("permission denied") || lower.starts_with("file not found") {
+        return Some(trimmed.to_string());
+    }
+    None
 }
 
 /// Display name upstream calls the target `resource`: the path as given
@@ -1239,14 +1292,121 @@ pub(crate) fn apply_non_interactive_env(command: &mut Command) {
     }
 }
 
+struct BashOutcome {
+    output: String,
+    exit: Option<i32>,
+    timed_out: bool,
+    spawn_error: Option<String>,
+}
+
 fn run_bash(cmd: &str, cwd: &Path, timeout_ms: u64) -> String {
-    if cmd.trim().is_empty() {
-        return "Error: command is required".to_string();
+    let outcome = run_bash_outcome(cmd, cwd, timeout_ms);
+    if let Some(error) = outcome.spawn_error {
+        return format!("Error: {error}");
     }
-    let mut command = Command::new("bash");
+    if outcome.timed_out {
+        return format!(
+            "{}(timeout after {timeout_ms}ms, killed)\n(exit -1)",
+            if outcome.output.is_empty() || outcome.output.ends_with('\n') {
+                outcome.output
+            } else {
+                format!("{}\n", outcome.output)
+            }
+        );
+    }
+    format!("{}\n(exit {})", outcome.output, outcome.exit.unwrap_or(-1))
+}
+
+/// Resolve the shell used by the `shell` tool/compat selection: configured
+/// `shell`, then `$SHELL` when compatible, then bash, then `/bin/sh`.
+pub(crate) fn selected_tool_shell(cwd: &Path) -> String {
+    let executable = |file: &str| -> bool {
+        if file.contains('/') {
+            Path::new(file).is_file()
+        } else {
+            crate::pty_ws::find_on_path(file).is_some()
+        }
+    };
+    let compatible = |file: &str| -> bool {
+        let base = Path::new(file)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(file)
+            .to_ascii_lowercase();
+        base != "fish" && base != "nu"
+    };
+    let config_shell = crate::config::load(&cwd.display().to_string())
+        .raw
+        .get("shell")
+        .and_then(Value::as_str)
+        .filter(|shell| !shell.trim().is_empty())
+        .map(str::to_string);
+    if let Some(shell) = config_shell
+        && compatible(&shell)
+        && executable(&shell)
+    {
+        return shell;
+    }
+    if let Ok(shell) = std::env::var("SHELL")
+        && !shell.is_empty()
+        && compatible(&shell)
+        && executable(&shell)
+    {
+        return shell;
+    }
+    if let Some(bash) = crate::pty_ws::find_on_path("bash") {
+        return bash.display().to_string();
+    }
+    "/bin/sh".to_string()
+}
+
+fn shell_args_for(shell: &str, command: &str) -> Vec<String> {
+    let name = Path::new(shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(shell)
+        .to_ascii_lowercase();
+    if name == "cmd" {
+        return vec!["/c".to_string(), command.to_string()];
+    }
+    if name == "powershell" || name == "pwsh" {
+        return vec![
+            "-NoLogo".to_string(),
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            command.to_string(),
+        ];
+    }
+    if name == "zsh" {
+        return vec!["+o".to_string(), "nomatch".to_string(), "-c".to_string(), command.to_string()];
+    }
+    vec!["-c".to_string(), command.to_string()]
+}
+
+fn run_bash_outcome(cmd: &str, cwd: &Path, timeout_ms: u64) -> BashOutcome {
+    if cmd.trim().is_empty() {
+        return BashOutcome {
+            output: String::new(),
+            exit: None,
+            timed_out: false,
+            spawn_error: Some("command is required".to_string()),
+        };
+    }
+    let shell = selected_tool_shell(cwd);
+    let shell_name = Path::new(&shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(shell.as_str())
+        .to_ascii_lowercase();
+    let merged = if matches!(shell_name.as_str(), "cmd" | "powershell" | "pwsh") {
+        cmd.to_string()
+    } else {
+        format!("exec 2>&1\n{cmd}")
+    };
+    let mut command = Command::new(&shell);
     command
-        .arg("-c")
-        .arg(cmd)
+        .args(shell_args_for(&shell, &merged))
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1261,7 +1421,14 @@ fn run_bash(cmd: &str, cwd: &Path, timeout_ms: u64) -> String {
     }
     let mut child = match command.spawn() {
         Ok(c) => c,
-        Err(e) => return format!("Error: {e}"),
+        Err(e) => {
+            return BashOutcome {
+                output: String::new(),
+                exit: None,
+                timed_out: false,
+                spawn_error: Some(e.to_string()),
+            };
+        }
     };
     let stdout_reader = child.stdout.take();
     let stderr_reader = child.stderr.take();
@@ -1303,9 +1470,19 @@ fn run_bash(cmd: &str, cwd: &Path, timeout_ms: u64) -> String {
         Ok(Ok(code)) => {
             join_reader_grace(stdout_thread);
             join_reader_grace(stderr_thread);
-            format_bash_output(&snapshot(&stdout_buf), &snapshot(&stderr_buf), code)
+            BashOutcome {
+                output: combine_stdout_stderr(&snapshot(&stdout_buf), &snapshot(&stderr_buf)),
+                exit: Some(code),
+                timed_out: false,
+                spawn_error: None,
+            }
         }
-        Ok(Err(e)) => format!("Error: {e}"),
+        Ok(Err(e)) => BashOutcome {
+            output: String::new(),
+            exit: None,
+            timed_out: false,
+            spawn_error: Some(e.to_string()),
+        },
         Err(mpsc::RecvTimeoutError::Timeout) => {
             if let Ok(mut guard) = child.lock() {
                 let _ = guard.kill();
@@ -1313,23 +1490,20 @@ fn run_bash(cmd: &str, cwd: &Path, timeout_ms: u64) -> String {
             }
             // Do not join the reader threads: grandchildren may keep the
             // pipes open, and joining could block past the killed child.
-            let mut out = lossy(&snapshot(&stdout_buf));
-            let err = lossy(&snapshot(&stderr_buf));
-            if !err.is_empty() {
-                if !out.is_empty() && !out.ends_with('\n') {
-                    out.push('\n');
-                }
-                out.push_str(&err);
-            }
-            if out.is_empty() {
-                format!("(timeout after {timeout_ms}ms, killed)\n(exit -1)")
-            } else if out.ends_with('\n') {
-                format!("{out}(timeout after {timeout_ms}ms, killed)\n(exit -1)")
-            } else {
-                format!("{out}\n(timeout after {timeout_ms}ms, killed)\n(exit -1)")
+            let out = combine_stdout_stderr(&snapshot(&stdout_buf), &snapshot(&stderr_buf));
+            BashOutcome {
+                output: out,
+                exit: Some(-1),
+                timed_out: true,
+                spawn_error: None,
             }
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => "Error: bash waiter disconnected".to_string(),
+        Err(mpsc::RecvTimeoutError::Disconnected) => BashOutcome {
+            output: String::new(),
+            exit: None,
+            timed_out: false,
+            spawn_error: Some("bash waiter disconnected".to_string()),
+        },
     }
 }
 
@@ -1374,6 +1548,83 @@ pub fn run_shell_capture_with_pid<F: FnOnce(u32)>(command: &str, cwd: &Path, on_
         MAX_OUTPUT_BYTES,
     );
     Ok((output, status.code().unwrap_or(-1)))
+}
+
+/// Spawn a shell command with the session's selected shell, streaming merged
+/// stdout/stderr into memory while reporting the child pid. Returns the raw
+/// combined output (capped at `max_bytes` without a truncation marker), the
+/// exit code, and whether the full output exceeded the cap.
+pub fn run_shell_capture_with_shell<F: FnOnce(u32)>(
+    shell: &str,
+    command: &str,
+    cwd: &Path,
+    max_bytes: usize,
+    on_pid: F,
+) -> Result<(String, i32, bool), String> {
+    let shell_name = Path::new(shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(shell)
+        .to_ascii_lowercase();
+    let merged = if matches!(shell_name.as_str(), "cmd" | "powershell" | "pwsh") {
+        command.to_string()
+    } else {
+        format!("exec 2>&1\n{command}")
+    };
+    let mut cmd = Command::new(shell);
+    cmd.args(shell_args_for(shell, &merged))
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_non_interactive_env(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    on_pid(child.id());
+    let stdout_buf = Arc::new(Mutex::new(Vec::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+    let stdout_thread = spawn_reader(child.stdout.take(), Arc::clone(&stdout_buf));
+    let stderr_thread = spawn_reader(child.stderr.take(), Arc::clone(&stderr_buf));
+    let status = child.wait().map_err(|e| e.to_string())?;
+    join_reader_grace(stdout_thread);
+    join_reader_grace(stderr_thread);
+    let combined = combine_stdout_stderr(&snapshot(&stdout_buf), &snapshot(&stderr_buf));
+    let truncated = combined.len() > max_bytes;
+    let output = cap_bytes_plain(&combined, max_bytes);
+    Ok((output, status.code().unwrap_or(-1), truncated))
+}
+
+/// Upstream `ShellResult.userNotification` for a finished session shell:
+/// the synthetic inbox text plus its metadata.
+pub fn session_shell_notification(shell_id: &str, command: &str, output: &str, truncated: bool, exit: Option<i32>) -> (String, Value) {
+    let no_output = if exit == Some(0) {
+        "(no output, exit code 0)"
+    } else {
+        "(no output)"
+    };
+    let body_output = if output.is_empty() { no_output } else { output };
+    let status = match exit {
+        Some(0) | None => None,
+        Some(code) => Some(format!("Exit code: {code}")),
+    };
+    let body = match status {
+        Some(status) => format!("{body_output}\n\n{status}"),
+        None => body_output.to_string(),
+    };
+    let text = format!(
+        "The following shell command was executed by the user:\n\
+         <background-result kind=\"shell\" id=\"{shell_id}\" state=\"completed\" command=\"{command}\">\n\
+         {body}\n</background-result>"
+    );
+    let mut metadata = serde_json::json!({
+        "source": "shell",
+        "shellID": shell_id,
+        "state": "completed",
+        "truncated": truncated,
+    });
+    if let Some(code) = exit {
+        metadata["exit"] = serde_json::json!(code);
+    }
+    (text, metadata)
 }
 
 /// Synthetic (model-injected) text for a user session-shell command, in the
@@ -1501,18 +1752,46 @@ fn grep_fallback(root: &Path, pat: &str, include: Option<&str>, case_sensitive: 
     out.join("\n")
 }
 
-fn format_grep_output(raw: &str, limit: usize) -> String {
-    let total = raw.lines().filter(|line| !line.trim().is_empty()).count();
-    if total == 0 {
-        return "No matches found".to_string();
+/// Upstream `GrepTool.render` (v2.7): grouped by file, `Found N matches`,
+/// `  Line N: text` entries, and a truncation notice.
+fn format_grep_output(raw: &str, limit: usize) -> (String, usize, bool) {
+    let mut entries: Vec<(&str, &str, &str)> = Vec::new();
+    for line in raw.lines().filter(|line| !line.trim().is_empty()) {
+        let Some((path, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some((number, text)) = rest.split_once(':') else {
+            continue;
+        };
+        entries.push((path, number, text));
     }
-    let mut text = cap_lines(raw, limit);
-    if total > limit {
-        text.push_str(&format!(
-            "\n\n(Results are truncated: showing first {limit} results. Consider using a more specific path or pattern.)"
+    if entries.is_empty() {
+        return ("No matches found".to_string(), 0, false);
+    }
+    let total = entries.len();
+    let cut_entries = total > limit;
+    entries.truncate(limit);
+    let shown = entries.len();
+    let mut lines: Vec<String> = vec![format!("Found {shown} matches")];
+    let mut current = "";
+    for (path, number, text) in &entries {
+        if current != *path {
+            if !current.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(format!("{path}:"));
+            current = path;
+        }
+        lines.push(format!("  Line {number}: {text}"));
+    }
+    let truncated = cut_entries || total > shown;
+    if truncated {
+        lines.push(String::new());
+        lines.push(format!(
+            "(Results are truncated: showing first {shown} results. Consider using a more specific path or pattern.)"
         ));
     }
-    text
+    (lines.join("\n"), shown, truncated)
 }
 
 /// Integer-or-float timeout argument (truncated toward zero), tolerating
@@ -2361,7 +2640,7 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
         "write" | "edit" => match file_path_arg(args) {
             Some(given) => {
                 let resource = file_resource(given);
-                (vec![resource.clone()], vec![resource])
+                (vec![resource], vec!["*".to_string()])
             }
             None => (Vec::new(), Vec::new()),
         },
@@ -2456,8 +2735,47 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
         }
         _ => (Vec::new(), Vec::new()),
     };
+    let metadata = match name {
+        "write" => file_path_arg(args).and_then(|given| {
+            let content = str_arg(args, "content")?;
+            let path = resolve(cwd, given);
+            let resource = resource_name(cwd, &path, given);
+            let before = if path.exists() {
+                std::fs::read_to_string(&path).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let status = if path.exists() { "modified" } else { "added" };
+            Some(serde_json::json!({
+                "files": [file_diff_entry(&resource, &before, content, status)]
+            }))
+        }),
+        "edit" => file_path_arg(args).and_then(|given| {
+            let old = str_arg(args, "oldString")?;
+            let new = str_arg(args, "newString")?;
+            if old.is_empty() || old == new {
+                return None;
+            }
+            let path = resolve(cwd, given);
+            let resource = resource_name(cwd, &path, given);
+            let before = std::fs::read_to_string(&path).ok()?;
+            let after = if bool_arg(args, "replaceAll") || bool_arg(args, "replace_all") {
+                before.replace(old, new)
+            } else {
+                before.replacen(old, new, 1)
+            };
+            if after == before {
+                return None;
+            }
+            Some(serde_json::json!({
+                "files": [file_diff_entry(&resource, &before, &after, "modified")]
+            }))
+        }),
+        _ => None,
+    }
+    .unwrap_or_else(|| serde_json::json!({}));
     ToolPermissionRequest {
-        metadata: serde_json::json!({}),
+        metadata,
         action,
         resources,
         save,
@@ -2648,6 +2966,122 @@ pub fn filter_denied_tool_defs_with<F: Fn(&str, &str) -> Option<String>>(defs: V
 /// `crate::routes_misc::policy_match_effect`.
 pub fn visible_tool_defs(directory: &str) -> Vec<ToolDef> {
     visible_tool_defs_shared(directory).as_ref().clone()
+}
+
+/// Upstream v2.7 direct tools exposed to the model for a step. Tools marked
+/// `codemode: false` stay direct; every other tool is reachable only through
+/// Code Mode (`execute`) and is not sent as a separate tool schema.
+pub(crate) fn provider_tool_defs_shared(directory: &str) -> Arc<Vec<ToolDef>> {
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, (u64, Arc<Vec<ToolDef>>)>>> = std::sync::Mutex::new(None);
+    let signature = crate::config::tools_config_signature(directory);
+    let key = directory.to_string();
+    {
+        let guard = CACHE.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(map) = guard.as_ref()
+            && let Some((cached_sig, defs)) = map.get(&key)
+            && *cached_sig == signature
+        {
+            return Arc::clone(defs);
+        }
+    }
+    let flags = crate::config::resolved_feature_flags(directory);
+    let flag = |key: &str| flags.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let full_codemode = flag("full_codemode");
+    let todo_on = flag("todo");
+    // Upstream `Tool.snapshot`: `defaultCodeMode(tool)` is true unless the
+    // tool sets `codemode: false`. With Code Mode reachable those tools are
+    // hidden from the direct list; read/write/edit/shell/websearch/patch
+    // switch to Code Mode schemas only when `full_codemode` is on.
+    let mut direct: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
+    direct.insert(crate::codemode::TOOL_NAME);
+    direct.insert("question");
+    direct.insert("skill");
+    direct.insert("subagent");
+    if !full_codemode {
+        for name in ["read", "write", "edit", "shell", "websearch", "patch", "glob", "grep"] {
+            direct.insert(name);
+        }
+    } else {
+        direct.insert("cancel");
+    }
+    if todo_on {
+        direct.insert("todowrite");
+    }
+    let visible = visible_tool_defs_shared(directory);
+    let official: std::collections::HashMap<&str, ToolDef> =
+        official_tool_defs().iter().map(|def| (def.name.as_str(), def.clone())).collect();
+    let mut defs: Vec<ToolDef> = visible
+        .iter()
+        .filter(|def| direct.contains(def.name.as_str()))
+        .filter_map(|def| {
+            official
+                .get(def.name.as_str())
+                .map(|official| {
+                    let mut official = official.clone();
+                    if official.freeform.is_none() {
+                        official.freeform = def.freeform.clone();
+                    }
+                    official
+                })
+                .or_else(|| Some(def.clone()))
+        })
+        .collect();
+    if let Some(shell_def) = defs.iter_mut().find(|def| def.name == "shell") {
+        let shell = selected_tool_shell(Path::new(directory));
+        let shell_name = Path::new(&shell)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("sh")
+            .to_ascii_lowercase();
+        let marker = "Commands run on Linux using ";
+        if let Some(start) = shell_def.description.find(marker) {
+            let after = start + marker.len();
+            if let Some(rel_end) = shell_def.description[after..].find('.') {
+                shell_def.description.replace_range(after..after + rel_end, &shell_name);
+            }
+        }
+    }
+    // Upstream `Tool.snapshot`: direct tools are sorted by name, then the
+    // Code Mode `execute` tool is appended last.
+    let execute = defs
+        .iter()
+        .position(|def| def.name == crate::codemode::TOOL_NAME)
+        .map(|index| defs.remove(index));
+    defs.sort_by(|a, b| a.name.cmp(&b.name));
+    if let Some(execute) = execute {
+        defs.push(execute);
+    }
+    // Machine/automation/MCP/codemode-only tools remain available to Code Mode
+    // through `tool_defs_shared`, not as direct schemas.
+    let defs = Arc::new(defs);
+    let mut guard = CACHE.lock().unwrap_or_else(|err| err.into_inner());
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    if map.len() >= 32 {
+        map.clear();
+    }
+    map.insert(key, (signature, Arc::clone(&defs)));
+    defs
+}
+
+/// Upstream `tool/model-policy.ts`: GPT-5+ edits with `patch` and hides
+/// `edit`/`write`; every other model edits with `edit`/`write` and hides
+/// `patch`.
+pub(crate) fn apply_model_tool_policy(defs: &mut Vec<ToolDef>, model_id: &str, model_model_id: &str, full_codemode: bool) {
+    let id = model_id.to_ascii_lowercase();
+    let model_id_lower = model_model_id.to_ascii_lowercase();
+    let uses_patch = (id.contains("gpt-") || model_id_lower.contains("gpt-"))
+        && !id.contains("oss")
+        && !model_id_lower.contains("oss")
+        && !id.contains("gpt-4")
+        && !model_id_lower.contains("gpt-4");
+    if uses_patch {
+        defs.retain(|def| def.name != "edit" && def.name != "write");
+    } else {
+        defs.retain(|def| def.name != "patch");
+    }
+    if full_codemode {
+        defs.retain(|def| def.name != "glob" && def.name != "grep");
+    }
 }
 
 pub(crate) fn visible_tool_defs_shared(directory: &str) -> Arc<Vec<ToolDef>> {
@@ -3571,10 +4005,136 @@ pub fn execute_with_content_codemode(name: &str, args: &Value, cwd: &Path) -> (S
     execute_non_shell_with_content(name, args, cwd)
 }
 
+/// Metadata inferred from a tool's rendered text when the executor did not
+/// build structured metadata itself (read truncation, glob/grep counts).
+fn inferred_tool_metadata(name: &str, text: &str) -> Option<Value> {
+    match name {
+        "read" => {
+            let truncated = text.contains("[Output truncated.") || text.contains("only its first 2,000 characters are shown below");
+            Some(serde_json::json!({"truncated": truncated}))
+        }
+        "glob" => {
+            if text == "No files found" {
+                return Some(serde_json::json!({"count": 0, "truncated": false}));
+            }
+            let truncated = text.contains("(Results are truncated:");
+            let count = text
+                .lines()
+                .take_while(|line| !line.starts_with("(Results are truncated:") && !line.is_empty())
+                .count();
+            Some(serde_json::json!({"count": count, "truncated": truncated}))
+        }
+        "grep" => {
+            if text == "No matches found" {
+                return Some(serde_json::json!({"matches": 0, "truncated": false}));
+            }
+            let truncated = text.contains("(Results are truncated:");
+            let matches = text.lines().filter(|line| line.starts_with("  Line ")).count();
+            Some(serde_json::json!({"matches": matches, "truncated": truncated}))
+        }
+        _ => None,
+    }
+}
+
+/// Upstream `FileDiff.Info` for one file mutation (`tool/plugin/file-diff.ts`).
+fn file_diff_entry(file: &str, before: &str, after: &str, status: &str) -> Value {
+    let header = format!("Index: {file}\n{}\n--- {file}\n+++ {file}\n", "=".repeat(67));
+    if before == "" || after == "" {
+        let added = before == "";
+        let text = if added { after } else { before };
+        if text.is_empty() {
+            return serde_json::json!({
+                "file": file,
+                "patch": header,
+                "status": status,
+                "additions": 0,
+                "deletions": 0,
+            });
+        }
+        let sign = if added { '+' } else { '-' };
+        let ended = text.ends_with('\n');
+        let body = if ended { &text[..text.len() - 1] } else { text };
+        let count = 1 + body.matches('\n').count();
+        let range = if added {
+            format!("@@ -0,0 +1,{count} @@")
+        } else {
+            format!("@@ -1,{count} +0,0 @@")
+        };
+        let body_with_sign = body.replace('\n', &format!("\n{sign}"));
+        let patch = format!(
+            "{header}{range}\n{sign}{body_with_sign}\n{}",
+            if ended { "" } else { "\\ No newline at end of file\n" }
+        );
+        return serde_json::json!({
+            "file": file,
+            "patch": patch,
+            "status": status,
+            "additions": if added { count } else { 0 },
+            "deletions": if added { 0 } else { count },
+        });
+    }
+    fn split_lines(text: &str) -> Vec<&str> {
+        let mut lines: Vec<&str> = text.split('\n').collect();
+        if text.ends_with('\n') && lines.last() == Some(&"") {
+            lines.pop();
+        }
+        lines
+    }
+    let old_lines = split_lines(before);
+    let new_lines = split_lines(after);
+    let shared = old_lines.len().min(new_lines.len());
+    let mut prefix = 0usize;
+    while prefix < shared && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < shared - prefix && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    // jsdiff's structuredPatch default context is 4 lines.
+    const CONTEXT: usize = 4;
+    let ctx_before = prefix.min(CONTEXT);
+    let ctx_after = suffix.min(CONTEXT);
+    let old_count = ctx_before + old_mid.len() + ctx_after;
+    let new_count = ctx_before + new_mid.len() + ctx_after;
+    let old_start = if old_count == 0 { prefix } else { prefix - ctx_before + 1 };
+    let new_start = if new_count == 0 { prefix } else { prefix - ctx_before + 1 };
+    let mut body: Vec<String> = Vec::new();
+    for line in &old_lines[prefix - ctx_before..prefix] {
+        body.push(format!(" {line}"));
+    }
+    for line in old_mid {
+        body.push(format!("-{line}"));
+    }
+    for line in new_mid {
+        body.push(format!("+{line}"));
+    }
+    for line in &old_lines[old_lines.len() - suffix..old_lines.len() - suffix + ctx_after] {
+        body.push(format!(" {line}"));
+    }
+    let patch = format!(
+        "{header}@@ -{old_start},{old_count} +{new_start},{new_count} @@\n{}\n",
+        body.join("\n")
+    );
+    serde_json::json!({
+        "file": file,
+        "patch": patch,
+        "status": status,
+        "additions": new_mid.len(),
+        "deletions": old_mid.len(),
+    })
+}
+
 fn execute_non_shell_with_content(name: &str, args: &Value, cwd: &Path) -> (String, Option<Value>, Option<Vec<Value>>) {
     let mut content: Option<Vec<Value>> = None;
-    let text = execute_text(name, args, cwd, &mut content);
-    let (text, metadata) = crate::tool_output::apply_to_metadata(text, &cwd.display().to_string(), None);
+    let mut metadata: Option<Value> = None;
+    let text = execute_text(name, args, cwd, &mut content, &mut metadata);
+    if metadata.is_none() {
+        metadata = inferred_tool_metadata(name, &text);
+    }
+    let (text, metadata) = crate::tool_output::apply_to_metadata(text, &cwd.display().to_string(), metadata);
     if let Some(parts) = content.as_mut() {
         if let Some(first_text) = parts
             .iter_mut()
@@ -3598,11 +4158,11 @@ fn execute_shell_with_content(args: &Value, cwd: &Path, codemode: bool) -> (Stri
     let timeout_ms = timeout_number_arg(args, "timeout")
         .filter(|ms| *ms > 0)
         .unwrap_or(DEFAULT_BASH_TIMEOUT_MS);
-    let raw = run_bash(&cmd, &effective_cwd, timeout_ms);
-    let (body, suffix) = match raw.rfind('\n') {
-        Some(pos) if raw[pos + 1..].starts_with("(exit ") && raw.ends_with(')') => (&raw[..pos], &raw[pos..]),
-        _ => (raw.as_str(), ""),
-    };
+    let outcome = run_bash_outcome(&cmd, &effective_cwd, timeout_ms);
+    if let Some(error) = outcome.spawn_error {
+        return (format!("Error: {error}"), None, None);
+    }
+    let body = outcome.output.as_str();
     let truncated = if codemode {
         let configured = crate::tool_output::limits_for(&cwd.display().to_string()).max_bytes;
         let max_bytes = configured.max(CODEMODE_MAX_BYTES).min(SHELL_MAX_RESULT_BYTES);
@@ -3610,11 +4170,28 @@ fn execute_shell_with_content(args: &Value, cwd: &Path, codemode: bool) -> (Stri
     } else {
         crate::tool_output::truncate(body, &cwd.display().to_string())
     };
-    let metadata = truncated.metadata();
-    (format!("{}{}", truncated.text, suffix), Some(metadata), None)
+    let mut metadata = truncated.metadata();
+    if let Some(obj) = metadata.as_object_mut() {
+        obj.insert("status".to_string(), serde_json::json!("completed"));
+        obj.insert("exit".to_string(), serde_json::json!(outcome.exit.unwrap_or(-1)));
+    }
+    let text = if outcome.timed_out {
+        format!(
+            "{}{}(timeout after {timeout_ms}ms, killed)",
+            truncated.text,
+            if truncated.text.is_empty() || truncated.text.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            }
+        )
+    } else {
+        truncated.text
+    };
+    (text, Some(metadata), None)
 }
 
-fn execute_text(name: &str, args: &Value, cwd: &Path, content: &mut Option<Vec<Value>>) -> String {
+fn execute_text(name: &str, args: &Value, cwd: &Path, content: &mut Option<Vec<Value>>, metadata: &mut Option<Value>) -> String {
     match name {
         "read" => {
             let Some(file_path) = file_path_arg(args) else {
@@ -3855,6 +4432,11 @@ fn execute_text(name: &str, args: &Value, cwd: &Path, content: &mut Option<Vec<V
                 }
             }
             let existed = path.exists();
+            let before_text = if existed {
+                std::fs::read_to_string(&path).unwrap_or_default()
+            } else {
+                String::new()
+            };
             // Keep exactly one UTF-8 BOM when overwriting a BOM file or
             // when the content itself carries one
             // (`file-mutation.ts:160-175` `writeTextPreservingBom`;
@@ -3876,8 +4458,12 @@ fn execute_text(name: &str, args: &Value, cwd: &Path, content: &mut Option<Vec<V
             if existed {
                 let _ = snapshot_before_write_in(cwd, &path);
             }
-            match std::fs::write(&path, final_content) {
+            match std::fs::write(&path, &final_content) {
                 Ok(_) => {
+                    let status = if existed { "modified" } else { "added" };
+                    *metadata = Some(serde_json::json!({
+                        "files": [file_diff_entry(&resource, &before_text, &final_content, status)]
+                    }));
                     if existed {
                         format!("Wrote file successfully: {resource}")
                     } else {
@@ -3985,11 +4571,16 @@ fn execute_text(name: &str, args: &Value, cwd: &Path, content: &mut Option<Vec<V
                     let final_content = if bom { format!("\u{FEFF}{replaced}") } else { replaced };
                     // Best-effort snapshot before modifying the existing file.
                     let _ = snapshot_before_write_in(cwd, &path);
-                    match std::fs::write(&path, final_content) {
-                        Ok(_) => format!(
-                            "Edited {resource} ({replacements_count} replacement{})",
-                            if replacements_count == 1 { "" } else { "s" }
-                        ),
+                    match std::fs::write(&path, &final_content) {
+                        Ok(_) => {
+                            *metadata = Some(serde_json::json!({
+                                "files": [file_diff_entry(&resource, source_full, &final_content, "modified")]
+                            }));
+                            format!(
+                                "Edited {resource} ({replacements_count} replacement{})",
+                                if replacements_count == 1 { "" } else { "s" }
+                            )
+                        }
                         Err(_) => format!("Unable to edit {file_path}"),
                     }
                 }
@@ -4104,6 +4695,7 @@ fn execute_text(name: &str, args: &Value, cwd: &Path, content: &mut Option<Vec<V
             let mut rg = Command::new("rg");
             rg.args([
                 "--line-number",
+                "--with-filename",
                 "--max-count",
                 &limit.to_string(),
                 "--glob",
@@ -4132,13 +4724,18 @@ fn execute_text(name: &str, args: &Value, cwd: &Path, content: &mut Option<Vec<V
                         if !err.trim().is_empty() && !o.status.success() {
                             return format!("Error: {}", err.trim());
                         }
+                        *metadata = Some(serde_json::json!({"matches": 0, "truncated": false}));
                         return "No matches found".to_string();
                     }
-                    format_grep_output(&raw, limit.min(MAX_GREP_LINES))
+                    let (text, shown, truncated) = format_grep_output(&raw, limit.min(MAX_GREP_LINES));
+                    *metadata = Some(serde_json::json!({"matches": shown, "truncated": truncated}));
+                    text
                 }
                 Err(_) => {
                     let raw = grep_fallback(&root, pat, include, case_sensitive, limit.min(MAX_GREP_LINES));
-                    format_grep_output(&raw, limit.min(MAX_GREP_LINES))
+                    let (text, shown, truncated) = format_grep_output(&raw, limit.min(MAX_GREP_LINES));
+                    *metadata = Some(serde_json::json!({"matches": shown, "truncated": truncated}));
+                    text
                 }
             }
         }
@@ -4245,10 +4842,13 @@ fn is_snapshot_file_name(value: &str) -> bool {
     value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-/// Directory holding content-addressed snapshots for work rooted at
-/// `cwd`: `cwd/.opencode/snapshots`, one file per snapshot named by hash.
+/// Directory holding content-addressed tool write/edit snapshots for work
+/// rooted at `cwd`. Kept outside the worktree under the global data root so
+/// tool writes never pollute the user's repository or diff.
 pub fn snapshot_store_dir(cwd: &Path) -> PathBuf {
-    cwd.join(".opencode").join("snapshots")
+    let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let key = crate::storage::sha256_hex(canonical.to_string_lossy().as_bytes());
+    crate::session::global_data_root().join("tool-snapshots").join(&key[..24])
 }
 
 /// Lexically absolutize `path` (against the process working directory)
@@ -4591,15 +5191,12 @@ mod tests {
                 save: vec!["*".into()]
             }
         );
-        assert_eq!(
-            req("write", json!({"path": "src/b.txt", "content": "x"})),
-            ToolPermissionRequest {
-                metadata: serde_json::json!({}),
-                action: "edit".into(),
-                resources: vec!["src/b.txt".into()],
-                save: vec!["src/b.txt".into()]
-            }
-        );
+        let write_req = req("write", json!({"path": "src/b.txt", "content": "x"}));
+        assert_eq!(write_req.action, "edit");
+        assert_eq!(write_req.resources, vec!["src/b.txt".to_string()]);
+        assert_eq!(write_req.save, vec!["*".to_string()]);
+        assert_eq!(write_req.metadata["files"][0]["file"], json!("src/b.txt"));
+        assert_eq!(write_req.metadata["files"][0]["status"], json!("added"));
         assert_eq!(req("edit", json!({"filePath": "c.txt"})).action, "edit");
         assert_eq!(
             req(
@@ -4915,7 +5512,7 @@ mod tests {
             _ => None,
         };
         let visible = names(filter_denied_tool_defs_with(tool_defs(), deny_shell));
-        assert!(!visible.contains(&"bash".to_string()), "{visible:?}");
+        assert!(!visible.contains(&"shell".to_string()), "{visible:?}");
         assert_eq!(visible.len(), all.len() - 1, "{visible:?}");
         for name in &visible {
             assert!(all.contains(name), "{name}");
@@ -4945,7 +5542,7 @@ mod tests {
         };
         assert_eq!(
             names(filter_denied_tool_defs_with(tool_defs(), allow_shell)),
-            vec!["bash".to_string()]
+            vec!["shell".to_string()]
         );
     }
 
@@ -4965,7 +5562,7 @@ mod tests {
         // Whole-action deny hides bash only; glob matching is upstream's.
         write_config(r#"{"action":"tool.use","resource":"shell:*","effect":"deny"}"#);
         let visible = names(visible_tool_defs(&dir.display().to_string()));
-        assert!(!visible.contains(&"bash".to_string()), "{visible:?}");
+        assert!(!visible.contains(&"shell".to_string()), "{visible:?}");
         assert_eq!(visible.len(), all.len() - 1, "{visible:?}");
 
         // Resource-specific deny does not hide the tool (execution blocks it).
@@ -4982,7 +5579,7 @@ mod tests {
 
         // A later allow-specific rule overrides the wildcard deny for bash.
         write_config(r#"{"action":"tool.use","resource":"*","effect":"deny"},{"action":"tool.use","resource":"shell:*","effect":"allow"}"#);
-        assert_eq!(names(visible_tool_defs(&dir.display().to_string())), vec!["bash".to_string()]);
+        assert_eq!(names(visible_tool_defs(&dir.display().to_string())), vec!["shell".to_string()]);
         cleanup(&dir);
     }
 
@@ -5573,7 +6170,7 @@ mod tests {
         let dir = temp_root("bash-echo");
         let out = execute("bash", &json!({"command": "echo hello"}), &dir);
         assert!(out.contains("hello"), "{out}");
-        assert!(out.contains("(exit 0)"), "{out}");
+        assert!(!out.contains("(exit 0)"), "{out}");
         // Upstream shell plugin exports AGENT/OPENCODE and defaults AI_AGENT.
         let env = execute(
             "bash",
@@ -5610,7 +6207,6 @@ mod tests {
         let other = std::fs::canonicalize(dir.join("other")).expect("canonical other");
         let via_workdir = execute("bash", &json!({"command": "pwd -L", "workdir": "sub"}), &dir);
         assert!(via_workdir.contains(&sub.display().to_string()), "{via_workdir}");
-        assert!(via_workdir.contains("(exit 0)"), "{via_workdir}");
 
         // `cwd` is accepted as an alias when `workdir` is absent (upstream
         // tool-input-repair renames cwd -> workdir only in that case).
@@ -5633,7 +6229,6 @@ mod tests {
         // Upstream tool name "shell" is accepted as an alias for "bash".
         let aliased = execute("shell", &json!({"command": "echo aliased"}), &dir);
         assert!(aliased.contains("aliased"), "{aliased}");
-        assert!(aliased.contains("(exit 0)"), "{aliased}");
         cleanup(&dir);
     }
 
@@ -5666,7 +6261,6 @@ mod tests {
         // a quick command still just completes.
         let out = execute("bash", &json!({"command": "echo done", "timeout": 0}), &dir);
         assert!(out.contains("done"), "{out}");
-        assert!(out.contains("(exit 0)"), "{out}");
 
         // Milliseconds: 250ms kills a 5s sleep well before it would finish.
         let start = std::time::Instant::now();
@@ -6028,15 +6622,16 @@ mod tests {
         let def = defs.iter().find(|d| d.name == "websearch").expect("websearch tool def");
         assert_eq!(def.parameters["required"], json!(["query"]));
         assert_eq!(def.parameters["properties"]["query"]["type"], json!("string"));
-        assert_eq!(def.parameters["properties"]["count"]["type"], json!("integer"));
-        assert_eq!(def.parameters["properties"]["count"]["default"], json!(5));
+        assert!(def.parameters["properties"].get("count").is_none());
         cleanup(&dir);
     }
 
     #[test]
-    fn snapshot_store_dir_is_cwd_dot_opencode_snapshots() {
+    fn snapshot_store_dir_lives_outside_the_worktree() {
         let dir = temp_root("snapshot-dir");
-        assert_eq!(snapshot_store_dir(&dir), dir.join(".opencode").join("snapshots"));
+        let store = snapshot_store_dir(&dir);
+        assert!(!store.starts_with(&dir), "store must not pollute worktree: {}", store.display());
+        assert!(store.starts_with(crate::session::global_data_root().join("tool-snapshots")));
         // No store yet: listing is empty, not an error.
         assert_eq!(list_snapshots(&dir), Vec::<(String, PathBuf)>::new());
         cleanup(&dir);
@@ -6616,7 +7211,7 @@ mod machine_tool_tests {
         for name in &machine_names {
             assert!(!visible_off.contains(name), "flag off must hide {name}: {visible_off:?}");
         }
-        assert!(visible_off.contains(&"bash".to_string()), "{visible_off:?}");
+        assert!(visible_off.contains(&"shell".to_string()), "{visible_off:?}");
 
         let on = test_dir("flag-on");
         std::fs::write(on.join("opencode.json"), r#"{"experimental":{"machines":true}}"#).expect("write on config");

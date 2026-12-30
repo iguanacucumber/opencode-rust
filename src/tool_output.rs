@@ -417,7 +417,8 @@ pub fn apply_to_metadata(text: String, directory: &str, existing: Option<Value>)
         Some(Value::Object(map)) => map,
         _ => serde_json::Map::new(),
     };
-    metadata.insert("truncated".to_string(), json!(result.truncated));
+    let prior_truncated = metadata.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+    metadata.insert("truncated".to_string(), json!(result.truncated || prior_truncated));
     if let Some(path) = result.output_path {
         metadata.insert("outputPath".to_string(), json!(path.display().to_string()));
     }

@@ -137,16 +137,6 @@ fn admit_automation_pause_notice(s: &crate::AppState, session_id: &str, automati
     let description = format!("Automation \"{name}\" paused");
     let metadata = json!({"automation": {"id": automation_id, "name": name}});
     let message_id = crate::types::gen_id("msg");
-    if let Err(error) = s.engine.add_synthetic_full(
-        Some(&message_id),
-        session_id,
-        text.clone(),
-        Some(&description),
-        Some(metadata.clone()),
-    ) {
-        tracing::warn!(automation_id, session_id, %error, "automation pause notice failed");
-        return;
-    }
     let payload = json!({"text": text, "description": description, "metadata": metadata});
     if let Err(error) = s
         .engine
@@ -1499,17 +1489,6 @@ fn admit_automation_handoff(
         if session_id != target_id || kind != "synthetic" {
             return Err(format!("synthetic message conflict: {message_id}"));
         }
-    }
-    if existing_message.is_none() {
-        s.engine
-            .add_synthetic_full(
-                Some(message_id),
-                target_id,
-                text.to_owned(),
-                Some(description),
-                Some(metadata.clone()),
-            )
-            .map_err(|error| error.to_string())?;
     }
     if existing_inbox.is_none() {
         s.engine

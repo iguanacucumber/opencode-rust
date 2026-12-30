@@ -342,8 +342,9 @@ fn config_shells_shape() {
     let (status, body) = http_get(server.port, "/api/config/shell");
     assert_eq!(status, 200, "GET /api/config/shell body: {body}");
     assert!(body.starts_with('['), "config shells bare array: {body}");
-    assert_contains(&body, "\"id\":\"bash\"", "config_shells_shape");
+    assert_contains(&body, "\"name\":\"bash\"", "config_shells_shape");
     assert_contains(&body, "\"path\":\"/bin/bash\"", "config_shells_shape");
+    assert!(!body.contains("\"id\":"), "config shells must not carry an id: {body}");
 }
 
 // Upstream fs.test.ts browsing/find, confined to the server directory.

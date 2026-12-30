@@ -676,37 +676,29 @@ fn event_sse_durable_envelope_per_aggregate_seq_and_version() {
         "session.created durable envelope seq 1 version 1",
     );
 
-    // Synthetic route emits two durable events on the same aggregate:
-    // session.synthetic (seq 2) then session.inbox.enqueued (seq 3).
+    // Synthetic admission is inbox-only: one durable event on the same
+    // aggregate, session.inbox.enqueued (seq 2). No session.synthetic event
+    // is emitted until the synthetic message is actually delivered.
     let resp = post_json(
         port,
         &format!("/api/session/{session_id}/synthetic"),
         "{\"text\":\"durable event\",\"resume\":false}",
     );
     assert_eq!(resp.status, 200, "synthetic body: {}", resp.body);
-    let mut saw_synthetic = false;
     let mut saw_enqueued = false;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while (!saw_synthetic || !saw_enqueued) && Instant::now() < deadline {
+    while !saw_enqueued && Instant::now() < deadline {
         let frame = conn.read_frame(Duration::from_secs(5));
-        if frame.contains("\"type\":\"session.synthetic\"") && frame.contains(&session_id) {
-            assert_contains(
-                &frame,
-                &format!("\"durable\":{{\"aggregateID\":\"{session_id}\",\"seq\":2,\"version\":1}}"),
-                "session.synthetic durable seq 2",
-            );
-            saw_synthetic = true;
-        }
         if frame.contains("\"type\":\"session.inbox.enqueued\"") && frame.contains(&session_id) {
             assert_contains(
                 &frame,
-                &format!("\"durable\":{{\"aggregateID\":\"{session_id}\",\"seq\":3,\"version\":1}}"),
-                "session.inbox.enqueued durable seq 3",
+                &format!("\"durable\":{{\"aggregateID\":\"{session_id}\",\"seq\":2,\"version\":1}}"),
+                "session.inbox.enqueued durable seq 2",
             );
             saw_enqueued = true;
         }
     }
-    assert!(saw_synthetic && saw_enqueued, "both durable follow-up events observed");
+    assert!(saw_enqueued, "durable inbox.enqueued event observed");
 
     // A second aggregate starts its own sequence at 1.
     let second_id = create_session(port);
@@ -724,7 +716,7 @@ fn event_sse_durable_envelope_per_aggregate_seq_and_version() {
     let log_resp = http_request(port, "GET", &format!("/api/experimental/session/{session_id}/log"), None);
     assert_eq!(log_resp.status, 200, "log body: {}", log_resp.body);
     let log = log_resp.body;
-    for (seq, ty) in [(1, "session.created"), (2, "session.synthetic"), (3, "session.inbox.enqueued")] {
+    for (seq, ty) in [(1, "session.created"), (2, "session.inbox.enqueued")] {
         assert_contains(&log, &format!("event: {ty}\n"), "log event type");
         assert_contains(
             &log,
@@ -735,19 +727,15 @@ fn event_sse_durable_envelope_per_aggregate_seq_and_version() {
     assert_contains(&log, "event: log.synced\n", "log synced marker");
     assert_contains(
         &log,
-        &format!("\"aggregateID\":\"{session_id}\",\"seq\":3,\"type\":\"log.synced\"}}"),
+        &format!("\"aggregateID\":\"{session_id}\",\"seq\":2,\"type\":\"log.synced\"}}"),
         "log.synced seq",
     );
 
-    let filtered_resp = http_request(port, "GET", &format!("/api/experimental/session/{session_id}/log?after=2"), None);
+    let filtered_resp = http_request(port, "GET", &format!("/api/experimental/session/{session_id}/log?after=1"), None);
     assert_eq!(filtered_resp.status, 200, "filtered log body: {}", filtered_resp.body);
     let filtered = filtered_resp.body;
-    assert!(!filtered.contains("event: session.created\n"), "after=2 excludes seq 1: {filtered}");
-    assert!(
-        !filtered.contains("event: session.synthetic\n"),
-        "after=2 excludes seq 2: {filtered}"
-    );
-    assert_contains(&filtered, "event: session.inbox.enqueued\n", "after=2 keeps seq 3");
+    assert!(!filtered.contains("event: session.created\n"), "after=1 excludes seq 1: {filtered}");
+    assert_contains(&filtered, "event: session.inbox.enqueued\n", "after=1 keeps seq 2");
 }
 
 /// Upstream `event-feed.test.ts`: one publish reaches every subscriber.
@@ -3796,6 +3784,7 @@ fn voice_models_exact_catalog_shape() {
     let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
     assert_eq!(resp.status, 200, "voice models body: {}", resp.body);
     let expected = [
+        ("gpt-live-1.2", "GPT-Live 1.2", "openai-live", "openai", "webrtc"),
         ("gpt-live-1.1", "GPT-Live 1.1", "openai-live", "openai", "webrtc"),
         ("gpt-realtime-2.1", "GPT-Realtime-2.1", "openai-realtime", "openai", "webrtc"),
         (
@@ -3807,8 +3796,8 @@ fn voice_models_exact_catalog_shape() {
         ),
         ("gpt-realtime-1.5", "GPT-Realtime-1.5", "openai-realtime", "openai", "webrtc"),
         ("grok-voice-3.0", "Grok Voice 3.0", "xai-realtime", "xai", "websocket"),
+        ("gemini-live-1", "Gemini Live 1", "gemini-live", "google", "websocket"),
         ("gemini-4-live", "Gemini 4 Live", "gemini-live", "google", "websocket"),
-        ("gemini-3.8-live", "Gemini 3.8 Live", "gemini-live", "google", "websocket"),
         (
             "gemini-3.8-live-extended-thinking",
             "Gemini 3.8 Live Extended Thinking",
@@ -3816,9 +3805,17 @@ fn voice_models_exact_catalog_shape() {
             "google",
             "websocket",
         ),
+        ("gemini-3.8-live", "Gemini 3.8 Live", "gemini-live", "google", "websocket"),
         (
             "gemini-3.1-flash-live-preview",
             "Gemini 3.1 Flash Live Preview",
+            "gemini-live",
+            "google",
+            "websocket",
+        ),
+        (
+            "gemini-2.5-flash-native-audio-preview-12-2025",
+            "Gemini 2.5 Flash Native Audio Preview 12-2025",
             "gemini-live",
             "google",
             "websocket",
@@ -3870,6 +3867,11 @@ fn voice_models_availability_from_credentials() {
     let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
     assert_eq!(resp.status, 200, "openai-env models body: {}", resp.body);
     assert!(
+        voice_entry_available(&resp.body, "gpt-live-1.2"),
+        "openai env: gpt-live-1.2 available: {}",
+        resp.body
+    );
+    assert!(
         voice_entry_available(&resp.body, "gpt-live-1.1"),
         "openai env: gpt-live-1.1 available: {}",
         resp.body
@@ -3898,7 +3900,7 @@ fn voice_models_availability_from_credentials() {
         resp.body
     );
     assert_eq!(voice_entry_provider(&resp.body, "gpt-live-1.1"), "openai");
-    assert_contains(&resp.body, "\"default\":\"gpt-live-1.1\"", "openai env default");
+    assert_contains(&resp.body, "\"default\":\"gpt-live-1.2\"", "openai env default");
 
     // xAI env key: only grok available, and it becomes the default.
     let server = start_server_with_env(&[("XAI_API_KEY", "test-xai-key")]);
@@ -3922,6 +3924,7 @@ fn voice_models_availability_from_credentials() {
     let resp = http_request(server.port, "GET", "/api/experimental/voice/models", None);
     assert_eq!(resp.status, 200, "google-env models body: {}", resp.body);
     for model in [
+        "gemini-live-1",
         "gemini-4-live",
         "gemini-3.8-live",
         "gemini-3.8-live-extended-thinking",
@@ -3938,7 +3941,7 @@ fn voice_models_availability_from_credentials() {
         "google env: gpt-live-1.1 unavailable: {}",
         resp.body
     );
-    assert_contains(&resp.body, "\"default\":\"gemini-4-live\"", "google env default");
+    assert_contains(&resp.body, "\"default\":\"gemini-live-1\"", "google env default");
 
     // Hosted OpenCode connection only: openai-live falls back to
     // provider opencode and lists both hosted GPT-Live voices newest

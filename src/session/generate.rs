@@ -783,7 +783,13 @@ pub(crate) async fn generate(
         .await;
     }
     let plugin_tool_infos = crate::plugin_host::plugin_tools_async(&session_dir).await;
-    let mut tool_defs = tools::visible_tool_defs(&session_dir);
+    let mut tool_defs = tools::provider_tool_defs_shared(&session_dir).as_ref().clone();
+    tools::apply_model_tool_policy(
+        &mut tool_defs,
+        &model.id,
+        &model.model_id,
+        crate::config::feature_flag_enabled(&session_dir, "full_codemode"),
+    );
     for info in &plugin_tool_infos {
         let probe = tools::ToolPermissionRequest {
             metadata: serde_json::json!({}),
@@ -822,12 +828,8 @@ pub(crate) async fn generate(
     }
     append_available_subagents(&session_dir, Some(&info), &agent, &mut tool_defs);
 
-    let agent_system = crate::config::discover_agents(&session_dir)
-        .into_iter()
-        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(agent.as_str()))
-        .and_then(|entry| entry.get("system").and_then(Value::as_str).map(str::to_owned))
-        .filter(|system| !system.is_empty());
-    let mut system = agent_system.unwrap_or_else(|| system_prompt(&session_dir));
+    let tool_names: Vec<String> = tool_defs.iter().map(|def| def.name.clone()).collect();
+    let mut system = crate::session::build_step_system_prompt(&session_dir, &agent, Some(&info), &model.name, &pid, &mid, &tool_names);
     let updated = apply_generate_hook(
         &session_dir,
         session_id,

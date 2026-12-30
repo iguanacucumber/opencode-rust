@@ -1,4 +1,8 @@
 #![forbid(unsafe_code)]
+/// Stock OpenCode version this port targets for `/api/info` and diagnostics.
+pub(crate) const UPSTREAM_VERSION: &str = "2.7.0";
+
+mod builtin_plugins;
 mod catalog;
 mod cli_client;
 mod codemode;
@@ -38,6 +42,7 @@ mod session_asset;
 mod shell_parse;
 mod shell_scan;
 mod simd;
+mod skills_builtin;
 mod snapshot;
 mod space;
 mod storage;
@@ -414,7 +419,7 @@ async fn info(State(s): State<AppState>) -> impl IntoResponse {
         crate::types::env_var_compat("OPENCODE_RUST_VERSION")
             .ok()
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+            .unwrap_or_else(|| UPSTREAM_VERSION.to_string())
     });
     let mut resp = Json(json!({
         "version": version,
@@ -504,13 +509,10 @@ async fn location(
     if let Some(g) = loc_gate(&dir) {
         return g;
     }
-    // Resolve the directory through the same project identity rules used
-    // for session creation/moves (scratch UUID folders get `scratch-<uuid>`,
-    // the server directory keeps "global", other directories key by project).
-    let project_id = crate::session::project_id_for_directory(&dir, &s.directory);
+    let (project_id, project_directory, canonical) = crate::session::project_identity_for_directory(&dir);
     Json(json!({
         "directory": dir,
-        "project": {"id":project_id,"directory":dir,"canonical":dir}
+        "project": {"id": project_id, "directory": project_directory, "canonical": canonical}
     }))
     .into_response()
 }
@@ -873,18 +875,6 @@ async fn list_commands(
         return g;
     }
     let mut commands = config::discover_commands(&dir);
-    let goal_command = json!({
-        "name": "goal",
-        "description": "keep working until an objective is met [pause|resume|clear]",
-    });
-    if let Some(existing) = commands
-        .iter_mut()
-        .find(|entry| entry.get("name").and_then(|v| v.as_str()) == Some("goal"))
-    {
-        *existing = goal_command;
-    } else {
-        commands.push(goal_command);
-    }
     let plugin_commands = crate::plugin_host::plugin_command_list_async(&dir).await;
     for command in plugin_commands {
         let Some(name) = command.get("name").and_then(|v| v.as_str()) else {
@@ -927,6 +917,13 @@ async fn list_skills(
 }
 
 async fn skill_file_route(State(s): State<AppState>, Path((skill_id, rel)): Path<(String, String)>) -> impl IntoResponse {
+    if let Some(bytes) = skills_builtin::builtin_skill_file(&skill_id, &rel) {
+        return axum::response::Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/markdown; charset=utf-8")
+            .body(axum::body::Body::from(bytes.to_vec()))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
     let known = config::discover_skills(&s.directory)
         .iter()
         .any(|sk| sk.get("id").and_then(|v| v.as_str()) == Some(skill_id.as_str()));
@@ -1003,14 +1000,6 @@ async fn create_session(State(s): State<AppState>, body: Option<Json<Value>>) ->
             .into_response()
     };
     if let Some(object) = b.as_object() {
-        if let Some(unknown) = object.keys().find(|key| {
-            !matches!(
-                key.as_str(),
-                "id" | "parentID" | "title" | "agent" | "model" | "location" | "metadata" | "permissions"
-            )
-        }) {
-            return payload_error(&format!("unknown field: {unknown}"));
-        }
         for key in ["id", "parentID", "title", "agent"] {
             match object.get(key) {
                 None | Some(Value::Null) => {}
@@ -1026,9 +1015,6 @@ async fn create_session(State(s): State<AppState>, body: Option<Json<Value>>) ->
         match object.get("model") {
             None | Some(Value::Null) => {}
             Some(Value::Object(model)) => {
-                if let Some(unknown) = model.keys().find(|key| !matches!(key.as_str(), "id" | "providerID" | "variant")) {
-                    return payload_error(&format!("unknown field in model: {unknown}"));
-                }
                 if !model.get("id").is_some_and(|value| value.is_string())
                     || !model.get("providerID").is_some_and(|value| value.is_string())
                 {
@@ -1043,9 +1029,6 @@ async fn create_session(State(s): State<AppState>, body: Option<Json<Value>>) ->
         match object.get("location") {
             None | Some(Value::Null) => {}
             Some(Value::Object(location)) => {
-                if let Some(unknown) = location.keys().find(|key| !matches!(key.as_str(), "directory" | "workspaceID")) {
-                    return payload_error(&format!("unknown field in location: {unknown}"));
-                }
                 if let Some(directory) = location.get("directory")
                     && !directory.as_str().is_some_and(|value| !value.trim().is_empty())
                 {
@@ -1424,14 +1407,24 @@ async fn session_shell(State(s): State<AppState>, Path(id): Path<String>, Json(b
         )
             .into_response();
     };
+    let explicit_message_id = match body.get("id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if value.starts_with("msg_") => Some(value.clone()),
+        Some(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(crate::types::err_body(
+                    "InvalidRequestError",
+                    "id must be a message id",
+                    vec![("kind", json!("Payload"))],
+                )),
+            )
+                .into_response();
+        }
+    };
     if let Some(resp) = crate::profile_service_unavailable(&s, "shell") {
         return resp;
     }
-    // Upstream has no wire/env equivalent for a host without an execution
-    // plane (Effect `EnvironmentHost.unavailableLayer` +
-    // `unavailableSpawnerLayer` replaced at composition root in
-    // session-shell.test.ts); the Rust server always executes locally, so
-    // the no-host case is opt-in via env for black-box parity tests.
     if crate::types::env_var_compat("OPENCODE_RUST_NO_EXECUTION_PLANE").is_ok_and(|v| v == "1") {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1450,6 +1443,21 @@ async fn session_shell(State(s): State<AppState>, Path(id): Path<String>, Json(b
         .unwrap_or(&s.directory)
         .to_string();
     let shell_id = crate::types::gen_id("sh");
+    let shell_bin = tools::selected_tool_shell(std::path::Path::new(&cwd_s));
+    let (file_path, _capture_file) = match crate::routes_misc::shell_capture_file(&cwd_s, &shell_id) {
+        Ok(pair) => pair,
+        Err(message) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(crate::types::err_body(
+                    "ServiceUnavailableError",
+                    &message,
+                    vec![("service", json!("shell"))],
+                )),
+            )
+                .into_response();
+        }
+    };
     let pid_slot = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let cancel_pid = pid_slot.clone();
     let job = s.jobs.start(crate::job::JobStart {
@@ -1460,7 +1468,7 @@ async fn session_shell(State(s): State<AppState>, Path(id): Path<String>, Json(b
             shell_id: shell_id.clone(),
             command: command.clone(),
         },
-        background: false,
+        background: true,
         cancel: Some(Box::new(move || {
             let pid = cancel_pid.load(std::sync::atomic::Ordering::SeqCst);
             if pid > 0 {
@@ -1469,44 +1477,110 @@ async fn session_shell(State(s): State<AppState>, Path(id): Path<String>, Json(b
         })),
     });
     crate::job::publish_updated(&s.bus, &job);
-    let (cmd2, cwd2, spawn_pid) = (command.clone(), std::path::PathBuf::from(cwd_s), pid_slot.clone());
-    let spawn_jobs = s.jobs.clone();
-    let spawn_shell_id = shell_id.clone();
+    let (cmd2, cwd2, shell2, pid_slot2) = (
+        command.clone(),
+        std::path::PathBuf::from(cwd_s.clone()),
+        shell_bin.clone(),
+        pid_slot.clone(),
+    );
+    let (pid_tx, pid_rx) = tokio::sync::oneshot::channel::<u32>();
     let joined = tokio::task::spawn_blocking(move || {
-        tools::run_shell_capture_with_pid(&cmd2, &cwd2, move |pid| {
-            spawn_pid.store(pid, std::sync::atomic::Ordering::SeqCst);
-            if spawn_jobs
-                .get(&spawn_shell_id)
-                .is_some_and(|job| job.status == crate::job::JobStatus::Cancelled)
-            {
-                crate::job::terminate_pid(pid);
-            }
+        tools::run_shell_capture_with_shell(&shell2, &cmd2, &cwd2, 1024 * 1024, move |pid| {
+            pid_slot2.store(pid, std::sync::atomic::Ordering::SeqCst);
+            let _ = pid_tx.send(pid);
         })
-    })
-    .await;
-    match joined {
-        Ok(Ok((output, code))) => {
+    });
+    let pid = tokio::time::timeout(std::time::Duration::from_secs(5), pid_rx)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(0);
+    let started_at = crate::types::now_ms();
+    let shell_metadata = json!({"sessionID": id, "background": true});
+    let mut entry = json!({
+        "id": shell_id.clone(),
+        "status": "running",
+        "command": command.clone(),
+        "cwd": cwd_s,
+        "shell": shell_bin,
+        "file": file_path,
+        "metadata": shell_metadata.clone(),
+        "time": {"started": started_at},
+        "_output": "",
+    });
+    if pid > 0 {
+        entry["pid"] = json!(pid);
+    }
+    let started_info = crate::routes_misc::shell_info(&entry);
+    crate::routes_misc::shell_register(entry);
+    crate::routes_misc::shell_emit(&s, "shell.created", json!({"info": started_info.clone()}), Some(&id));
+    let event_id = explicit_message_id
+        .as_deref()
+        .and_then(|value| value.strip_prefix("msg_"))
+        .map(|rest| format!("evt_{rest}"));
+    let started_event =
+        s.engine
+            .emit_session_event_with_id(&id, "session.shell.started", json!({"shell": started_info}), event_id.as_deref());
+    let message_id = started_event
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|value| value.strip_prefix("evt_"))
+        .map(|rest| format!("msg_{rest}"))
+        .unwrap_or_else(|| crate::types::gen_id("msg"));
+    let message_created = started_event
+        .get("created")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(crate::types::now_ms);
+    let _ = s.engine.add_shell_message(
+        &message_id,
+        &id,
+        &shell_id,
+        &command,
+        Some(json!({"background": true})),
+        message_created,
+    );
+    let output_result = joined.await;
+    match output_result {
+        Ok(Ok((output, code, truncated))) => {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new().write(true).truncate(true).open(&file_path) {
+                let _ = file.write_all(output.as_bytes());
+            }
+            let finished_info = crate::routes_misc::shell_mark_finished(&shell_id, "exited", Some(code), &output)
+                .unwrap_or_else(|| json!({"id": shell_id, "status": "exited", "exit": code}));
+            let exited_event = json!({"id": shell_id, "status": "exited", "exit": code});
+            crate::routes_misc::shell_emit(&s, "shell.exited", exited_event, Some(&id));
+            let output_preview = json!({
+                "output": output,
+                "cursor": output.len(),
+                "size": output.len(),
+                "truncated": truncated,
+            });
+            let ended_event = s.engine.emit_session_event(
+                &id,
+                "session.shell.ended",
+                json!({"shell": finished_info, "output": output_preview.clone()}),
+            );
+            let completed = ended_event
+                .get("created")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(crate::types::now_ms);
+            let _ = s
+                .engine
+                .finish_shell_message(&id, &message_id, "exited", Some(code), output_preview, completed);
+            let (text, metadata) = tools::session_shell_notification(&shell_id, &command, &output, truncated, Some(code));
+            let _ = s.engine.enqueue_with_id_checked_wake(
+                &id,
+                &crate::types::gen_id("msg"),
+                "synthetic",
+                json!({"text": text, "metadata": metadata}),
+                "steer",
+                false,
+            );
             if let Some(done) = s.jobs.finish(&shell_id, crate::job::JobStatus::Completed) {
                 crate::job::publish_updated(&s.bus, &done);
             }
-            let text = tools::session_shell_virtual_text(&command, &output, code);
-            // Mirror session_synthetic's mapping for the same callee:
-            // permanent storage failure (r43) -> 500 db_error_body
-            // defect shape, any other error (session vanished) ->
-            // 404. Never silently 204.
-            match s.engine.add_synthetic(&id, text) {
-                Ok(_) => StatusCode::NO_CONTENT.into_response(),
-                Err(e) if crate::storage::is_permanent_storage_error(&e) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(crate::types::db_error_body(&format!("{e:#}"))),
-                )
-                    .into_response(),
-                Err(_) => (
-                    StatusCode::NOT_FOUND,
-                    Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id)),
-                )
-                    .into_response(),
-            }
+            StatusCode::NO_CONTENT.into_response()
         }
         Ok(Err(e)) => {
             if let Some(done) = s.jobs.finish(&shell_id, crate::job::JobStatus::Error) {
@@ -1637,73 +1711,46 @@ async fn session_synthetic(State(s): State<AppState>, Path(id): Path<String>, Js
     }
     let description = body.get("description").and_then(Value::as_str);
     let metadata = body.get("metadata").filter(|value| value.is_object()).cloned();
-    match s
-        .engine
-        .add_synthetic_full(explicit_id, &id, text.to_string(), description, metadata.clone())
-    {
-        Ok(msg) => {
-            let item_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let created = msg.pointer("/time/created").cloned().unwrap_or(json!(crate::types::now_ms()));
-            let mut inbox_payload = json!({"text": text});
-            if let Some(description) = description {
-                inbox_payload["description"] = json!(description);
-            }
-            if let Some(metadata) = metadata {
-                inbox_payload["metadata"] = metadata;
-            }
-            // deliver through inbox machinery so list/patch/cancel see it,
-            // reusing the durable message id so the wake path does not insert
-            // a duplicate synthetic message.
-            let item = match s
-                .engine
-                .enqueue_with_id_checked_wake(&id, &item_id, "synthetic", inbox_payload.clone(), delivery, wake)
-            {
-                Ok(item) => item,
-                Err(crate::session::SessionError::Storage(m)) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response();
-                }
-                Err(_) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(crate::types::db_error_body("failed to enqueue synthetic item")),
-                    )
-                        .into_response();
-                }
-            };
-            let reverted = s
-                .engine
-                .find_info_public(&id)
-                .and_then(|info| info.get("revert").cloned())
-                .is_some_and(|revert| !revert.is_null());
-            if wake && !reverted {
-                let engine = s.engine.clone();
-                let jobs = s.jobs.clone();
-                let bus = s.bus.clone();
-                let sid = id.clone();
-                tokio::spawn(async move {
-                    let result = engine.run_prompt_wake_supervised(&sid).await;
-                    crate::job::finish_subagent(&engine, &jobs, &bus, &sid, result.is_ok());
-                });
-            }
-            Json(json!({"data": {
-                "id": item.id.clone(),
-                "sessionID": id,
-                "time": {"created": created},
-                "type": "synthetic",
-                "payload": inbox_payload,
-                "delivery": item.delivery,
-            }}))
-            .into_response()
-        }
-        Err(e) if crate::storage::is_permanent_storage_error(&e) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response()
-        }
-        Err(_) => (
-            StatusCode::NOT_FOUND,
-            Json(crate::types::not_found("SessionNotFoundError", "sessionID", &id)),
-        )
-            .into_response(),
+    let item_id = explicit_id.map(str::to_string).unwrap_or_else(|| crate::types::gen_id("msg"));
+    let mut inbox_payload = json!({"text": text});
+    if let Some(description) = description {
+        inbox_payload["description"] = json!(description);
     }
+    if let Some(metadata) = metadata {
+        inbox_payload["metadata"] = metadata;
+    }
+    let item = match s
+        .engine
+        .enqueue_with_id_checked_wake(&id, &item_id, "synthetic", inbox_payload, delivery, wake)
+    {
+        Ok(item) => item,
+        Err(crate::session::SessionError::Storage(m)) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(crate::types::db_error_body("failed to enqueue synthetic item")),
+            )
+                .into_response();
+        }
+    };
+    let reverted = s
+        .engine
+        .find_info_public(&id)
+        .and_then(|info| info.get("revert").cloned())
+        .is_some_and(|revert| !revert.is_null());
+    if wake && !reverted {
+        let engine = s.engine.clone();
+        let jobs = s.jobs.clone();
+        let bus = s.bus.clone();
+        let sid = id.clone();
+        tokio::spawn(async move {
+            let result = engine.run_prompt_wake_supervised(&sid).await;
+            crate::job::finish_subagent(&engine, &jobs, &bus, &sid, result.is_ok());
+        });
+    }
+    Json(json!({"data": item.to_wire()})).into_response()
 }
 
 async fn session_inbox_list(State(s): State<AppState>, Path(id): Path<String>, headers: axum::http::HeaderMap) -> impl IntoResponse {
@@ -2538,7 +2585,7 @@ async fn session_fork(State(s): State<AppState>, Path(id): Path<String>, body: O
             // Compatibility: older Rust tests asserted the top-level legacy
             // parentID on fork responses. Session.Info keeps v2.6.6 shape
             // (no parentID; provenance in `fork`).
-            Json(json!({"data": crate::types::session_info_wire(&info), "parentID": id})).into_response()
+            Json(json!({"data": crate::types::session_info_wire(&info)})).into_response()
         }
         Err(session::SessionError::MessageNotFound(mid)) => message_not_found_response(&id, &mid),
         Err(session::SessionError::ForkEmpty(sid)) => (

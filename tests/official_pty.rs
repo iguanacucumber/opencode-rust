@@ -455,7 +455,7 @@ fn vcs_shape_on_non_git_tempdir() {
 
     let (status, body) = http_get(server.port, "/api/vcs");
     assert_eq!(status, 200, "GET /api/vcs body: {body}");
-    assert_contains(&body, "\"provider\":null", "vcs_info provider null on non-git");
+    assert_contains(&body, "\"branch\":{}", "vcs_info empty branch map on non-git");
     assert_contains(&body, "\"location\"", "vcs_info location wrapper");
     assert_contains(&body, &format!("\"directory\":\"{dir}\""), "vcs_info directory");
 
@@ -600,15 +600,24 @@ fn worktree_list_shape() {
     let server = start_server();
 
     let (status, body) = http_get(server.port, "/api/worktree");
+    assert_eq!(status, 400, "GET /api/worktree missing projectID body: {body}");
+    assert_contains(&body, "\"kind\":\"Query\"", "worktree list missing projectID kind");
+
+    let (status, body) = http_post(server.port, "/api/worktree/refresh", "{}");
+    assert_eq!(status, 400, "POST /api/worktree/refresh missing projectID body: {body}");
+    assert_contains(&body, "\"kind\":\"Payload\"", "worktree refresh missing projectID kind");
+
+    let (status, created) = http_post(server.port, "/api/session", "{}");
+    assert_eq!(status, 200, "session create body: {created}");
+    let project_id = extract_field(&created, "projectID");
+
+    let (status, body) = http_get(server.port, &format!("/api/worktree?projectID={project_id}"));
     assert_eq!(status, 200, "GET /api/worktree body: {body}");
     assert_eq!(body.trim(), "[]", "worktree list bare array shape");
 
-    let (status, body) = http_post(server.port, "/api/worktree/refresh", "{}");
+    let refresh_body = format!("{{\"projectID\":\"{project_id}\"}}");
+    let (status, body) = http_post(server.port, "/api/worktree/refresh", &refresh_body);
     assert_eq!(status, 204, "POST /api/worktree/refresh body: {body}");
-
-    let (status, body) = http_get(server.port, "/api/worktree");
-    assert_eq!(status, 200, "GET /api/worktree after refresh body: {body}");
-    assert_eq!(body.trim(), "[]", "worktree list bare array after refresh");
 }
 
 // --- /api/pty CRUD (pty-transport.test.ts, fetch.test.ts) ---
@@ -1504,7 +1513,7 @@ fn shell_routes_shapes() {
 
     let (status, body) = http_get(server.port, "/api/config/shell");
     assert_eq!(status, 200, "GET /api/config/shell body: {body}");
-    assert_contains(&body, "\"id\":\"bash\"", "config shell bash entry");
+    assert_contains(&body, "\"name\":\"bash\"", "config shell bash entry");
     assert_contains(&body, "\"path\":\"/bin/bash\"", "config shell bash path");
 
     let (status, body) = http_get(server.port, "/api/shell");

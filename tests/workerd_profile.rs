@@ -351,7 +351,7 @@ fn workerd_profile_vcs_and_worktree_degrade_shapes() {
 
     let (status, body) = request("GET", "/api/vcs?location[directory]=/", None, auth);
     assert_eq!(status, 200, "profile vcs info degraded body: {body}");
-    assert!(body.contains("\"provider\":null"), "profile vcs info provider null: {body}");
+    assert!(body.contains("\"branch\":{}"), "profile vcs info empty branch map: {body}");
 
     for path in [
         "/api/vcs/status?location[directory]=/",

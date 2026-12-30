@@ -3186,6 +3186,17 @@ fn openai_chat_body_with_messages(
     body.insert("messages".into(), messages_value);
     body.insert("stream".into(), Value::Bool(true));
     body.insert("stream_options".into(), json!({"include_usage": true}));
+    if !body.contains_key("max_completion_tokens") && !body.contains_key("max_tokens") {
+        let output = model
+            .limit
+            .as_ref()
+            .and_then(|limit| limit.get("output"))
+            .and_then(Value::as_u64)
+            .filter(|output| *output > 0)
+            .unwrap_or(32_000)
+            .min(256_000);
+        body.insert("max_completion_tokens".into(), json!(output));
+    }
     if tools.is_empty() {
         body.remove("tools");
     } else {
@@ -6792,7 +6803,8 @@ mod tests {
                 "function": {
                     "name": "get_weather",
                     "description": "Get the weather",
-                    "parameters": {"type": "object"}
+                    "parameters": {"type": "object"},
+                    "strict": false
                 }
             }])
         );

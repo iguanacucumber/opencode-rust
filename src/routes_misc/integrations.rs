@@ -231,6 +231,12 @@ pub(crate) async fn integration_get(
     }
 }
 
+/// GET on the wellknown route is not a method for this endpoint; upstream
+/// answers an empty 404 (matching an unknown route) instead of 405.
+pub(crate) async fn integration_wellknown_get() -> impl IntoResponse {
+    (StatusCode::NOT_FOUND, "").into_response()
+}
+
 pub(crate) async fn integration_wellknown(State(s): State<crate::AppState>, body: axum::body::Bytes) -> impl IntoResponse {
     let parsed = body_json(&body);
     let url = parsed.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
@@ -1509,6 +1515,47 @@ pub(crate) fn shell_enforce_retention_locked(guard: &mut Vec<Value>) -> Vec<Shel
         .collect()
 }
 
+/// Register a session-owned shell record in the process-local shell table.
+pub(crate) fn shell_register(entry: Value) {
+    let mut guard = lock_shell_runs();
+    guard.push(entry);
+    let evicted = shell_enforce_retention_locked(&mut guard);
+    drop(guard);
+    for item in evicted {
+        if let Some(file) = &item.file {
+            shell_remove_capture_file(file);
+        }
+    }
+}
+
+/// Mark a registered shell finished and return its updated wire `Info`.
+pub(crate) fn shell_mark_finished(id: &str, status: &str, exit: Option<i32>, output: &str) -> Option<Value> {
+    let mut guard = lock_shell_runs();
+    let pos = guard.iter().position(|e| e.get("id").and_then(Value::as_str) == Some(id))?;
+    let started = guard[pos]
+        .pointer("/time/started")
+        .cloned()
+        .unwrap_or_else(|| json!(crate::types::now_ms()));
+    if let Some(obj) = guard[pos].as_object_mut() {
+        obj.insert("_output".to_string(), Value::String(output.to_string()));
+        obj.insert("status".to_string(), json!(status));
+        if let Some(code) = exit {
+            obj.insert("exit".to_string(), json!(code));
+        }
+        obj.insert(
+            "time".to_string(),
+            json!({
+                "started": started,
+                "completed": crate::types::now_ms(),
+            }),
+        );
+        obj.insert("_exited_order".to_string(), json!(shell_next_exit_order()));
+    }
+    let info = shell_info(&guard[pos]);
+    let _evicted = shell_enforce_retention_locked(&mut guard);
+    Some(info)
+}
+
 pub(crate) fn shell_info(entry: &Value) -> Value {
     let mut out = entry.clone();
     if let Some(obj) = out.as_object_mut() {
@@ -2737,7 +2784,25 @@ async fn worktree_plugin_ensure(s: &crate::AppState, pid: &str, stored: &[Value]
 }
 
 pub(crate) fn worktree_not_found(pid: &str) -> axum::response::Response {
-    err_status(StatusCode::NOT_FOUND, worktree_error_body(&format!("Project not found: {pid}")))
+    err_status(
+        StatusCode::NOT_FOUND,
+        crate::types::err_body(
+            "ProjectNotFoundError",
+            &format!("Project not found: {pid}"),
+            vec![("projectID", json!(pid))],
+        ),
+    )
+}
+
+fn missing_project_id_query() -> axum::response::Response {
+    err_status(
+        StatusCode::BAD_REQUEST,
+        crate::types::err_body(
+            "InvalidRequestError",
+            "Missing key\n  at [\"projectID\"]",
+            vec![("kind", json!("Query"))],
+        ),
+    )
 }
 
 pub(crate) async fn worktree_list(
@@ -2748,15 +2813,8 @@ pub(crate) async fn worktree_list(
         return Json(Value::Array(vec![])).into_response();
     }
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
-    let Some(pid) = crate::query_one(&pairs, "projectID") else {
-        if crate::query_one(&pairs, "location[directory]").is_some() {
-            return err_status(
-                StatusCode::BAD_REQUEST,
-                crate::types::err_body("InvalidRequestError", "projectID is required", vec![("field", json!("projectID"))]),
-            )
-            .into_response();
-        }
-        return Json(Value::Array(vec![])).into_response();
+    let Some(pid) = crate::query_one(&pairs, "projectID").filter(|value| !value.is_empty()) else {
+        return missing_project_id_query();
     };
     if !worktree_project_known(&s, &pid) {
         return worktree_not_found(&pid);
@@ -3200,8 +3258,20 @@ pub(crate) async fn worktree_refresh(State(s): State<crate::AppState>, body: axu
         return resp;
     }
     let parsed = body_json(&body);
-    let Some(pid) = parsed.get("projectID").and_then(|v| v.as_str()).map(|x| x.to_string()) else {
-        return StatusCode::NO_CONTENT.into_response();
+    let Some(pid) = parsed
+        .get("projectID")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .map(|x| x.to_string())
+    else {
+        return err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                "Missing key\n  at [\"projectID\"]",
+                vec![("kind", json!("Payload"))],
+            ),
+        );
     };
     // Prune-only-missing + discover-from-every-root (upstream refresh):
     // roots are the stored unowned (strategy-less) checkouts that still
@@ -3318,31 +3388,48 @@ pub(crate) fn lock_projects() -> MutexGuard<'static, Vec<Value>> {
 }
 
 pub(crate) fn seed_projects(s: &crate::AppState, guard: &mut Vec<Value>) {
-    if guard.is_empty() {
-        let now = crate::types::now_ms();
-        guard.push(json!({"id": "global", "canonical": s.directory, "time": {"created": now, "updated": now}, "sandboxes": []}));
+    let now = crate::types::now_ms();
+    let mut directories = vec![s.directory.clone()];
+    let global = crate::config::resolved_global_config_dir().display().to_string();
+    if global != s.directory {
+        directories.push(global);
+    }
+    for directory in directories {
+        let (id, _, canonical) = crate::session::project_identity_for_directory(&directory);
+        if id.starts_with("scratch-") {
+            continue;
+        }
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|project| project.get("id").and_then(Value::as_str) == Some(id.as_str()))
+        {
+            if existing.get("canonical").and_then(Value::as_str) != Some(canonical.as_str()) {
+                existing["canonical"] = json!(canonical);
+            }
+            if existing.pointer("/time/active").is_none()
+                && let Some(time) = existing.get_mut("time").and_then(Value::as_object_mut)
+            {
+                time.insert("active".to_string(), json!(now));
+            }
+            continue;
+        }
+        guard.push(json!({
+            "id": id,
+            "canonical": canonical,
+            "time": {"created": now, "updated": now, "active": now},
+            "sandboxes": []
+        }));
     }
 }
 
 /// Resolve and persist a directory's project row (upstream `Project.resolve`,
-/// called by session create/move). Returns the project id, skipping both the
-/// implicit `global` row and projectless scratch projects (upstream
-/// `visibleProject` excludes `scratch-%`).
+/// called by session create/move). Returns the project id.
 pub(crate) fn register_project_directory(server_directory: &str, directory: &str) -> String {
-    let id = crate::session::project_id_for_directory(directory, server_directory);
-    if id == "global" || id.starts_with("scratch-") {
+    let _ = server_directory;
+    let (id, _, canonical) = crate::session::project_identity_for_directory(directory);
+    if id.starts_with("scratch-") {
         return id;
     }
-    let canonical = std::fs::canonicalize(directory)
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|_| {
-            let path = std::path::Path::new(directory);
-            if path.is_absolute() {
-                directory.to_string()
-            } else {
-                std::env::current_dir().unwrap_or_default().join(path).display().to_string()
-            }
-        });
     let now = crate::types::now_ms();
     let mut guard = lock_projects();
     if let Some(existing) = guard
@@ -3351,12 +3438,16 @@ pub(crate) fn register_project_directory(server_directory: &str, directory: &str
     {
         if let Some(time) = existing.get_mut("time").and_then(Value::as_object_mut) {
             time.insert("updated".to_string(), json!(now));
+            time.insert("active".to_string(), json!(now));
+        }
+        if existing.get("canonical").and_then(Value::as_str) != Some(canonical.as_str()) {
+            existing["canonical"] = json!(canonical);
         }
     } else {
         guard.push(json!({
             "id": id,
             "canonical": canonical,
-            "time": {"created": now, "updated": now},
+            "time": {"created": now, "updated": now, "active": now},
             "sandboxes": []
         }));
     }
@@ -3484,12 +3575,31 @@ pub(crate) async fn vcs_info(
 ) -> impl IntoResponse {
     let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
     let dir = crate::request_dir(&s, &pairs, &headers);
-    if s.workerd.is_some() {
-        // Workerd profile degrade (W9): no VCS provider.
-        return Json(located(&dir, json!({"provider": Value::Null}))).into_response();
+    if let Some(root) = git_toplevel(&dir) {
+        let git_branch = |args: &[&str]| -> Option<String> {
+            let out = std::process::Command::new("git").args(["-C", &root]).args(args).output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (!value.is_empty() && value != "HEAD").then_some(value)
+        };
+        let current = git_branch(&["symbolic-ref", "--short", "-q", "HEAD"]).or_else(|| git_branch(&["rev-parse", "--abbrev-ref", "HEAD"]));
+        let default = git_branch(&["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"])
+            .map(|value| value.strip_prefix("origin/").unwrap_or(&value).to_string());
+        let mut branch = serde_json::Map::new();
+        if let Some(current) = current {
+            branch.insert("current".to_string(), json!(current));
+        }
+        if let Some(default) = default {
+            branch.insert("default".to_string(), json!(default));
+        }
+        let mut data = serde_json::Map::new();
+        data.insert("provider".to_string(), json!("git"));
+        data.insert("branch".to_string(), Value::Object(branch));
+        return Json(located(&dir, Value::Object(data))).into_response();
     }
-    let provider = if find_git_root(&dir).is_some() { json!("git") } else { Value::Null };
-    Json(located(&dir, json!({"provider": provider}))).into_response()
+    Json(located(&dir, json!({"branch": {}}))).into_response()
 }
 
 pub(crate) async fn vcs_init(

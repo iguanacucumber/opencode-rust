@@ -493,6 +493,45 @@ pub struct Registry {
     pub models: std::sync::RwLock<Vec<ModelInfo>>,
 }
 
+/// Normalize an AI SDK package specifier (with optional `aisdk:` prefix) to
+/// OpenCode's native provider package (`aisdk-native.ts` PACKAGES).
+pub(crate) fn normalize_package_name(package: &str) -> String {
+    let spec = package.strip_prefix("aisdk:").unwrap_or(package);
+    match spec {
+        "@ai-sdk/amazon-bedrock" => "@opencode/ai/providers/amazon-bedrock",
+        "@ai-sdk/alibaba" => "@opencode/ai/providers/alibaba/chat",
+        "@ai-sdk/anthropic" => "@opencode/ai/providers/anthropic",
+        "@ai-sdk/azure" => "@opencode/ai/providers/azure/responses",
+        "@ai-sdk/cerebras" => "@opencode/ai/providers/cerebras",
+        "@ai-sdk/cohere" => "@opencode/ai/providers/cohere",
+        "@ai-sdk/deepinfra" => "@opencode/ai/providers/deepinfra",
+        "@ai-sdk/google" => "@opencode/ai/providers/google",
+        "@ai-sdk/google-vertex" => "@opencode/ai/providers/google-vertex",
+        "@ai-sdk/google-vertex/anthropic" => "@opencode/ai/providers/google-vertex/messages",
+        "@ai-sdk/groq" => "@opencode/ai/providers/groq",
+        "@ai-sdk/mistral" => "@opencode/ai/providers/mistral",
+        "@ai-sdk/openai" => "@opencode/ai/providers/openai",
+        "@ai-sdk/openai-compatible" => "@opencode/ai/providers/openai-compatible",
+        "@ai-sdk/togetherai" => "@opencode/ai/providers/togetherai",
+        "@ai-sdk/xai" => "@opencode/ai/providers/xai",
+        "@ai-sdk/gateway" => "@opencode/ai/providers/vercel-ai-gateway",
+        "@openrouter/ai-sdk-provider" => "@opencode/ai/providers/openrouter",
+        "ai-gateway-provider" => "@opencode/ai/providers/cloudflare-ai-gateway",
+        "venice-ai-sdk-provider" => "@opencode/ai/providers/venice",
+        other => other,
+    }
+    .to_string()
+}
+
+pub(crate) fn add_provider_identity(provider_id: &str, package: &str, settings: &mut Value) {
+    if package == "@opencode/ai/providers/openai-compatible"
+        && let Some(object) = settings.as_object_mut()
+        && !object.contains_key("provider")
+    {
+        object.insert("provider".to_string(), serde_json::json!(provider_id));
+    }
+}
+
 pub fn provider_infos() -> Vec<ProviderInfo> {
     vec![
         ProviderInfo {
@@ -555,6 +594,46 @@ pub fn config_provider_infos(cfg: &Value) -> Vec<ProviderInfo> {
                         .map(|base_url| serde_json::json!({"baseURL": base_url}))
                 })
                 .unwrap_or_else(|| serde_json::json!({}));
+            let package = provider
+                .get("package")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(normalize_package_name);
+            if let Some(package) = package.as_deref() {
+                let mut settings = settings;
+                add_provider_identity(id, package, &mut settings);
+                let info = ProviderInfo {
+                    id: id.clone(),
+                    integration_id: provider
+                        .get("integrationID")
+                        .or_else(|| provider.get("integrationId"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_owned()),
+                    name: provider
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(|| id.clone(), |s| s.to_owned()),
+                    activation: Some(
+                        provider
+                            .get("activation")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("enabled")
+                            .to_owned(),
+                    ),
+                    package: Some(package.to_owned()),
+                    settings,
+                    headers,
+                };
+                if let Some(existing) = infos.iter_mut().find(|existing: &&mut ProviderInfo| existing.id == info.id) {
+                    *existing = info;
+                } else {
+                    infos.push(info);
+                }
+                continue;
+            }
             let info = ProviderInfo {
                 id: id.clone(),
                 integration_id: provider
@@ -568,16 +647,15 @@ pub fn config_provider_infos(cfg: &Value) -> Vec<ProviderInfo> {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map_or_else(|| id.clone(), |s| s.to_owned()),
-                activation: provider
-                    .get("activation")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_owned()),
-                package: provider
-                    .get("package")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_owned()),
+                activation: Some(
+                    provider
+                        .get("activation")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("enabled")
+                        .to_owned(),
+                ),
+                package: None,
                 settings,
                 headers,
             };
@@ -2529,7 +2607,7 @@ mod tests {
         assert_eq!(infos[0].id, "custom");
         assert_eq!(infos[0].name, "Configured Custom Provider");
         assert_eq!(infos[0].package.as_deref(), Some("@opencode/ai/providers/openai-compatible"));
-        assert_eq!(infos[0].settings, json!({"apiKey": "secret"}));
+        assert_eq!(infos[0].settings, json!({"apiKey": "secret", "provider": "custom"}));
 
         let bare = config_provider_infos(&json!({"providers": {"bare": {}}}));
         assert_eq!(bare.len(), 1);
