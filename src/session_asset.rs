@@ -1166,7 +1166,8 @@ fn message_drafts(message: &Value, directory: &str, home: Option<&str>) -> Vec<D
         }
         Some(resolve_path(flavor, directory, name))
     };
-    let content = message.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
+    let empty_content = Vec::new();
+    let content = message.get("content").and_then(Value::as_array).unwrap_or(&empty_content);
     let mut out: Vec<Draft> = Vec::new();
     for (at, part) in content.iter().enumerate() {
         if part.get("type").and_then(Value::as_str) != Some("tool") {
@@ -1185,7 +1186,8 @@ fn message_drafts(message: &Value, directory: &str, home: Option<&str>) -> Vec<D
         let part_name = part.get("name").and_then(Value::as_str).unwrap_or("");
         let part_id = part.get("id").and_then(Value::as_str).unwrap_or("");
         let source = if is_generator_name(part_name) { "generated" } else { "tool" };
-        let items = state.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
+        let empty_items = Vec::new();
+        let items = state.get("content").and_then(Value::as_array).unwrap_or(&empty_items);
         let nested: Vec<(usize, String, String)> = if part_name == "execute" {
             state
                 .pointer("/metadata/toolCalls")

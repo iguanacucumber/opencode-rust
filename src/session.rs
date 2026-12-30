@@ -1579,6 +1579,30 @@ impl Engine {
         }
     }
 
+    /// Fetch one message by id without cloning the whole session transcript.
+    /// Loaded RAM transcripts are searched first; lazy/info-only sessions use
+    /// the indexed SQLite lookup. The returned JSON belongs to `session_id`.
+    pub fn message_by_id(&self, session_id: &str, message_id: &str) -> Option<Value> {
+        let ram = {
+            let sessions = lock_unpoisoned(&self.sessions);
+            sessions.get(session_id).filter(|state| state.messages_loaded).and_then(|state| {
+                state
+                    .messages
+                    .iter()
+                    .find(|message| message.get("id").and_then(Value::as_str) == Some(message_id))
+                    .cloned()
+            })
+        };
+        if ram.is_some() {
+            return ram;
+        }
+        self.db
+            .message_by_id(message_id)
+            .ok()
+            .flatten()
+            .and_then(|(stored_session_id, message)| (stored_session_id == session_id).then_some(message))
+    }
+
     /// One page of a session's messages, newest first (upstream default
     /// `desc` order): the `type` filter (see [`VALID_MESSAGE_TYPES`]) is
     /// applied before pagination, and `limit` caps the page. Returns
@@ -11641,13 +11665,17 @@ impl Engine {
             }
             let page_len = batch.len();
             let last_seq = batch.last().and_then(|e| e.get("seq").and_then(|v| v.as_i64()));
-            for event in &batch {
-                out.push(serde_json::json!({
-                    "seq": event.get("logSeq").cloned().or_else(|| event.get("seq").cloned()).unwrap_or(Value::Null),
-                    "type": event.get("type").cloned().unwrap_or(Value::Null),
-                    "data": event.get("data").cloned().unwrap_or(Value::Null),
-                    "time": event.get("time").cloned().unwrap_or_else(|| serde_json::json!({"created": 0})),
-                }));
+            for mut event in batch {
+                // Project the storage row in place to `{seq,type,data,time}`.
+                // Replacing the existing `seq` value preserves its map slot, so
+                // the output key order stays identical to the old json! shape.
+                if let Some(object) = event.as_object_mut() {
+                    if let Some(log_seq) = object.remove("logSeq") {
+                        object.insert("seq".to_string(), log_seq);
+                    }
+                    object.remove("sessionID");
+                }
+                out.push(event);
                 if out.len() >= limit {
                     break;
                 }

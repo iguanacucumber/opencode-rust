@@ -23,6 +23,31 @@ pub(crate) fn base64url_encode(bytes: &[u8]) -> String {
     URL_SAFE_BASE64.encode(bytes)
 }
 
+/// Build a complete `data:<mime>;base64,<payload>` URI for `bytes`.
+///
+/// The prefix and the standard padded base64 payload share one buffer: the
+/// payload is encoded directly into the buffer's spare tail, so callers no
+/// longer allocate an intermediate encoded `String` and then `format!` a
+/// second one. Output is byte-identical to
+/// `format!("data:{mime};base64,{}", base64_encode(bytes))`.
+pub(crate) fn data_uri(mime: &str, bytes: &[u8]) -> String {
+    const PREFIX: &str = "data:";
+    const MARKER: &str = ";base64,";
+    let payload_len = base64::encoded_len(bytes.len(), true).expect("base64 payload length overflow");
+    let mut out: Vec<u8> = Vec::with_capacity(PREFIX.len() + mime.len() + MARKER.len() + payload_len);
+    out.extend_from_slice(PREFIX.as_bytes());
+    out.extend_from_slice(mime.as_bytes());
+    out.extend_from_slice(MARKER.as_bytes());
+    let payload_start = out.len();
+    out.resize(payload_start + payload_len, 0);
+    let written = STANDARD_BASE64
+        .encode_slice(bytes, &mut out[payload_start..])
+        .expect("encoded_len reserves exactly the required output size");
+    out.truncate(payload_start + written);
+    // `mime` is a `&str` (already valid UTF-8) and the base64 alphabet is ASCII.
+    String::from_utf8(out).expect("data URI is valid UTF-8")
+}
+
 /// Lenient standard/url-safe base64 decode matching the protocol helpers:
 /// both `+/` and `-_` alphabets are accepted, ASCII whitespace ignored,
 /// trailing `=` optional, padding must trail the payload, and a lone trailing
@@ -126,6 +151,40 @@ mod tests {
             assert_eq!(lossy_utf8_owned(input), String::from_utf8_lossy(input).into_owned());
         }
         assert!(matches!(lossy_utf8(b"ascii"), Cow::Borrowed("ascii")));
+    }
+
+    #[test]
+    fn data_uri_matches_reference_construction() {
+        // (mime, bytes) covering empty, non-multiple-of-3 lengths, binary and
+        // multibyte UTF-8 payloads.
+        let cases: &[(&str, &[u8])] = &[
+            ("text/plain", b""),
+            ("text/plain", b"f"),
+            ("text/plain", b"fo"),
+            ("text/plain", b"foo"),
+            ("text/plain", b"foob"),
+            ("image/png", &[0, 159, 255]),
+            ("application/octet-stream", &[0, 1, 2, 3, 254, 255]),
+            ("text/plain; charset=utf-8", "héllo wörld".as_bytes()),
+            ("text/plain", "你好，世界".as_bytes()),
+        ];
+        for &(mime, bytes) in cases {
+            let uri = data_uri(mime, bytes);
+            let expected = format!("data:{mime};base64,{}", base64_encode(bytes));
+            assert_eq!(uri, expected, "mime={mime} len={}", bytes.len());
+            assert!(uri.starts_with(&format!("data:{mime};base64,")));
+            // The payload after the marker decodes back to the exact bytes.
+            let payload = uri.split_once(";base64,").expect("base64 marker").1;
+            let decoded = STANDARD_BASE64.decode(payload).unwrap();
+            assert_eq!(decoded, bytes.to_vec());
+        }
+
+        // Exact wire strings for the required categories.
+        assert_eq!(data_uri("text/plain", b""), "data:text/plain;base64,");
+        assert_eq!(data_uri("text/plain", b"f"), "data:text/plain;base64,Zg==");
+        assert_eq!(data_uri("text/plain", b"fo"), "data:text/plain;base64,Zm8=");
+        assert_eq!(data_uri("image/png", &[0, 159, 255]), "data:image/png;base64,AJ//");
+        assert_eq!(data_uri("text/plain", "你好".as_bytes()), "data:text/plain;base64,5L2g5aW9");
     }
 
     #[test]

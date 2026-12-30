@@ -872,6 +872,12 @@ def main():
         help="bytes per generated PNG fixture (default: 262144)",
     )
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=int(os.environ.get("BENCH_WORKERS", "0")) or None,
+        help="OPENCODE_RUST_WORKERS for the Rust server (default: server default)",
+    )
+    parser.add_argument(
         "--official",
         action="store_true",
         help="benchmark the official OpenCode CLI (serve subcommand)",
@@ -879,12 +885,18 @@ def main():
     parser.add_argument(
         "--keep-tmp", action="store_true", help="keep temp fixtures/logs for debugging"
     )
+    parser.add_argument(
+        "--pid-file",
+        default=os.environ.get("BENCH_PID_FILE"),
+        help="write the spawned server PID to this file after launch",
+    )
     args = parser.parse_args()
     if (
         args.images < 1
         or args.subagents < 1
         or args.context_tokens < 1000
         or args.image_bytes < 16
+        or (args.workers is not None and args.workers < 1)
     ):
         parser.error(
             "images, subagents, context-tokens and image-bytes must be positive"
@@ -956,6 +968,8 @@ def main():
                 "no_proxy": "127.0.0.1,localhost",
             }
         )
+        if args.workers:
+            env["OPENCODE_RUST_WORKERS"] = str(args.workers)
         env.pop("RUST_SHIM_CHANNEL", None)
         command = (
             [binary, "serve", "--hostname", "127.0.0.1", "--port", str(args.port)]
@@ -974,6 +988,11 @@ def main():
             start_new_session=True,
         )
         log_handle.close()
+        if args.pid_file:
+            pid_path = os.path.abspath(args.pid_file)
+            os.makedirs(os.path.dirname(pid_path), exist_ok=True)
+            with open(pid_path, "w", encoding="ascii") as handle:
+                handle.write(str(proc.pid))
         try:
             wait_for_server(proc, args.port)
         except Exception:

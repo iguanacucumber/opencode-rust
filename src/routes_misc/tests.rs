@@ -484,6 +484,19 @@ mod media_blob_tests {
             .status()
     }
 
+    async fn media_get_with_inm(state: &crate::AppState, hash: &str, if_none_match: Option<&str>) -> axum::response::Response {
+        let mut headers = HeaderMap::new();
+        if let Some(tag) = if_none_match {
+            headers.insert(
+                "if-none-match",
+                axum::http::HeaderValue::from_str(tag).expect("valid if-none-match value"),
+            );
+        }
+        media_get(State(state.clone()), headers, Path(hash.to_string()))
+            .await
+            .into_response()
+    }
+
     /// G5 orphan case (upstream `media.test.ts:219-266`): a stored blob no
     /// ref names is not served by the media route (404) and is not offered
     /// as a ref to opted-in (`keep_refs`) clients — placeholder instead.
@@ -550,6 +563,90 @@ mod media_blob_tests {
         let mut plain = user_ref_wire(&hash);
         media_transform_message(&state, &mut plain, false);
         assert_eq!(plain["files"][0]["data"], json!("YWJj"));
+    }
+
+    /// ETag/304 validation runs off the lightweight metadata row: a matching
+    /// `If-None-Match` answers 304 with an empty body, while the 404
+    /// precedence (missing/unreferenced before the conditional check), the
+    /// raster mime rule and the 200 headers/body stay unchanged.
+    #[tokio::test]
+    async fn media_etag_304_uses_metadata_and_preserves_precedence() {
+        let state = media_test_state();
+        let bytes = b"conditional-bytes";
+        let hash = crate::storage::sha256_hex(bytes);
+        state.engine.db.put_blob(&hash, bytes, "image/png").unwrap();
+        state.engine.db.add_ref(&hash, "ses_1", "msg_1").unwrap();
+        let etag = format!("\"{hash}\"");
+
+        // Baseline 200: exact bytes plus content-type/etag/content-length.
+        let ok = media_get_with_inm(&state, &hash, None).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers().get("etag").unwrap().to_str().unwrap(), etag);
+        assert_eq!(ok.headers().get("content-type").unwrap().to_str().unwrap(), "image/png");
+        assert_eq!(
+            ok.headers().get("content-length").unwrap().to_str().unwrap(),
+            bytes.len().to_string()
+        );
+        let body = axum::body::to_bytes(ok.into_body(), 4096).await.expect("200 body");
+        assert_eq!(&body[..], bytes);
+
+        // Strong validator -> 304, empty body, and no content-length pushed.
+        let not_modified = media_get_with_inm(&state, &hash, Some(&etag)).await;
+        assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(not_modified.headers().get("etag").unwrap().to_str().unwrap(), etag);
+        assert_eq!(not_modified.headers().get("content-type").unwrap().to_str().unwrap(), "image/png");
+        assert!(not_modified.headers().get("content-length").is_none());
+        let body = axum::body::to_bytes(not_modified.into_body(), 4096).await.expect("304 body");
+        assert!(body.is_empty());
+
+        // Weak validator and the `*` wildcard match the same etag.
+        let weak = format!("W/{etag}");
+        assert_eq!(
+            media_get_with_inm(&state, &hash, Some(&weak)).await.status(),
+            StatusCode::NOT_MODIFIED
+        );
+        assert_eq!(
+            media_get_with_inm(&state, &hash, Some("*")).await.status(),
+            StatusCode::NOT_MODIFIED
+        );
+
+        // A non-matching validator falls through to the full 200 response.
+        let stale = media_get_with_inm(&state, &hash, Some("\"some-other-etag\"")).await;
+        assert_eq!(stale.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(stale.into_body(), 4096).await.expect("200 body");
+        assert_eq!(&body[..], bytes);
+
+        // Precedence: an unreferenced stored blob is 404 even when the
+        // validator matches (the ref gate runs before the conditional check).
+        let orphan_hash = crate::storage::sha256_hex(b"orphan-bytes");
+        state.engine.db.put_blob(&orphan_hash, b"orphan-bytes", "image/png").unwrap();
+        let orphan_etag = format!("\"{orphan_hash}\"");
+        let orphan = media_get_with_inm(&state, &orphan_hash, Some(&orphan_etag)).await;
+        assert_eq!(orphan.status(), StatusCode::NOT_FOUND);
+
+        // Missing row (valid hash) -> 404; malformed hash -> 400, regardless
+        // of the conditional header.
+        let missing_hash = crate::storage::sha256_hex(b"never-stored");
+        assert_eq!(
+            media_get_with_inm(&state, &missing_hash, Some("*")).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            media_get_with_inm(&state, "not-a-valid-hash", Some("*")).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Non-raster stored mime is downgraded on the metadata-driven path.
+        let octet_hash = crate::storage::sha256_hex(b"octet-bytes");
+        state.engine.db.put_blob(&octet_hash, b"octet-bytes", "text/plain").unwrap();
+        state.engine.db.add_ref(&octet_hash, "ses_1", "msg_2").unwrap();
+        let octet_etag = format!("\"{octet_hash}\"");
+        let octet = media_get_with_inm(&state, &octet_hash, Some(&octet_etag)).await;
+        assert_eq!(octet.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            octet.headers().get("content-type").unwrap().to_str().unwrap(),
+            "application/octet-stream"
+        );
     }
 
     /// Inline files convert to `media:` refs on keep_refs only when the

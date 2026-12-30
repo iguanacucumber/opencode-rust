@@ -639,13 +639,12 @@ async fn run_chat_transcription(
         }
     }
     let system = system_lines.join("\n");
-    let audio_b64 = base64_encode(audio);
     let format = crate::providers::audio_upload_extension(audio_mime).unwrap_or("wav");
     let alibaba = provider_id.to_ascii_lowercase().contains("alibaba") || package.contains("alibaba") || package.contains("dashscope");
     let audio_data = if alibaba {
-        format!("data:{audio_mime};base64,{audio_b64}")
+        crate::simd::data_uri(audio_mime, audio)
     } else {
-        audio_b64
+        base64_encode(audio)
     };
     let audio_part = json!({
         "type": "input_audio",
@@ -661,7 +660,7 @@ async fn run_chat_transcription(
         for image in images {
             parts.push(json!({
                 "type": "image_url",
-                "image_url": {"url": format!("data:{};base64,{}", image.mime, base64_encode(&image.data))}
+                "image_url": {"url": crate::simd::data_uri(&image.mime, &image.data)}
             }));
         }
         parts.push(json!({"type": "text", "text": "<audio-starts>"}));
@@ -3341,6 +3340,22 @@ pub(crate) fn media_blob_referenced(s: &crate::AppState, hash: &str) -> bool {
     s.engine.db.blob_referenced(hash)
 }
 
+/// The route's single "stored but missing / unreferenced" JSON 404 body.
+/// Both conditions intentionally share this response (upstream
+/// `SessionBlob.read`), and the post-metadata byte read reuses it for the
+/// vanishing-row race.
+fn media_blob_not_found(hash: &str) -> axum::response::Response {
+    err_status(
+        StatusCode::NOT_FOUND,
+        crate::types::err_body(
+            "FileNotFoundError",
+            &format!("Media blob not found: {hash}"),
+            vec![("path", json!(format!("/api/experimental/media/{hash}")))],
+        ),
+    )
+    .into_response()
+}
+
 pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     crate::simd::base64_encode(bytes)
 }
@@ -3405,25 +3420,30 @@ pub(crate) fn media_transform_message(s: &crate::AppState, wire: &mut Value, kee
             if let Some(uri) = uri {
                 if let Some(hash) = media_ref_hash_of(&uri) {
                     let hash = hash.to_owned();
-                    let stored = s.engine.db.get_blob(&hash).ok().flatten();
                     if keep_refs {
-                        if stored.is_some() && media_blob_referenced(s, &hash) {
+                        // Keeping the `media:` ref only needs existence and the
+                        // byte length for the `bytes` field — never the BLOB.
+                        let len = s.engine.db.get_blob_len(&hash).ok().flatten();
+                        if len.is_some() && media_blob_referenced(s, &hash) {
                             if let Some(obj) = file.as_object_mut() {
-                                obj.insert("bytes".to_string(), json!(stored.map(|(b, _)| b.len()).unwrap_or(0)));
+                                obj.insert("bytes".to_string(), json!(len.unwrap_or(0)));
                             }
                         } else {
                             unavailable_file(file);
                         }
-                    } else if let Some((bytes, _)) = stored {
+                    } else {
                         // Plain `hydrate`: upstream inlines by blob existence
                         // alone (no ref check) — deliberate, see fn docstring.
-                        if let Some(obj) = file.as_object_mut() {
-                            obj.remove("uri");
-                            obj.remove("bytes");
-                            obj.insert("data".to_string(), json!(base64_encode(&bytes)));
+                        let stored = s.engine.db.get_blob(&hash).ok().flatten();
+                        if let Some((bytes, _)) = stored {
+                            if let Some(obj) = file.as_object_mut() {
+                                obj.remove("uri");
+                                obj.remove("bytes");
+                                obj.insert("data".to_string(), json!(base64_encode(&bytes)));
+                            }
+                        } else {
+                            unavailable_file(file);
                         }
-                    } else {
-                        unavailable_file(file);
                     }
                     continue;
                 }
@@ -3432,7 +3452,7 @@ pub(crate) fn media_transform_message(s: &crate::AppState, wire: &mut Value, kee
                 if let Some(data) = file.get("data").and_then(|v| v.as_str()).map(str::to_owned) {
                     if let Some(bytes) = base64_decode(&data) {
                         let hash = crate::storage::sha256_hex(&bytes);
-                        if matches!(s.engine.db.get_blob(&hash), Ok(Some(_))) && media_blob_referenced(s, &hash) {
+                        if matches!(s.engine.db.get_blob_len(&hash), Ok(Some(_))) && media_blob_referenced(s, &hash) {
                             if let Some(obj) = file.as_object_mut() {
                                 obj.remove("data");
                                 obj.insert("uri".to_string(), json!(format!("media:{hash}")));
@@ -3461,17 +3481,21 @@ pub(crate) fn media_transform_message(s: &crate::AppState, wire: &mut Value, kee
                 };
                 if let Some(hash) = media_ref_hash_of(&uri) {
                     let hash = hash.to_owned();
-                    let stored = s.engine.db.get_blob(&hash).ok().flatten();
-                    if keep_refs && stored.is_some() && media_blob_referenced(s, &hash) {
-                        continue;
-                    }
-                    if !keep_refs {
+                    if keep_refs {
+                        // Keeping the `media:` ref needs only existence plus
+                        // the ref gate; skip reading the BLOB entirely.
+                        let exists = matches!(s.engine.db.get_blob_len(&hash), Ok(Some(_)));
+                        if exists && media_blob_referenced(s, &hash) {
+                            continue;
+                        }
+                    } else {
                         // Plain `hydrate` (tool items): existence-only inline,
                         // as upstream — deliberate, see fn docstring.
+                        let stored = s.engine.db.get_blob(&hash).ok().flatten();
                         if let Some((bytes, _)) = stored {
                             let mime = item.get("mime").and_then(|v| v.as_str()).unwrap_or("").to_owned();
                             if let Some(obj) = item.as_object_mut() {
-                                obj.insert("uri".to_string(), json!(format!("data:{mime};base64,{}", base64_encode(&bytes))));
+                                obj.insert("uri".to_string(), json!(crate::simd::data_uri(&mime, &bytes)));
                             }
                             continue;
                         }
@@ -3483,7 +3507,7 @@ pub(crate) fn media_transform_message(s: &crate::AppState, wire: &mut Value, kee
                     if let Some(payload) = uri.strip_prefix("data:").and_then(|u| u.split_once(',')).map(|(_, p)| p.to_owned()) {
                         if let Some(bytes) = base64_decode(&payload) {
                             let hash = crate::storage::sha256_hex(&bytes);
-                            if matches!(s.engine.db.get_blob(&hash), Ok(Some(_))) && media_blob_referenced(s, &hash) {
+                            if matches!(s.engine.db.get_blob_len(&hash), Ok(Some(_))) && media_blob_referenced(s, &hash) {
                                 if let Some(obj) = item.as_object_mut() {
                                     obj.insert("uri".to_string(), json!(format!("media:{hash}")));
                                 }
@@ -3510,8 +3534,13 @@ pub(crate) async fn media_get(State(s): State<crate::AppState>, headers: HeaderM
     // never an HTML fallback page, so generated clients see
     // `application/json` here. The flag is not consulted: the route
     // serves referenced blobs regardless of `experimental.media_blob`.
-    let found = match s.engine.db.get_blob(&hash) {
-        Ok(found) => found,
+    //
+    // Existence, the 404/unreferenced precedence, mime selection and ETag
+    // validation all run off the lightweight metadata row (`length(data)`,
+    // mime), so a conditional request answered 304 never reads the full BLOB.
+    // The bytes are materialized only on the unconditional 200 path below.
+    let metadata = match s.engine.db.get_blob_len_and_mime(&hash) {
+        Ok(metadata) => metadata,
         Err(e) => {
             return err_status(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -3520,30 +3549,16 @@ pub(crate) async fn media_get(State(s): State<crate::AppState>, headers: HeaderM
             .into_response();
         }
     };
-    let Some((bytes, stored_mime)) = found else {
-        return err_status(
-            StatusCode::NOT_FOUND,
-            crate::types::err_body(
-                "FileNotFoundError",
-                &format!("Media blob not found: {hash}"),
-                vec![("path", json!(format!("/api/experimental/media/{hash}")))],
-            ),
-        )
-        .into_response();
+    let Some((_, stored_mime)) = metadata else {
+        return media_blob_not_found(&hash);
     };
     if !media_blob_referenced(&s, &hash) {
-        return err_status(
-            StatusCode::NOT_FOUND,
-            crate::types::err_body(
-                "FileNotFoundError",
-                &format!("Media blob not found: {hash}"),
-                vec![("path", json!(format!("/api/experimental/media/{hash}")))],
-            ),
-        )
-        .into_response();
+        return media_blob_not_found(&hash);
     }
     // Inline only raster images; every other stored mime is octet-stream
-    // (docs/r8-media-notes.md §4 media.get).
+    // (docs/r8-media-notes.md §4 media.get). A NULL stored mime behaves like
+    // the empty string `get_blob` previously defaulted the column to.
+    let stored_mime = stored_mime.unwrap_or_default();
     let mime_core = stored_mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     let content_type = match mime_core.as_str() {
         "image/png" | "image/jpeg" | "image/gif" | "image/webp" => mime_core,
@@ -3567,6 +3582,19 @@ pub(crate) async fn media_get(State(s): State<crate::AppState>, headers: HeaderM
             return bytes_response(StatusCode::NOT_MODIFIED, hs, Vec::new());
         }
     }
+    // Unconditional request: now read the full BLOB for the 200 body. A row
+    // removed between the metadata query and this read is the same 404.
+    let bytes = match s.engine.db.get_blob(&hash) {
+        Ok(Some((bytes, _))) => bytes,
+        Ok(None) => return media_blob_not_found(&hash),
+        Err(e) => {
+            return err_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::types::err_body("UnknownError", &e.to_string(), Vec::new()),
+            )
+            .into_response();
+        }
+    };
     let mut hs = hs;
     hs.push(("content-length".to_string(), bytes.len().to_string()));
     bytes_response(StatusCode::OK, hs, bytes)

@@ -3676,12 +3676,11 @@ fn execute_text(name: &str, args: &Value, cwd: &Path, content: &mut Option<Vec<V
                             return format!("Media exceeds {} byte ingestion limit: {resource}", 20 * 1024 * 1024);
                         }
                         let text = format!("{} read successfully: {} [{}]", read_media_kind(mime), file_path, mime);
-                        let encoded = crate::pty_ws::base64_encode(&bytes);
                         *content = Some(vec![
                             serde_json::json!({"type": "text", "text": text.clone()}),
                             serde_json::json!({
                                 "type": "file",
-                                "uri": format!("data:{mime};base64,{encoded}"),
+                                "uri": crate::simd::data_uri(mime, &bytes),
                                 "mime": mime,
                                 "name": file_path,
                             }),

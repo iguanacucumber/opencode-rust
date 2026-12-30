@@ -486,12 +486,17 @@ pub(crate) async fn session_message_get(
     let Some(info) = session_info(&s, &id) else {
         return session_not_found_resp(&id).into_response();
     };
-    match s
-        .engine
-        .messages(&id)
-        .into_iter()
-        .find(|m| m.get("id").and_then(Value::as_str) == Some(message_id.as_str()))
-    {
+    let engine = s.engine.clone();
+    let lookup_session_id = id.clone();
+    let lookup_message_id = message_id.clone();
+    let message = match tokio::task::spawn_blocking(move || engine.message_by_id(&lookup_session_id, &lookup_message_id)).await {
+        Ok(message) => message,
+        Err(error) => {
+            tracing::error!(%error, session = %id, message = %message_id, "message lookup blocking task failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    match message {
         Some(msg) => {
             let mut wire = crate::types::message_wire(&msg);
             // Media refs only for opted-in clients while
@@ -851,42 +856,72 @@ pub(crate) async fn session_log(
     };
     // Stored events only via Engine::session_log; `follow=true` live tail
     // is not held open. Frames wrap each row as a spec SessionLogItem.
-    let events: Vec<Value> = s
-        .engine
-        .session_log(&id, 100_000)
-        .into_iter()
-        .filter(|e| e.get("seq").and_then(Value::as_i64).unwrap_or(0) > after)
-        .collect();
-    let mut text = String::new();
-    let mut last_seq = after;
-    for event in &events {
-        let seq = event.get("seq").and_then(Value::as_i64).unwrap_or(0);
-        last_seq = seq;
-        let ty = event.get("type").and_then(Value::as_str).unwrap_or("message").to_string();
-        let created = event.pointer("/time/created").and_then(Value::as_i64).unwrap_or(0);
-        let mut data = event.get("data").cloned().unwrap_or(Value::Null);
-        if let Some(obj) = data.as_object_mut() {
-            obj.entry("sessionID".to_string()).or_insert_with(|| json!(id));
+    //
+    // The flush + SQLite decode + SSE rendering can be large (100k rows), so
+    // keep all of it off the Tokio worker. The closure owns the engine Arc
+    // and session id; storage remains synchronous behind the Db mutex.
+    let engine = s.engine.clone();
+    let blocking_id = id.clone();
+    let rendered = tokio::task::spawn_blocking(move || {
+        use std::io::Write as _;
+
+        let events: Vec<Value> = engine
+            .session_log(&blocking_id, 100_000)
+            .into_iter()
+            .filter(|e| e.get("seq").and_then(Value::as_i64).unwrap_or(0) > after)
+            .collect();
+        let mut out: Vec<u8> = Vec::new();
+        let mut last_seq = after;
+        for mut event in events {
+            let seq = event.get("seq").and_then(Value::as_i64).unwrap_or(0);
+            last_seq = seq;
+            let ty = event
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("message")
+                .to_owned();
+            let created = event.pointer("/time/created").and_then(Value::as_i64).unwrap_or(0);
+            let mut data = event
+                .as_object_mut()
+                .and_then(|object| object.remove("data"))
+                .unwrap_or(Value::Null);
+            if let Some(obj) = data.as_object_mut() {
+                obj.entry("sessionID".to_string()).or_insert_with(|| json!(blocking_id));
+            }
+            let wire = crate::types::log_entry_wire(seq, &ty, data, created);
+            let _ = write!(out, "id: {seq}\nevent: {ty}\ndata: ");
+            let _ = serde_json::to_writer(&mut out, &wire);
+            out.extend_from_slice(b"\n\n");
         }
-        let wire = crate::types::log_entry_wire(seq, &ty, data, created);
-        text.push_str(&format!("id: {seq}\nevent: {ty}\ndata: {}\n\n", wire.to_string()));
-    }
-    if let Some(message) = crate::routes_misc::take_session_log_failure(&id) {
-        // Seam-armed mid-stream failure: reserved SSE failure event with
-        // the exact Effect Cause-JSON payload shape (captured from the
-        // upstream fake-app probe, r53), replacing `log.synced`.
-        let message_json = serde_json::to_string(&message).unwrap_or_else(|_| "\"\"".to_string());
-        text.push_str(&format!(
-            "event: effect/http-api/stream/failure\ndata: [{{\"_tag\":\"Die\",\"defect\":{{\"name\":\"Error\",\"message\":{message_json}}}}}]\n\n"
-        ));
-    } else {
-        let synced = crate::types::log_entry_wire(last_seq, "log.synced", json!({"sessionID": id}), 0);
-        text.push_str(&format!("event: log.synced\ndata: {}\n\n", synced.to_string()));
-    }
+        if let Some(message) = crate::routes_misc::take_session_log_failure(&blocking_id) {
+            // Seam-armed mid-stream failure: reserved SSE failure event with
+            // the exact Effect Cause-JSON payload shape (captured from the
+            // upstream fake-app probe, r53), replacing `log.synced`.
+            let message_json = serde_json::to_string(&message).unwrap_or_else(|_| "\"\"".to_string());
+            let _ = write!(
+                out,
+                "event: effect/http-api/stream/failure\ndata: [{{\"_tag\":\"Die\",\"defect\":{{\"name\":\"Error\",\"message\":{message_json}}}}}]\n\n"
+            );
+        } else {
+            let synced = crate::types::log_entry_wire(last_seq, "log.synced", json!({"sessionID": blocking_id}), 0);
+            let _ = out.extend_from_slice(b"event: log.synced\ndata: ");
+            let _ = serde_json::to_writer(&mut out, &synced);
+            out.extend_from_slice(b"\n\n");
+        }
+        out
+    })
+    .await;
+    let body = match rendered {
+        Ok(body) => body,
+        Err(error) => {
+            tracing::error!(%error, session = %id, "session log blocking task failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
     bytes_response(
         StatusCode::OK,
         vec![("content-type".to_string(), "text/event-stream".to_string())],
-        text.into_bytes(),
+        body,
     )
     .into_response()
 }

@@ -3992,6 +3992,21 @@ impl Db {
         Ok(row.flatten().and_then(|len| u64::try_from(len).ok()))
     }
 
+    /// Lightweight metadata for the blob under `hash`: `(byte_length, mime)`,
+    /// or `None` when no row exists. Reads only `length(data)` and `mime`, so
+    /// cache validation and ref hydration can avoid materializing the full
+    /// BLOB (the mime column itself is nullable, matching [`Db::get_blob`]'s
+    /// empty-string default at the call site).
+    pub fn get_blob_len_and_mime(&self, hash: &str) -> anyhow::Result<Option<(i64, Option<String>)>> {
+        let c = self.conn.lock().unwrap();
+        let row = c
+            .query_row("SELECT length(data), mime FROM blobs WHERE hash = ?1", [hash], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .optional()?;
+        Ok(row)
+    }
+
     /// Read only a byte range from the content-addressed bytes under `hash`
     /// (offset 0-based, length in bytes). SQLite's `substr` slices the blob
     /// without materializing the whole row in Rust.
@@ -7299,6 +7314,39 @@ mod tests {
         assert!(!db.delete_blob(&hash_a).unwrap());
         assert!(db.get_blob(&hash_a).unwrap().is_none());
         assert_eq!(db.list_blob_hashes().unwrap(), vec![hash_b]);
+    }
+
+    #[test]
+    fn blob_len_and_mime_metadata_reads_without_bytes() {
+        let db = Db::in_memory().unwrap();
+        // Absent row: None, distinct from a stored empty blob.
+        assert_eq!(db.get_blob_len_and_mime("missing").unwrap(), None);
+
+        let hash = sha256_hex(b"metadata-bytes");
+        db.put_blob(&hash, b"metadata-bytes", "image/png").unwrap();
+        assert_eq!(db.get_blob_len_and_mime(&hash).unwrap(), Some((14, Some("image/png".to_string()))));
+        // Length tracks the BLOB byte length, not characters.
+        let binary_hash = sha256_hex(&[0, 159, 255]);
+        db.put_blob(&binary_hash, &[0, 159, 255], "application/octet-stream").unwrap();
+        assert_eq!(
+            db.get_blob_len_and_mime(&binary_hash).unwrap(),
+            Some((3, Some("application/octet-stream".to_string())))
+        );
+
+        // Empty blob: length 0 with its mime, still present.
+        let empty_hash = sha256_hex(b"");
+        db.put_blob(&empty_hash, b"", "text/plain").unwrap();
+        assert_eq!(
+            db.get_blob_len_and_mime(&empty_hash).unwrap(),
+            Some((0, Some("text/plain".to_string())))
+        );
+
+        // INSERT OR REPLACE updates both length and mime.
+        db.put_blob(&hash, b"x", "text/plain").unwrap();
+        assert_eq!(db.get_blob_len_and_mime(&hash).unwrap(), Some((1, Some("text/plain".to_string()))));
+
+        db.delete_blob(&hash).unwrap();
+        assert_eq!(db.get_blob_len_and_mime(&hash).unwrap(), None);
     }
 
     #[test]

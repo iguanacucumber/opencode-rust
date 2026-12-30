@@ -119,6 +119,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -3637,7 +3638,8 @@ fn anthropic_media_block(media: &crate::providers::ContentMedia) -> Option<Value
 
 /// Anthropic content blocks for one non-system, non-tool message: text
 /// parts from `content`, then one `tool_use` block per `tool_calls` entry.
-fn anthropic_content_blocks(message: &ChatMessage) -> anyhow::Result<Vec<Value>> {
+fn anthropic_content_blocks<M: Borrow<ChatMessage>>(message: &M) -> anyhow::Result<Vec<Value>> {
+    let message = message.borrow();
     let mut blocks = Vec::new();
     match message.content.as_ref() {
         None | Some(Value::Null) => {}
@@ -3753,7 +3755,8 @@ fn google_media_part(item: &Value) -> Option<Value> {
     }
 }
 
-fn google_content_parts(message: &ChatMessage) -> anyhow::Result<Vec<Value>> {
+fn google_content_parts<M: Borrow<ChatMessage>>(message: &M) -> anyhow::Result<Vec<Value>> {
+    let message = message.borrow();
     let mut parts = Vec::new();
     match message.content.as_ref() {
         None | Some(Value::Null) => {}
@@ -3801,12 +3804,12 @@ fn google_content_parts(message: &ChatMessage) -> anyhow::Result<Vec<Value>> {
 
 /// The function name for a tool result: the message's own `name`, else the
 /// name of the matching assistant `tool_calls` entry, else the call id.
-fn google_tool_response_name(messages: &[ChatMessage], message: &ChatMessage, call_id: &str) -> String {
+fn google_tool_response_name<M: Borrow<ChatMessage>>(messages: &[M], message: &ChatMessage, call_id: &str) -> String {
     if let Some(name) = message.name.as_deref().filter(|name| !name.is_empty()) {
         return name.to_owned();
     }
     for previous in messages {
-        let Some(calls) = previous.tool_calls.as_ref().and_then(Value::as_array) else {
+        let Some(calls) = previous.borrow().tool_calls.as_ref().and_then(Value::as_array) else {
             continue;
         };
         for call in calls {
@@ -3873,10 +3876,11 @@ fn google_generation_config(model: &ModelInfo) -> Option<Value> {
 /// # Errors
 /// Returns an error for an unsupported `tool_calls` shape or a tool call
 /// without id/name/valid JSON arguments.
-pub fn build_google_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
+pub fn build_google_body<M: Borrow<ChatMessage>>(model: &ModelInfo, messages: &[M], tools: &[ToolDef]) -> anyhow::Result<Value> {
     let mut system_parts: Vec<Value> = Vec::new();
     let mut contents: Vec<Value> = Vec::new();
     for message in messages {
+        let message = message.borrow();
         if message.role.eq_ignore_ascii_case("system") || message.role.eq_ignore_ascii_case("developer") {
             let text = content_text(message.content.as_ref());
             if !text.is_empty() {
@@ -3970,10 +3974,11 @@ pub fn build_google_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[T
 /// Returns an error for a `tool` message without `tool_call_id`, an
 /// unsupported `tool_calls` shape, a tool call without id/name, or tool-call
 /// arguments that are not valid JSON.
-pub fn build_anthropic_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
+pub fn build_anthropic_body<M: Borrow<ChatMessage>>(model: &ModelInfo, messages: &[M], tools: &[ToolDef]) -> anyhow::Result<Value> {
     let mut system_parts: Vec<String> = Vec::new();
     let mut translated: Vec<Value> = Vec::new();
     for message in messages {
+        let message = message.borrow();
         if message.role.eq_ignore_ascii_case("system") || message.role.eq_ignore_ascii_case("developer") {
             let text = content_text(message.content.as_ref());
             if !text.is_empty() {
@@ -4308,10 +4313,11 @@ fn bedrock_tool_choice(model: &ModelInfo) -> Option<Value> {
 /// Returns an error for a `tool` message without `tool_call_id`, an
 /// unsupported `tool_calls` shape, a tool call without id/name, or tool-call
 /// arguments that are not valid JSON.
-pub fn build_bedrock_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
+pub fn build_bedrock_body<M: Borrow<ChatMessage>>(model: &ModelInfo, messages: &[M], tools: &[ToolDef]) -> anyhow::Result<Value> {
     let mut system_blocks: Vec<Value> = Vec::new();
     let mut translated: Vec<Value> = Vec::new();
     for message in messages {
+        let message = message.borrow();
         if message.role.eq_ignore_ascii_case("system") || message.role.eq_ignore_ascii_case("developer") {
             let text = content_text(message.content.as_ref());
             if !text.is_empty() {
@@ -6029,30 +6035,18 @@ impl ConfigProvider {
                     join_base_path(&self.base_url, CHAT_COMPLETIONS_PATH),
                 ),
                 Transport::AnthropicMessages => {
-                    let owned: Vec<ChatMessage> = messages
-                        .as_ref()
-                        .map(|items| items.iter().map(|message| (**message).clone()).collect())
-                        .unwrap_or_default();
-                    let body = build_anthropic_body(model, &owned, tools)
+                    let body = build_anthropic_body(model, messages.as_deref().unwrap_or(&[]), tools)
                         .with_context(|| format!("build config anthropic request body for model {}", model.model_id))?;
                     anthropic_betas = crate::providers::required_anthropic_betas(&body);
                     (serialize(body)?, anthropic_messages_url(&self.base_url))
                 }
                 Transport::GoogleGenerateContent => {
-                    let owned: Vec<ChatMessage> = messages
-                        .as_ref()
-                        .map(|items| items.iter().map(|message| (**message).clone()).collect())
-                        .unwrap_or_default();
-                    let body = build_google_body(model, &owned, tools)
+                    let body = build_google_body(model, messages.as_deref().unwrap_or(&[]), tools)
                         .with_context(|| format!("build config google request body for model {}", model.model_id))?;
                     (serialize(body)?, google_stream_url(&self.base_url, &model.model_id))
                 }
                 Transport::GoogleVertex => {
-                    let owned: Vec<ChatMessage> = messages
-                        .as_ref()
-                        .map(|items| items.iter().map(|message| (**message).clone()).collect())
-                        .unwrap_or_default();
-                    let body = build_google_body(model, &owned, tools)
+                    let body = build_google_body(model, messages.as_deref().unwrap_or(&[]), tools)
                         .with_context(|| format!("build config google vertex request body for model {}", model.model_id))?;
                     let project = self.resolve_vertex_project().await?;
                     let location = self.vertex_location_value();
@@ -6077,11 +6071,7 @@ impl ConfigProvider {
                     azure_chat_url(&self.base_url, self.api_version.as_deref().unwrap_or(AZURE_DEFAULT_API_VERSION)),
                 ),
                 Transport::Bedrock => {
-                    let owned: Vec<ChatMessage> = messages
-                        .as_ref()
-                        .map(|items| items.iter().map(|message| (**message).clone()).collect())
-                        .unwrap_or_default();
-                    let body = build_bedrock_body(model, &owned, tools)
+                    let body = build_bedrock_body(model, messages.as_deref().unwrap_or(&[]), tools)
                         .with_context(|| format!("build config bedrock request body for model {}", model.model_id))?;
                     (serialize(body)?, bedrock_converse_url(&self.base_url, &model.model_id))
                 }
@@ -6956,6 +6946,83 @@ mod tests {
         let plain = build_anthropic_body(&test_model(json!({})), &[ChatMessage::text("user", "hi")], &[]).expect("plain body");
         assert_eq!(plain["max_tokens"], json!(4096));
         assert!(plain.get("system").is_none());
+    }
+
+    #[test]
+    fn provider_body_builders_match_for_owned_and_shared_messages() {
+        let model = test_model(json!({
+            "temperature": 0.2,
+            "max_tokens": 128,
+            "thinkingConfig": {"thinkingBudget": 64}
+        }));
+        let tool = ToolDef {
+            name: "lookup".into(),
+            description: "Look things up".into(),
+            parameters: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+            freeform: None,
+        };
+        let assistant = ChatMessage {
+            role: "assistant".into(),
+            content: Some(json!(null)),
+            tool_calls: Some(json!([{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"}
+            }])),
+            tool_call_id: None,
+            name: None,
+        };
+        let messages = vec![
+            ChatMessage::text("system", "be terse"),
+            ChatMessage {
+                role: "user".into(),
+                content: Some(json!([
+                    {"type": "text", "text": "hello"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAEC"}}
+                ])),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            assistant,
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(json!("found")),
+                tool_calls: None,
+                tool_call_id: Some("call_1".into()),
+                name: None,
+            },
+            ChatMessage {
+                role: "function".into(),
+                content: Some(json!("also")),
+                tool_calls: None,
+                tool_call_id: Some("call_2".into()),
+                name: None,
+            },
+        ];
+        let shared: Vec<Arc<ChatMessage>> = messages.iter().cloned().map(Arc::new).collect();
+        let tools = std::slice::from_ref(&tool);
+
+        let owned_anthropic = build_anthropic_body(&model, &messages, tools).expect("owned anthropic body");
+        let shared_anthropic = build_anthropic_body(&model, &shared, tools).expect("shared anthropic body");
+        assert_eq!(
+            serde_json::to_vec(&owned_anthropic).expect("serialize owned anthropic"),
+            serde_json::to_vec(&shared_anthropic).expect("serialize shared anthropic"),
+        );
+
+        let owned_google = build_google_body(&model, &messages, tools).expect("owned google body");
+        let shared_google = build_google_body(&model, &shared, tools).expect("shared google body");
+        assert_eq!(
+            serde_json::to_vec(&owned_google).expect("serialize owned google"),
+            serde_json::to_vec(&shared_google).expect("serialize shared google"),
+        );
+
+        let owned_bedrock = build_bedrock_body(&model, &messages, tools).expect("owned bedrock body");
+        let shared_bedrock = build_bedrock_body(&model, &shared, tools).expect("shared bedrock body");
+        assert_eq!(
+            serde_json::to_vec(&owned_bedrock).expect("serialize owned bedrock"),
+            serde_json::to_vec(&shared_bedrock).expect("serialize shared bedrock"),
+        );
     }
 
     #[test]

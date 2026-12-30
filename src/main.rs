@@ -1107,36 +1107,76 @@ async fn create_session(State(s): State<AppState>, body: Option<Json<Value>>) ->
 }
 
 async fn list_sessions(State(s): State<AppState>, axum::extract::RawQuery(raw): axum::extract::RawQuery) -> impl IntoResponse {
-    routes_misc::session_list_response(&s, raw.as_deref())
+    match tokio::task::spawn_blocking(move || routes_misc::session_list_response(&s, raw.as_deref())).await {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::error!(%error, "session list blocking task failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(crate::types::err_body("InternalError", "internal server error", Vec::new())),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn get_session(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    // Defect seam shadow (`defect-response.test.ts` leg 2): with the TEMP
-    // shadow armed, the DB read fails for real and the empty 500 is
-    // rewritten by the defect middleware to the generic UnknownError.
-    if crate::routes_misc::defect_shadow_sessions() && s.engine.db.get_session(&id).is_err() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, axum::body::Body::empty()).into_response();
-    }
-    if s.engine.get(&id).is_none() {
-        s.engine.hydrate_session_info(&id);
-    }
-    match s.engine.get(&id) {
-        Some(v) => Json(json!({"data": crate::types::session_info_wire(&v)})).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError","sessionID":id}))).into_response(),
+    let blocking_id = id.clone();
+    match tokio::task::spawn_blocking(move || {
+        // Defect seam shadow (`defect-response.test.ts` leg 2): with the TEMP
+        // shadow armed, the DB read fails for real and the empty 500 is
+        // rewritten by the defect middleware to the generic UnknownError.
+        if crate::routes_misc::defect_shadow_sessions() && s.engine.db.get_session(&blocking_id).is_err() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, axum::body::Body::empty()).into_response();
+        }
+        if s.engine.get(&blocking_id).is_none() {
+            s.engine.hydrate_session_info(&blocking_id);
+        }
+        match s.engine.get(&blocking_id) {
+            Some(v) => Json(json!({"data": crate::types::session_info_wire(&v)})).into_response(),
+            None => (
+                StatusCode::NOT_FOUND,
+                Json(json!({"_tag":"SessionNotFoundError","sessionID":blocking_id})),
+            )
+                .into_response(),
+        }
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::error!(%error, session = %id, "session get blocking task failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(crate::types::err_body("InternalError", "internal server error", Vec::new())),
+            )
+                .into_response()
+        }
     }
 }
 
 async fn delete_session(State(s): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    match s.engine.delete(&id) {
-        Ok(true) => {
+    let engine = s.engine.clone();
+    let blocking_id = id.clone();
+    let deletion = tokio::task::spawn_blocking(move || engine.delete(&blocking_id)).await;
+    match deletion {
+        Ok(Ok(true)) => {
             routes_misc::purge_session_interactions(&id);
             StatusCode::NO_CONTENT.into_response()
         }
-        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError","sessionID":id}))).into_response(),
-        Err(session::SessionError::Storage(m)) => {
+        Ok(Ok(false)) => (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError","sessionID":id}))).into_response(),
+        Ok(Err(session::SessionError::Storage(m))) => {
             (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&e.to_string()))).into_response(),
+        Err(error) => {
+            tracing::error!(%error, session = %id, "session delete blocking task failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(crate::types::err_body("InternalError", "internal server error", Vec::new())),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1156,20 +1196,32 @@ async fn patch_session(State(s): State<AppState>, Path(id): Path<String>, Json(b
         }
     }
     let regenerate_title = body.get("title").and_then(|v| v.as_str()) == Some("");
-    match s.engine.patch_session(&id, &body) {
-        Ok(_) => {
+    let engine = s.engine.clone();
+    let blocking_id = id.clone();
+    let patch_body = body;
+    let patch = tokio::task::spawn_blocking(move || engine.patch_session(&blocking_id, &patch_body)).await;
+    match patch {
+        Ok(Ok(_)) => {
             if regenerate_title {
                 let _ = session::title::generate(&s.engine, &id).await;
             }
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(session::SessionError::NotFound(id)) => {
+        Ok(Err(session::SessionError::NotFound(id))) => {
             (StatusCode::NOT_FOUND, Json(json!({"_tag":"SessionNotFoundError", "sessionID": id}))).into_response()
         }
-        Err(session::SessionError::Storage(m)) => {
+        Ok(Err(session::SessionError::Storage(m))) => {
             (StatusCode::INTERNAL_SERVER_ERROR, Json(crate::types::db_error_body(&m))).into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e.to_string()))).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&e.to_string()))).into_response(),
+        Err(error) => {
+            tracing::error!(%error, session = %id, "session patch blocking task failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(crate::types::err_body("InternalError", "internal server error", Vec::new())),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -2797,32 +2849,51 @@ async fn session_messages(
     };
     let type_filter = query_one(&pairs, "type");
     let cursor = query_one(&pairs, "cursor");
-    match s.engine.list_messages_page_ordered(&id, type_filter, limit, order, cursor) {
-        Err(session::MessageListError::InvalidCursor(m)) => {
-            (StatusCode::BAD_REQUEST, Json(json!({"_tag": "InvalidCursorError", "message": m}))).into_response()
+    let state = s.clone();
+    let engine = s.engine.clone();
+    let blocking_id = id.clone();
+    let blocking_headers = headers;
+    let rendered = tokio::task::spawn_blocking(move || -> axum::response::Response {
+        let invalid = |message: String| (StatusCode::BAD_REQUEST, Json(crate::types::invalid_request(&message))).into_response();
+        match engine.list_messages_page_ordered(&blocking_id, type_filter, limit, order, cursor) {
+            Err(session::MessageListError::InvalidCursor(m)) => {
+                (StatusCode::BAD_REQUEST, Json(json!({"_tag": "InvalidCursorError", "message": m}))).into_response()
+            }
+            Err(session::MessageListError::InvalidType(t)) => invalid(format!("unknown message type: {t:?}")),
+            Err(session::MessageListError::InvalidOrder(o)) => invalid(format!("unknown message order: {o:?}")),
+            Ok(_) if !engine.exists(&blocking_id) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({"_tag": "SessionNotFoundError", "sessionID": blocking_id})),
+            )
+                .into_response(),
+            Ok((data, previous, next)) => {
+                let dir = crate::session::lock_unpoisoned(&state.engine.sessions)
+                    .get(&blocking_id)
+                    .and_then(|st| st.info.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
+                    .unwrap_or_else(|| state.directory.clone());
+                let keep_refs = crate::routes_misc::wants_media_refs(&blocking_headers) && crate::config::experimental_media_blob(&dir);
+                let data: Vec<Value> = data
+                    .iter()
+                    .map(|m| {
+                        let mut w = crate::types::message_wire(m);
+                        crate::routes_misc::media_transform_message(&state, &mut w, keep_refs);
+                        w
+                    })
+                    .collect();
+                Json(json!({"data": data, "cursor": {"previous": previous, "next": next}})).into_response()
+            }
         }
-        Err(session::MessageListError::InvalidType(t)) => invalid(format!("unknown message type: {t:?}")).into_response(),
-        Err(session::MessageListError::InvalidOrder(o)) => invalid(format!("unknown message order: {o:?}")).into_response(),
-        Ok(_) if !s.engine.exists(&id) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({"_tag": "SessionNotFoundError", "sessionID": id})),
-        )
-            .into_response(),
-        Ok((data, previous, next)) => {
-            let dir = crate::session::lock_unpoisoned(&s.engine.sessions)
-                .get(&id)
-                .and_then(|st| st.info.get("directory").and_then(|v| v.as_str()).map(|x| x.to_string()))
-                .unwrap_or_else(|| s.directory.clone());
-            let keep_refs = crate::routes_misc::wants_media_refs(&headers) && crate::config::experimental_media_blob(&dir);
-            let data: Vec<Value> = data
-                .iter()
-                .map(|m| {
-                    let mut w = crate::types::message_wire(m);
-                    crate::routes_misc::media_transform_message(&s, &mut w, keep_refs);
-                    w
-                })
-                .collect();
-            Json(json!({"data": data, "cursor": {"previous": previous, "next": next}})).into_response()
+    })
+    .await;
+    match rendered {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::error!(%error, session = %id, "session messages blocking task failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(crate::types::err_body("InternalError", "internal server error", Vec::new())),
+            )
+                .into_response()
         }
     }
 }
