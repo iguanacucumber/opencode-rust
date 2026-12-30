@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 440" width="1000" height="440" role="img" aria-labelledby="demo-title demo-desc">
   <title id="demo-title">Benchmark comparison: opencode-rust vs official TypeScript server</title>
-  <desc id="demo-desc">Compared with the official TypeScript server v2.6.7, opencode-rust uses 51.5 times less long-context user CPU time, starts 24 times faster, uses 6.8 times less idle RAM, and uses 11.4 times less long-context peak RAM.</desc>
+  <desc id="demo-desc">Compared with the official TypeScript server v2.7.0, opencode-rust uses 44.8 times less long-context user CPU time, starts 13.3 times faster, uses 7.0 times less idle RAM, and uses 10.9 times less long-context peak RAM.</desc>
   <defs>
     <clipPath id="ramIdleRust">
-      <rect x="300" y="282" width="60" height="12">
-        <animate attributeName="width" dur="50s" repeatCount="indefinite" calcMode="discrete" keyTimes="0;0.03353;0.03706;0.04059;0.04412;1" values="0;12;28;44;60;60"/>
+      <rect x="300" y="282" width="76" height="12">
+        <animate attributeName="width" dur="50s" repeatCount="indefinite" calcMode="discrete" keyTimes="0;0.03353;0.03706;0.04059;0.04412;0.04765;1" values="0;12;28;44;60;76;76"/>
       </rect>
     </clipPath>
     <clipPath id="ramIdleOfficial">
@@ -133,30 +133,30 @@
   <text class="muted" x="958" y="48" fill="#8b949e" text-anchor="end">single binary · no Bun or Node</text>
   <line x1="32" y1="68" x2="968" y2="68" stroke="#30363d" stroke-width="2"/>
   <g class="bench">
-    <text class="section" x="38" y="108" fill="#8b949e"><tspan fill="#FF9A62">Rust server</tspan> vs <tspan fill="#4C9AFF">official TypeScript server</tspan> (v2.6.7)</text>
+    <text class="section" x="38" y="108" fill="#8b949e"><tspan fill="#FF9A62">Rust server</tspan> vs <tspan fill="#4C9AFF">official TypeScript server</tspan> (v2.7.0)</text>
     <text class="section" x="958" y="108" fill="#8b949e" text-anchor="end">lower is better</text>
     <text class="metric" x="38" y="150" fill="#e6edf3">User CPU time</text>
-    <text class="speedup" x="38" y="177" fill="#FF9A62">51.5× less CPU</text>
+    <text class="speedup" x="38" y="177" fill="#FF9A62">44.8× less CPU</text>
     <text class="rowlabel" x="210" y="136" fill="#FF9A62">Rust</text>
     <rect x="300" y="124" width="508" height="12" rx="2" fill="#161b22"/>
-    <rect class="bar-rust bar-cpu" x="300" y="124" width="10" height="12" rx="2" fill="#FF7A45"/>
+    <rect class="bar-rust bar-cpu" x="300" y="124" width="11" height="12" rx="2" fill="#FF7A45"/>
     <text class="value" x="840" y="136" fill="#FF9A62">40.0 ms</text>
     <text class="rowlabel" x="210" y="164" fill="#4C9AFF">Official</text>
     <rect x="300" y="152" width="508" height="12" rx="2" fill="#161b22"/>
     <rect class="bar-official" x="300" y="152" width="508" height="12" rx="2" fill="#3178C6"/>
-    <text class="value-official" x="840" y="164" fill="#4C9AFF">2,060.0 ms</text>
+    <text class="value-official" x="840" y="164" fill="#4C9AFF">1,790.0 ms</text>
     <text class="metric" x="38" y="228" fill="#e6edf3">Startup speed</text>
-    <text class="speedup" x="38" y="255" fill="#FF9A62">24× faster</text>
+    <text class="speedup" x="38" y="255" fill="#FF9A62">13.3× faster</text>
     <text class="rowlabel" x="210" y="214" fill="#FF9A62">Rust</text>
     <rect x="300" y="202" width="508" height="12" rx="2" fill="#161b22"/>
-    <rect class="bar-rust bar-speed" x="300" y="202" width="21" height="12" rx="2" fill="#FF7A45"/>
-    <text class="value" x="840" y="214" fill="#FF9A62">6.4 ms</text>
+    <rect class="bar-rust bar-speed" x="300" y="202" width="38" height="12" rx="2" fill="#FF7A45"/>
+    <text class="value" x="840" y="214" fill="#FF9A62">10.6 ms</text>
     <text class="rowlabel" x="210" y="242" fill="#4C9AFF">Official</text>
     <rect x="300" y="230" width="508" height="12" rx="2" fill="#161b22"/>
     <rect class="bar-official" x="300" y="230" width="508" height="12" rx="2" fill="#3178C6"/>
-    <text class="value-official" x="840" y="242" fill="#4C9AFF">153.6 ms</text>
+    <text class="value-official" x="840" y="242" fill="#4C9AFF">140.9 ms</text>
     <text class="metric" x="38" y="306" fill="#e6edf3">Idle RSS</text>
-    <text class="speedup" x="38" y="334" fill="#FF9A62">6.8× less RAM</text>
+    <text class="speedup" x="38" y="334" fill="#FF9A62">7.0× less RAM</text>
     <text class="rowlabel" x="210" y="294" fill="#FF9A62">Rust</text>
     <rect x="300" y="280" width="12" height="12" rx="2" fill="#161b22" stroke="#262c36"/>
     <rect x="316" y="280" width="12" height="12" rx="2" fill="#161b22" stroke="#262c36"/>
@@ -196,7 +196,7 @@
       <rect x="332" y="280" width="12" height="12" rx="2" fill="#FF7A45"/>
       <rect x="348" y="280" width="12" height="12" rx="2" fill="#FF7A45"/>
     </g>
-    <text class="value" x="840" y="294" fill="#FF9A62">20.9 MiB</text>
+    <text class="value" x="840" y="294" fill="#FF9A62">20.4 MiB</text>
     <text class="rowlabel" x="210" y="322" fill="#4C9AFF">Official</text>
     <rect x="300" y="308" width="12" height="12" rx="2" fill="#161b22" stroke="#262c36"/>
     <rect x="316" y="308" width="12" height="12" rx="2" fill="#161b22" stroke="#262c36"/>
@@ -264,9 +264,9 @@
       <rect x="780" y="308" width="12" height="12" rx="2" fill="#3178C6"/>
       <rect x="796" y="308" width="12" height="12" rx="2" fill="#3178C6"/>
     </g>
-    <text class="value-official" x="840" y="322" fill="#4C9AFF">142.1 MiB</text>
+    <text class="value-official" x="840" y="322" fill="#4C9AFF">142.2 MiB</text>
     <text class="metric" x="38" y="384" fill="#e6edf3">Long ctx RSS</text>
-    <text class="speedup" x="38" y="412" fill="#FF9A62">11.4× less RAM</text>
+    <text class="speedup" x="38" y="412" fill="#FF9A62">10.9× less RAM</text>
     <text class="rowlabel" x="210" y="372" fill="#FF9A62">Rust</text>
     <rect x="300" y="358" width="12" height="12" rx="2" fill="#161b22" stroke="#262c36"/>
     <rect x="316" y="358" width="12" height="12" rx="2" fill="#161b22" stroke="#262c36"/>
@@ -305,7 +305,7 @@
       <rect x="316" y="358" width="12" height="12" rx="2" fill="#FF7A45"/>
       <rect x="332" y="358" width="12" height="12" rx="2" fill="#FF7A45"/>
     </g>
-    <text class="value" x="840" y="372" fill="#FF9A62">48.8 MiB</text>
+    <text class="value" x="840" y="372" fill="#FF9A62">46.3 MiB</text>
     <text class="rowlabel" x="210" y="400" fill="#4C9AFF">Official</text>
     <rect x="300" y="386" width="12" height="12" rx="2" fill="#161b22" stroke="#262c36"/>
     <rect x="316" y="386" width="12" height="12" rx="2" fill="#161b22" stroke="#262c36"/>
@@ -373,6 +373,6 @@
       <rect x="780" y="386" width="12" height="12" rx="2" fill="#3178C6"/>
       <rect x="796" y="386" width="12" height="12" rx="2" fill="#3178C6"/>
     </g>
-    <text class="value-official" x="840" y="400" fill="#4C9AFF">558.7 MiB</text>
+    <text class="value-official" x="840" y="400" fill="#4C9AFF">505.0 MiB</text>
   </g>
 </svg>
