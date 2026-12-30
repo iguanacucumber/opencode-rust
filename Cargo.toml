@@ -1,6 +1,6 @@
 [package]
 name = "opencode-rust"
-version = "1.0.0"
+version = "2.7.0"
 edition = "2024"
 rust-version = "1.91"
 description = "Fast low-memory Rust rewrite of OpenCode server (unofficial)"
