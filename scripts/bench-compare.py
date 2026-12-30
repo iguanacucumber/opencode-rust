@@ -316,6 +316,15 @@ def format_bytes(size: int) -> str:
     return f"{size / (1024 * 1024):.1f} MiB"
 
 
+def format_improvement(official: float, rust: float, wording: str) -> str:
+    """Improvement ratio from the displayed (1-decimal) figures."""
+    official_shown = round(official, 1)
+    rust_shown = round(rust, 1)
+    if rust_shown <= 0:
+        return "n/a"
+    return f"{official_shown / rust_shown:.1f}× {wording}"
+
+
 def binary_version(binary: Path) -> str:
     try:
         result = subprocess.run(
@@ -484,16 +493,16 @@ def main() -> int:
         f"isolated empty data dirs, no network, Basic auth on both.",
         "",
         f"| Metric | opencode-rust | official TypeScript server "
-        f"({printed['official_version']}, Bun) |",
-        "|---|---:|---:|",
-        f"| Cold startup → first `/api/info` 200 | {rust['startup_ms']:.1f} ms | {official['startup_ms']:.1f} ms |",
-        f"| Idle RSS (ready + 0.2 s) | {format_mib(rust['idle_kib'])} | {format_mib(official['idle_kib'])} |",
-        f"| RSS after warming `/api/model` | {format_mib(rust['post_warm_kib'])} | {format_mib(official['post_warm_kib'])} |",
-        f"| Binary size | {format_bytes(rust_size)} | {format_bytes(official_size)} |",
-        f"| Long-context workload wall ({workload_label}; median of {args.workload_runs}) | {rust_workload['wall_ms']:.1f} ms | {official_workload['wall_ms']:.1f} ms |",
-        f"| Long-context workload peak RSS | {format_workload_rss(rust_workload, 'peak_rss_kb')} | {format_workload_rss(official_workload, 'peak_rss_kb')} |",
-        f"| Long-context workload final RSS | {format_workload_rss(rust_workload, 'final_rss_kb')} | {format_workload_rss(official_workload, 'final_rss_kb')} |",
-        f"| Long-context workload CPU (user) | {rust_workload['cpu_user_ms']:.1f} ms | {official_workload['cpu_user_ms']:.1f} ms |",
+        f"({printed['official_version']}, Bun) | Improvement |",
+        "|---|---:|---:|---:|",
+        f"| Cold startup → first `/api/info` 200 | {rust['startup_ms']:.1f} ms | {official['startup_ms']:.1f} ms | {format_improvement(official['startup_ms'], rust['startup_ms'], 'faster')} |",
+        f"| Idle RSS (ready + 0.2 s) | {format_mib(rust['idle_kib'])} | {format_mib(official['idle_kib'])} | {format_improvement(official['idle_kib'] / 1024, rust['idle_kib'] / 1024, 'less')} |",
+        f"| RSS after warming `/api/model` | {format_mib(rust['post_warm_kib'])} | {format_mib(official['post_warm_kib'])} | {format_improvement(official['post_warm_kib'] / 1024, rust['post_warm_kib'] / 1024, 'less')} |",
+        f"| Binary size | {format_bytes(rust_size)} | {format_bytes(official_size)} | {format_improvement(official_size / (1024 * 1024), rust_size / (1024 * 1024), 'smaller')} |",
+        f"| Long-context workload wall ({workload_label}; median of {args.workload_runs}) | {rust_workload['wall_ms']:.1f} ms | {official_workload['wall_ms']:.1f} ms | {format_improvement(official_workload['wall_ms'], rust_workload['wall_ms'], 'faster')} |",
+        f"| Long-context workload peak RSS | {format_workload_rss(rust_workload, 'peak_rss_kb')} | {format_workload_rss(official_workload, 'peak_rss_kb')} | {format_improvement(official_workload['peak_rss_kb'] / 1024, rust_workload['peak_rss_kb'] / 1024, 'less')} |",
+        f"| Long-context workload final RSS | {format_workload_rss(rust_workload, 'final_rss_kb')} | {format_workload_rss(official_workload, 'final_rss_kb')} | {format_improvement(official_workload['final_rss_kb'] / 1024, rust_workload['final_rss_kb'] / 1024, 'less')} |",
+        f"| Long-context workload CPU (user) | {rust_workload['cpu_user_ms']:.1f} ms | {official_workload['cpu_user_ms']:.1f} ms | {format_improvement(official_workload['cpu_user_ms'], rust_workload['cpu_user_ms'], 'less')} |",
     ]
     table.extend(
         [

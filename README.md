@@ -43,16 +43,16 @@ Most figures use 5 fresh launches; long-context uses 3. Both servers used isolat
 
 The official TypeScript server was `opencode v2.7.0`, run with Bun. Lower is better in every row.
 
-| Metric | Rust server | Official TypeScript server (v2.7.0, Bun) |
-|---|---:|---:|
-| Cold startup to first `/api/info` 200 | **10.6 ms** | 140.9 ms |
-| Idle RSS (ready + 0.2 s) | **20.4 MiB** | 142.2 MiB |
-| RSS after warming `/api/model` | **20.5 MiB** | 286.2 MiB |
-| Binary size | **29.6 MiB** | 262.0 MiB |
-| Long-context workload wall time (200K ctx, 8 × 256 KB images, 8 parallel subagents; median of 3) | **214.9 ms** | 1,093.0 ms |
-| Long-context workload peak RSS | **46.3 MiB** | 505.0 MiB |
-| Long-context workload final RSS | **41.9 MiB** | 488.2 MiB |
-| Long-context workload CPU (user) | **40.0 ms** | 1,790.0 ms |
+| Metric | Rust server | Official TypeScript server (v2.7.0, Bun) | Improvement |
+|---|---:|---:|---:|
+| Cold startup to first `/api/info` 200 | **10.6 ms** | 140.9 ms | **13.3× faster** |
+| Idle RSS (ready + 0.2 s) | **20.4 MiB** | 142.2 MiB | **7.0× less** |
+| RSS after warming `/api/model` | **20.5 MiB** | 286.2 MiB | **14.0× less** |
+| Binary size | **29.6 MiB** | 262.0 MiB | **8.9× smaller** |
+| Long-context workload wall time (200K ctx, 8 × 256 KB images, 8 parallel subagents; median of 3) | **214.9 ms** | 1,093.0 ms | **5.1× faster** |
+| Long-context workload peak RSS | **46.3 MiB** | 505.0 MiB | **10.9× less** |
+| Long-context workload final RSS | **41.9 MiB** | 488.2 MiB | **11.7× less** |
+| Long-context workload CPU (user) | **40.0 ms** | 1,790.0 ms | **44.8× less** |
 
 Startup runs from spawn to the first authenticated `/api/info` 200. Polling is every 5 ms. RSS comes from `/proc/<pid>/status` `VmRSS`.
 
