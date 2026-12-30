@@ -518,6 +518,52 @@ fn raw_model_settings(compatibility: Option<&Value>, base_url: &str) -> Value {
     Value::Object(settings)
 }
 
+/// Upstream `models-dev.routeCompatibility` extras: take the selected API
+/// route's capabilities and serialize them into compatibility only when
+/// explicitly declared (`supportsEffortUpdates`/`supportsSystemUpdates`) or
+/// non-empty (`supportsToolUpdates`, known kinds deduped in order).
+fn route_compatibility_extras(raw: &impl RawFields) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(api) = raw.field("api").and_then(Value::as_object) else {
+        return out;
+    };
+    let recommended = raw.field("recommended_api").and_then(Value::as_str);
+    let Some(route) = recommended.and_then(|name| api.get(name)).or_else(|| api.values().next()) else {
+        return out;
+    };
+    if route.pointer("/capabilities/effort_updates").and_then(Value::as_bool) == Some(true) {
+        out.insert("supportsEffortUpdates".to_owned(), Value::Bool(true));
+    }
+    if route.pointer("/capabilities/system_updates").and_then(Value::as_bool) == Some(true) {
+        out.insert("supportsSystemUpdates".to_owned(), Value::Bool(true));
+    }
+    let mut updates: Vec<String> = Vec::new();
+    if let Some(items) = route.pointer("/capabilities/tools/updates").and_then(Value::as_array) {
+        for item in items {
+            if let Some(kind) = item.as_str().filter(|kind| matches!(*kind, "add" | "remove" | "replace"))
+                && !updates.iter().any(|existing| existing == kind)
+            {
+                updates.push(kind.to_string());
+            }
+        }
+    }
+    if !updates.is_empty() {
+        out.insert(
+            "supportsToolUpdates".to_owned(),
+            Value::Array(updates.into_iter().map(Value::String).collect()),
+        );
+    }
+    out
+}
+
+fn model_compatibility(raw: &impl RawFields) -> Option<Value> {
+    let mut compatibility = raw.field("compatibility").and_then(Value::as_object).cloned().unwrap_or_default();
+    for (key, value) in route_compatibility_extras(raw) {
+        compatibility.insert(key, value);
+    }
+    (!compatibility.is_empty()).then_some(Value::Object(compatibility))
+}
+
 fn to_model_info_owned(provider: &ProviderCatalog, key: Option<&str>, mut raw: RawModel) -> Option<ModelInfo> {
     let id = value_into_string(raw.id.take()).or_else(|| key.filter(|s| !s.is_empty()).map(str::to_owned))?;
     let name = value_into_string(raw.name.take()).unwrap_or_else(|| id.clone());
@@ -527,7 +573,16 @@ fn to_model_info_owned(provider: &ProviderCatalog, key: Option<&str>, mut raw: R
     let limit = raw.limit.take().filter(|v| !v.is_null()).map(Arc::from);
     let model_type = value_into_string(raw.model_type.take()).unwrap_or_else(|| "chat".to_owned());
     let family = value_into_string(raw.family.take());
-    let settings = raw_model_settings(raw.compatibility.take().as_ref(), provider.base_url);
+    let mut compatibility = raw
+        .compatibility
+        .take()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    for (key, value) in route_compatibility_extras(&raw) {
+        compatibility.insert(key, value);
+    }
+    let compatibility = (!compatibility.is_empty()).then_some(Value::Object(compatibility));
+    let settings = raw_model_settings(compatibility.as_ref(), provider.base_url);
     Some(ModelInfo {
         id: id.clone(),
         model_id: id,
@@ -579,7 +634,7 @@ fn to_model_info(provider: &ProviderCatalog, key: Option<&str>, raw: &impl RawFi
             .map(|s| s.to_owned()),
         name,
         package: Some(provider.package.to_owned()),
-        settings: raw_model_settings(raw.field("compatibility"), provider.base_url).into(),
+        settings: raw_model_settings(model_compatibility(raw).as_ref(), provider.base_url).into(),
         headers: provider.headers.clone().into(),
         capabilities: capabilities_for(raw).into(),
         variants: variants_for(raw, provider.package),
@@ -1385,6 +1440,8 @@ impl<'de> serde::de::Visitor<'de> for ModelsVisitor<'_> {
 struct RawModel {
     id: Option<Value>,
     compatibility: Option<Value>,
+    api: Option<Value>,
+    recommended_api: Option<Value>,
     name: Option<Value>,
     model_type: Option<Value>,
     family: Option<Value>,
@@ -1408,6 +1465,8 @@ impl RawFields for RawModel {
         match key {
             "id" => self.id.as_ref(),
             "compatibility" => self.compatibility.as_ref(),
+            "api" => self.api.as_ref(),
+            "recommended_api" => self.recommended_api.as_ref(),
             "name" => self.name.as_ref(),
             "type" => self.model_type.as_ref(),
             "family" => self.family.as_ref(),
@@ -1473,6 +1532,8 @@ impl<'de> serde::de::Visitor<'de> for ModelVisitor<'_> {
             match field.as_str() {
                 "id" => raw.id = Some(map.next_value()?),
                 "compatibility" => raw.compatibility = Some(map.next_value()?),
+                "api" => raw.api = Some(map.next_value()?),
+                "recommended_api" => raw.recommended_api = Some(map.next_value()?),
                 "name" => raw.name = Some(map.next_value()?),
                 "type" => raw.model_type = Some(map.next_value()?),
                 "family" => raw.family = Some(map.next_value()?),
@@ -4208,5 +4269,36 @@ mod voice_catalog_tests {
             .expect("openrouter model");
         let ids: Vec<&str> = non_responses.variants.iter().filter_map(|v| v["id"].as_str()).collect();
         assert_eq!(ids, ["disabled", "low", "high"]);
+    }
+
+    #[test]
+    fn route_capabilities_add_effort_system_and_tool_update_compatibility() {
+        let payload = json!({
+            "opencode-go": {"models": {
+                "m": {
+                    "id": "m",
+                    "api": {
+                        "responses": {
+                            "capabilities": {
+                                "effort_updates": true,
+                                "system_updates": true,
+                                "tools": {"updates": ["add", "remove", "add", "bogus"]}
+                            }
+                        }
+                    },
+                    "recommended_api": "responses"
+                },
+                "plain": {"id": "plain"}
+            }}
+        });
+        let models = parse_models_dev(&payload);
+        let find_model = |id: &str| models.iter().find(|model| model.id == id).expect("model");
+        let compat = &find_model("m").settings["compatibility"];
+        assert_eq!(compat["supportsEffortUpdates"], json!(true));
+        assert_eq!(compat["supportsSystemUpdates"], json!(true));
+        assert_eq!(compat["supportsToolUpdates"], json!(["add", "remove"]));
+        assert!(find_model("plain").settings.get("compatibility").is_none());
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        assert_eq!(parse_models_dev_bytes(&bytes).unwrap(), models);
     }
 }

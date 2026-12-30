@@ -1650,7 +1650,7 @@ pub(crate) enum RefreshCredentialError {
     NoClient,
     /// The authorization server rejected the refresh token or client
     /// (`invalid_grant`/`invalid_client`); the credential must be removed.
-    Revoked,
+    Revoked { client: bool },
     /// Transport, HTTP 5xx, timeout, malformed response, or issuer mismatch:
     /// keep the stored credential.
     Unavailable,
@@ -1795,8 +1795,9 @@ pub(crate) async fn refresh_mcp_credential(
         }
         Err(error) => {
             let lower = error.to_ascii_lowercase();
-            if lower.contains("invalid_grant") || lower.contains("invalid_client") || lower.contains("unauthorized_client") {
-                Err(RefreshCredentialError::Revoked)
+            let client = lower.contains("invalid_client") || lower.contains("unauthorized_client");
+            if lower.contains("invalid_grant") || client {
+                Err(RefreshCredentialError::Revoked { client })
             } else {
                 Err(RefreshCredentialError::Unavailable)
             }

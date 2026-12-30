@@ -14,7 +14,7 @@ pub const PATH_ACTIONS: &[&str] = &["external_directory", "read", "edit"];
 /// Actions only an allow rule naming them grants, such as one saved by
 /// "Allow always". A blanket allow asks for them instead; deny/ask rules
 /// still apply (upstream `explicitActions`).
-pub const EXPLICIT_ACTIONS: &[&str] = &["artifact_publish"];
+pub const EXPLICIT_ACTIONS: &[&str] = &["artifact_publish", "handoff"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
@@ -123,6 +123,100 @@ fn ignores_case(action: &str) -> bool {
     cfg!(target_os = "macos") && PATH_ACTIONS.contains(&action)
 }
 
+fn ignores_case_resource(action: &str, resource: &str) -> bool {
+    if ignores_case(action) {
+        return true;
+    }
+    let bytes = resource.as_bytes();
+    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\'))
+        || resource.starts_with("//")
+        || resource.starts_with("\\\\")
+        || is_windows_environment_resource(resource)
+}
+
+fn split_environment_prefix(resource: &str) -> Option<(&str, &str)> {
+    let colon = resource.find(':')?;
+    if colon <= 1 {
+        return None;
+    }
+    let prefix = &resource[..colon];
+    let machine = {
+        let mut chars = prefix.chars();
+        chars.next().is_some_and(|ch| ch.is_ascii_alphanumeric()) && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    };
+    if prefix == "local" || prefix.starts_with("wrk_") || machine {
+        Some((prefix, &resource[colon + 1..]))
+    } else {
+        None
+    }
+}
+
+/// True when `resource` has a `local:`, `wrk_…:`, or machine-name prefix
+/// followed by a rooted Windows or UNC path.
+pub fn is_windows_environment_resource(resource: &str) -> bool {
+    let Some((_, rest)) = split_environment_prefix(resource) else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\'))
+        || rest.starts_with("//")
+        || rest.starts_with("\\\\")
+}
+
+fn has_uri_scheme(resource: &str) -> bool {
+    let Some(position) = resource.find("://") else {
+        return false;
+    };
+    if position == 0 {
+        return false;
+    }
+    let scheme = &resource[..position];
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|ch| ch.is_ascii_alphabetic()) && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+}
+
+/// Fallback lexical absolute aliases for relative `read`/`edit` resources
+/// (upstream `Permission.pathAliases`).
+pub fn path_aliases(directory: &std::path::Path, resource: &str, cross_environment: bool) -> Vec<String> {
+    if resource.is_empty() || is_universal_pattern(resource) || has_uri_scheme(resource) || std::path::Path::new(resource).is_absolute() {
+        return Vec::new();
+    }
+    if cross_environment && (split_environment_prefix(resource).is_some() || is_windows_environment_resource(resource)) {
+        return Vec::new();
+    }
+    let mut resolved = std::path::PathBuf::new();
+    for component in directory.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            other => resolved.push(other.as_os_str()),
+        }
+    }
+    for component in std::path::Path::new(resource).components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+            other => resolved.push(other.as_os_str()),
+        }
+    }
+    let formatted = resolved.to_string_lossy().replace('\\', "/");
+    if formatted == resource { Vec::new() } else { vec![formatted] }
+}
+
+/// Resource plus any aliases, matched alongside it (upstream `candidates`).
+pub fn candidate_resources(resource: &str, aliases: Option<&dyn Fn(&str) -> Vec<String>>) -> Vec<String> {
+    let mut out = vec![resource.to_string()];
+    if let Some(aliases) = aliases {
+        out.extend(aliases(resource));
+    }
+    out
+}
+
 /// Match `input` against `pattern` like upstream `Wildcard.match`: `*`
 /// matches any run, `?` one character, backslashes normalize to `/`, and a
 /// trailing `" *"` compiles as an optional `( .*)?` suffix.
@@ -187,45 +281,65 @@ fn matches_action(rule: &Rule, action: &str) -> bool {
     wildcard_match(action, &rule.action, cfg!(target_os = "windows"))
 }
 
-fn match_last(rules: &[Rule], action: &str, resource: &str) -> Option<Rule> {
-    let ignore_case = ignores_case(action);
+fn match_last(rules: &[Rule], action: &str, resource: &str, aliases: Option<&dyn Fn(&str) -> Vec<String>>) -> Option<Rule> {
+    let candidates = candidate_resources(resource, aliases);
     rules
         .iter()
         .rev()
-        .find(|rule| matches_action(rule, action) && wildcard_match(resource, &rule.resource, ignore_case))
+        .find(|rule| {
+            matches_action(rule, action)
+                && candidates
+                    .iter()
+                    .any(|candidate| wildcard_match(candidate, &rule.resource, ignores_case_resource(action, candidate)))
+        })
         .cloned()
 }
 
-fn evaluate_rule(policy: &Policy, action: &str, resource: &str) -> Option<Rule> {
+fn evaluate_rule(policy: &Policy, action: &str, resource: &str, aliases: Option<&dyn Fn(&str) -> Vec<String>>) -> Option<Rule> {
     match policy {
-        Policy::Rules(rules) => match_last(rules, action, resource),
-        Policy::Override { base, next } => match_last(next, action, resource).or_else(|| evaluate_rule(base, action, resource)),
+        Policy::Rules(rules) => match_last(rules, action, resource, aliases),
+        Policy::Override { base, next } => {
+            match_last(next, action, resource, aliases).or_else(|| evaluate_rule(base, action, resource, aliases))
+        }
         Policy::Fallback { base, secondary } => {
-            let primary = evaluate_rule(base, action, resource);
+            let primary = evaluate_rule(base, action, resource, aliases);
             if primary.as_ref().is_some_and(|rule| rule.effect != "ask") {
                 return primary;
             }
-            evaluate_rule(secondary, action, resource).or(primary)
+            evaluate_rule(secondary, action, resource, aliases).or(primary)
         }
     }
 }
 
+pub fn evaluate_with_aliases(policy: &Policy, action: &str, resource: &str, aliases: Option<&dyn Fn(&str) -> Vec<String>>) -> Rule {
+    evaluate_rule(policy, action, resource, aliases).unwrap_or_else(|| Rule::new(action, "*", "ask"))
+}
+
 pub fn evaluate(policy: &Policy, action: &str, resource: &str) -> Rule {
-    evaluate_rule(policy, action, resource).unwrap_or_else(|| Rule::new(action, "*", "ask"))
+    evaluate_with_aliases(policy, action, resource, None)
 }
 
 /// Combine resource evaluations under the effect lattice (`deny > ask > allow`).
 /// An empty resource list yields `allow` (no rule asked or denied).
-pub fn evaluate_all(policy: &Policy, action: &str, resources: &[String]) -> String {
+pub fn evaluate_all_with_aliases(
+    policy: &Policy,
+    action: &str,
+    resources: &[String],
+    aliases: Option<&dyn Fn(&str) -> Vec<String>>,
+) -> String {
     let mut ask = false;
     for resource in resources {
-        match evaluate(policy, action, resource).effect.as_str() {
+        match evaluate_with_aliases(policy, action, resource, aliases).effect.as_str() {
             "deny" => return "deny".to_string(),
             "ask" => ask = true,
             _ => {}
         }
     }
     if ask { "ask".to_string() } else { "allow".to_string() }
+}
+
+pub fn evaluate_all(policy: &Policy, action: &str, resources: &[String]) -> String {
+    evaluate_all_with_aliases(policy, action, resources, None)
 }
 
 fn fold_reachable(initial: BTreeSet<String>, rules: &[Rule], action: &str) -> BTreeSet<String> {
@@ -415,6 +529,29 @@ pub fn evaluate_unattended(
     policy_ask: bool,
     unattended: Option<&[Rule]>,
 ) -> UnattendedDecision {
+    evaluate_unattended_with_aliases(
+        action,
+        resources,
+        effective,
+        pre_hook_effect,
+        hook_effect,
+        policy_ask,
+        unattended,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_unattended_with_aliases(
+    action: &str,
+    resources: &[String],
+    effective: &Policy,
+    pre_hook_effect: &str,
+    hook_effect: &str,
+    policy_ask: bool,
+    unattended: Option<&[Rule]>,
+    aliases: Option<&dyn Fn(&str) -> Vec<String>>,
+) -> UnattendedDecision {
     let unattended_message = format!("Permission {action} needs approval, and nobody is present to give it");
     if hook_effect != "deny" && policy_ask {
         return match unattended {
@@ -439,7 +576,7 @@ pub fn evaluate_unattended(
     } else {
         from_rules(rules)
     };
-    if (pre_hook_effect == "ask" || !resources.is_empty()) && evaluate_all(&settled, action, resources) == "allow" {
+    if (pre_hook_effect == "ask" || !resources.is_empty()) && evaluate_all_with_aliases(&settled, action, resources, aliases) == "allow" {
         UnattendedDecision::Allow
     } else {
         UnattendedDecision::Deny {
@@ -459,6 +596,37 @@ mod tests {
     fn evaluate_with(base: Policy, action: &str, resources: &[&str]) -> String {
         let resources: Vec<String> = resources.iter().map(|resource| (*resource).to_string()).collect();
         evaluate_all(&base, action, &resources)
+    }
+
+    #[test]
+    fn lexical_aliases_match_absolute_rules_and_skip_other_resources() {
+        let dir = std::path::Path::new("/project/sub");
+        assert_eq!(path_aliases(dir, "secret.json", false), vec!["/project/sub/secret.json"]);
+        assert_eq!(path_aliases(dir, "../other/secret.json", false), vec!["/project/other/secret.json"]);
+        assert!(path_aliases(dir, "/abs/secret.json", false).is_empty());
+        assert!(path_aliases(dir, "*", false).is_empty());
+        assert!(path_aliases(dir, "skill://guide/ref.md", false).is_empty());
+        assert!(path_aliases(dir, "gpu:/work/a", true).is_empty());
+        assert!(path_aliases(dir, "local:C:/a", true).is_empty());
+        assert!(path_aliases(dir, "wrk_abc:C:/a", true).is_empty());
+        assert!(is_windows_environment_resource("local:C:/a"));
+        assert!(is_windows_environment_resource(r"gpu:\\server\share"));
+        assert!(is_windows_environment_resource("wrk_abc:C:/a"));
+        assert!(!is_windows_environment_resource("wrk_abc:/a"));
+        assert!(!is_windows_environment_resource("gpu:/a"));
+        assert!(ignores_case_resource("read", "gpu:C:/Secret"));
+        assert!(!ignores_case_resource("read", "wrk_abc:/Secret"));
+
+        let policy = from_rules(vec![rule("read", "/project/other/*", "deny")]);
+        let aliases = |resource: &str| path_aliases(std::path::Path::new("/project/sub"), resource, false);
+        assert_eq!(
+            evaluate_with_aliases(&policy, "read", "../other/secret.json", Some(&aliases)).effect,
+            "deny"
+        );
+        let mut resources = vec!["../other/secret.json".to_string()];
+        assert_eq!(evaluate_all_with_aliases(&policy, "read", &resources, Some(&aliases)), "deny");
+        resources[0] = "public.json".to_string();
+        assert_eq!(evaluate_all_with_aliases(&policy, "read", &resources, Some(&aliases)), "ask");
     }
 
     #[test]

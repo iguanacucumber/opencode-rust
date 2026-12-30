@@ -3,7 +3,7 @@
 # Bash only. This script never runs tests itself: --run-a/--run-b/--run-c
 # exec the respective delegate scripts (scripts/upstream-{a,b,c}.sh).
 #
-# Embedded list refreshed 2026-12-27 from upstream v2.6.7
+# Embedded list refreshed 2026-12-27 from upstream v2.6.7; v2.7.0 keeps the same 75 server test files
 #   ls /tmp/opencode/upstream/packages/server/test/*.test.ts   (75 files)
 # Historical v2.5.1 derivation (69 files) and classification counts in the
 # comments below are kept for context; new v2.6.7 rows are marked NOT-RUN

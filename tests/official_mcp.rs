@@ -1985,15 +1985,25 @@ fn codemode_opencode_scheme_self_router_with_credential() {
     let location_dir = extract_string_field(&body, "directory");
     assert_eq!(location_dir, directory, "codemode /api/location directory: {body}");
 
-    let (status, body) = codemode_fetch(format!(r#"{{"url":"opencode:///api/session/current","sessionID":"{parent_id}"}}"#));
-    assert_eq!(status, 200, "codemode GET /api/session/current envelope: {body}");
-    let current_id = extract_string_field(&body, "id");
-    assert_eq!(current_id, parent_id, "codemode current must rewrite to calling session: {body}");
+    for (method, path) in [
+        ("GET", "/api/credential"),
+        ("POST", "/api/pair"),
+        ("POST", "/api/experimental/generate"),
+        ("GET", "/api/CREDENTIAL"),
+        ("GET", "/api/session/ACTIVE"),
+        ("GET", "/api/vcs/STATUS"),
+    ] {
+        let payload = format!(r#"{{"url":"opencode://{path}","method":"{method}","sessionID":"{parent_id}"}}"#);
+        let (status, body) = codemode_fetch(payload);
+        assert!(
+            (status >= 400 || extract_int_field(&body, "status") >= 400),
+            "codemode blocked {method} {path}: outer {status} {body}"
+        );
+    }
 
     let child_payload =
-        r#"{"url":"opencode:///api/session","method":"POST","sessionID":"__PARENT__","body":{"title":"child","parentID":"__CURRENT__"}}"#
-            .replace("__PARENT__", &parent_id)
-            .replace("__CURRENT__", &current_id);
+        r#"{"url":"opencode:///api/session","method":"POST","sessionID":"__PARENT__","body":{"title":"child","parentID":"__PARENT__"}}"#
+            .replace("__PARENT__", &parent_id);
     let (status, body) = codemode_fetch(child_payload);
     assert_eq!(status, 200, "codemode POST /api/session child envelope: {body}");
     let child_title = extract_string_field(&body, "title");

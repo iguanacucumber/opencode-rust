@@ -3404,3 +3404,485 @@ export default Plugin.define({
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn side_threads_fork_hide_metadata_and_handoff_to_main() {
+    let root = move_temp_root("side");
+    let engine = engine_at(&root.display().to_string());
+    let parent = engine
+        .create_session_with(CreateSessionInput {
+            title: Some("Main".to_string()),
+            ..Default::default()
+        })
+        .expect("create parent");
+    let parent_id = parent["id"].as_str().unwrap().to_string();
+    engine
+        .add_synthetic_full(None, &parent_id, "main context".to_string(), None, None)
+        .unwrap();
+
+    let thread = engine.create_side(&parent_id, "  How   does   it work? ").expect("create side");
+    let thread_id = thread["id"].as_str().unwrap().to_string();
+    assert_eq!(thread["title"], "How does it work?");
+    assert_eq!(thread["fork"]["sessionID"], parent_id);
+    assert_eq!(thread["fork"]["boundary"]["type"], "through");
+    assert_eq!(thread["metadata"][side::METADATA_KEY], true);
+    assert!(engine.is_side_session(&thread_id));
+    assert_eq!(engine.side_parent(&thread_id).as_deref(), Some(parent_id.as_str()));
+
+    let wire = crate::types::session_info_wire(&thread);
+    assert!(wire.get("metadata").is_none(), "hidden side marker stripped: {wire}");
+    let list = engine.list_sides(&parent_id).expect("list sides");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], thread_id);
+
+    let messages = engine.messages(&thread_id);
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.get("text").and_then(Value::as_str) == Some("main context"))
+    );
+    let notice = messages
+        .iter()
+        .find(|m| m.pointer("/metadata/notice").and_then(Value::as_str) == Some(side::NOTICE_KIND))
+        .expect("side notice");
+    assert_eq!(notice["description"], side::NOTICE_DESCRIPTION);
+    assert_eq!(side::own_start(messages.iter()), messages.iter().position(|m| m == notice).unwrap());
+
+    let question_created = now_ms() + 1;
+    engine
+        .db
+        .insert_message(
+            &thread_id,
+            &serde_json::json!({
+                "id": "msg_side_question",
+                "sessionID": thread_id,
+                "type": "user",
+                "role": "user",
+                "text": "Rename it to render",
+                "time": {"created": question_created}
+            }),
+        )
+        .unwrap();
+    engine
+        .execute_handoff_tool(&parent_id, &serde_json::json!({"message": "nope"}))
+        .expect_err("handoff outside side thread fails");
+    assert_eq!(
+        engine.execute_handoff_tool(&thread_id, &serde_json::json!({"message": "Rename foo to render"})),
+        Ok("Sent to the main agent. It reads the message once it finishes its current work.".to_string())
+    );
+    let main_messages = engine.messages(&parent_id);
+    let handoff = main_messages
+        .iter()
+        .rev()
+        .find(|m| m.pointer("/metadata/source").and_then(Value::as_str) == Some("btw"))
+        .expect("handoff synthetic on main");
+    assert_eq!(handoff["metadata"]["sideID"], thread_id);
+    assert_eq!(handoff["description"], "/btw · Rename foo to render");
+    let text = handoff["text"].as_str().unwrap();
+    assert!(text.contains("<user-messages>\nRename it to render\n</user-messages>"), "{text}");
+    assert!(text.contains("<handoff>\nRename foo to render\n</handoff>"), "{text}");
+    assert!(!text.contains("main context"));
+
+    let dest = move_temp_root("side-dest");
+    engine.move_session(&parent_id, dest.display().to_string()).expect("move parent");
+    let moved_side = engine.get(&thread_id).expect("side moved");
+    assert_eq!(
+        location_of(&engine, &thread_id),
+        std::fs::canonicalize(&dest).unwrap().display().to_string()
+    );
+    assert_eq!(moved_side["projectID"], engine.get(&parent_id).unwrap()["projectID"]);
+
+    assert_eq!(engine.delete(&parent_id).unwrap(), true);
+    assert!(!engine.exists(&thread_id), "parent delete removes side thread");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dest);
+}
+
+#[tokio::test]
+async fn location_reload_cancels_pending_permission_and_continues_turn() {
+    let root = std::env::temp_dir().join(format!("opencode-rust-session-reload-{}-{}", std::process::id(), now_ms()));
+    std::fs::create_dir_all(&root).unwrap();
+    let responses = Arc::new(Mutex::new(vec![
+        vec![
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                id: Some("call_shell".to_string()),
+                name: Some("bash".to_string()),
+                args_delta: serde_json::json!({"command": "echo reload-marker"}).to_string(),
+            },
+            StreamEvent::Done {
+                finish_reason: Some("tool-calls".to_string()),
+            },
+        ],
+        vec![
+            StreamEvent::TextDelta("continued".to_string()),
+            StreamEvent::Done {
+                finish_reason: Some("stop".to_string()),
+            },
+        ],
+    ]));
+    let provider = PluginLoopProvider {
+        responses,
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let model: ModelInfo = serde_json::from_value(serde_json::json!({
+        "id": "mock", "modelID": "mock", "providerID": "mock", "type": "chat", "name": "Mock",
+        "settings": {}, "headers": {}, "capabilities": {}, "variants": []
+    }))
+    .unwrap();
+    let registry = Arc::new(Registry {
+        providers: vec![Arc::new(provider.clone())],
+        infos: Vec::new(),
+        models: std::sync::RwLock::new(vec![model]),
+    });
+    let engine = Arc::new(Engine::new(
+        registry,
+        EventBus::new(),
+        Arc::new(Db::in_memory().unwrap()),
+        root.display().to_string(),
+    ));
+    engine.attach_runtime(&engine, Arc::new(crate::job::JobStore::new()));
+    let info = engine
+        .create_session_with(CreateSessionInput {
+            location: Some(serde_json::json!({"directory": root.display().to_string()})),
+            model: Some(serde_json::json!({"providerID": "mock", "id": "mock"})),
+            permissions: Some(serde_json::json!([{"action": "shell", "resource": "*", "effect": "ask"}])),
+            ..Default::default()
+        })
+        .unwrap();
+    let id = info["id"].as_str().unwrap().to_string();
+    let run_engine = Arc::clone(&engine);
+    let run_id = id.clone();
+    let task = tokio::spawn(async move { run_engine.run_prompt(&run_id, "run it".to_string()).await });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let pending = crate::routes_misc::lock_permission_requests()
+            .iter()
+            .any(|entry| entry.get("sessionID").and_then(Value::as_str) == Some(id.as_str()));
+        if pending {
+            break;
+        }
+        assert!(Instant::now() < deadline, "permission request was never published");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    engine.cancel_pending_interactions_for_directories(&[root.display().to_string()]);
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("prompt loop timed out after reload")
+        .expect("prompt task panicked");
+    assert!(result.is_ok(), "prompt run failed: {result:?}");
+
+    let messages = engine.messages(&id);
+    let tool_part = messages
+        .iter()
+        .flat_map(|message| message.get("content").and_then(Value::as_array).cloned().unwrap_or_default())
+        .find(|part| part.get("name").and_then(Value::as_str) == Some("bash"))
+        .expect("bash tool part");
+    assert_eq!(tool_part.pointer("/state/status").and_then(Value::as_str), Some("error"));
+    assert_eq!(
+        tool_part.pointer("/state/error/type").and_then(Value::as_str),
+        Some("tool.interrupted")
+    );
+    assert_eq!(
+        tool_part.pointer("/state/error/message").and_then(Value::as_str),
+        Some("Permission request cancelled because the location shut down.")
+    );
+    let notice = messages
+        .iter()
+        .find(|message| message.pointer("/metadata/notice").and_then(Value::as_str) == Some("reload"))
+        .expect("reload continuation notice");
+    assert_eq!(notice["description"], "Continuing after reload");
+    assert_eq!(notice["text"], CONTINUE_AFTER_RELOAD);
+
+    let requests = provider.requests.lock().unwrap_or_else(|err| err.into_inner());
+    assert_eq!(requests.len(), 2, "loaded model request continues after reload");
+    let second = &requests[1].0;
+    assert!(second.iter().any(|message| message.role == "tool"
+        && message.content.as_ref().is_some_and(|content| {
+            content
+                .to_string()
+                .contains("Permission request cancelled because the location shut down.")
+        })));
+    assert!(second.iter().any(|message| {
+        message
+            .content
+            .as_ref()
+            .is_some_and(|content| content.to_string().contains(CONTINUE_AFTER_RELOAD))
+    }));
+    assert!(engine.list_inbox(&id).is_empty());
+    drop(requests);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn location_reload_cancels_pending_question_and_continues_turn() {
+    let root = std::env::temp_dir().join(format!("opencode-rust-session-reload-question-{}-{}", std::process::id(), now_ms()));
+    std::fs::create_dir_all(&root).unwrap();
+    let responses = Arc::new(Mutex::new(vec![
+        vec![
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                id: Some("call_question".to_string()),
+                name: Some("question".to_string()),
+                args_delta: serde_json::json!({
+                    "questions": [{
+                        "question": "Pick one?",
+                        "header": "Choice",
+                        "options": [{"label": "Yes", "description": "Affirmative"}]
+                    }]
+                })
+                .to_string(),
+            },
+            StreamEvent::Done {
+                finish_reason: Some("tool-calls".to_string()),
+            },
+        ],
+        vec![
+            StreamEvent::TextDelta("continued after question".to_string()),
+            StreamEvent::Done {
+                finish_reason: Some("stop".to_string()),
+            },
+        ],
+    ]));
+    let provider = PluginLoopProvider {
+        responses,
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let model: ModelInfo = serde_json::from_value(serde_json::json!({
+        "id": "mock", "modelID": "mock", "providerID": "mock", "type": "chat", "name": "Mock",
+        "settings": {}, "headers": {}, "capabilities": {}, "variants": []
+    }))
+    .unwrap();
+    let registry = Arc::new(Registry {
+        providers: vec![Arc::new(provider.clone())],
+        infos: Vec::new(),
+        models: std::sync::RwLock::new(vec![model]),
+    });
+    let engine = Arc::new(Engine::new(
+        registry,
+        EventBus::new(),
+        Arc::new(Db::in_memory().unwrap()),
+        root.display().to_string(),
+    ));
+    engine.attach_runtime(&engine, Arc::new(crate::job::JobStore::new()));
+    let info = engine
+        .create_session_with(CreateSessionInput {
+            location: Some(serde_json::json!({"directory": root.display().to_string()})),
+            model: Some(serde_json::json!({"providerID": "mock", "id": "mock"})),
+            permissions: Some(serde_json::json!([{"action": "question", "resource": "*", "effect": "allow"}])),
+            ..Default::default()
+        })
+        .unwrap();
+    let id = info["id"].as_str().unwrap().to_string();
+    let run_engine = Arc::clone(&engine);
+    let run_id = id.clone();
+    let task = tokio::spawn(async move { run_engine.run_prompt(&run_id, "ask me".to_string()).await });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let form_id = loop {
+        let pending = crate::routes_misc::lock_forms()
+            .iter()
+            .find(|entry| {
+                entry.get("sessionID").and_then(Value::as_str) == Some(id.as_str())
+                    && entry.pointer("/state/status").and_then(Value::as_str) == Some("pending")
+            })
+            .and_then(|entry| entry.get("id").and_then(Value::as_str).map(str::to_string));
+        if let Some(form_id) = pending {
+            break form_id;
+        }
+        assert!(Instant::now() < deadline, "question form was never published");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    engine.cancel_pending_interactions_for_directories(&[root.display().to_string()]);
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("prompt loop timed out after reload")
+        .expect("prompt task panicked");
+    assert!(result.is_ok(), "prompt run failed: {result:?}");
+
+    let form = crate::routes_misc::find_owned_form(&id, &form_id).expect("form retained");
+    assert_eq!(form.pointer("/state/status").and_then(Value::as_str), Some("cancelled"));
+    assert!(
+        form.pointer("/state/message").is_none(),
+        "reload must not leak a shutdown message into form state: {form}"
+    );
+    let messages = engine.messages(&id);
+    let tool_part = messages
+        .iter()
+        .flat_map(|message| message.get("content").and_then(Value::as_array).cloned().unwrap_or_default())
+        .find(|part| part.get("name").and_then(Value::as_str) == Some("question"))
+        .expect("question tool part");
+    assert_eq!(tool_part.pointer("/state/status").and_then(Value::as_str), Some("error"));
+    assert_eq!(
+        tool_part.pointer("/state/error/type").and_then(Value::as_str),
+        Some("tool.interrupted")
+    );
+    assert_eq!(
+        tool_part.pointer("/state/error/message").and_then(Value::as_str),
+        Some("Interaction cancelled because the location shut down")
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.pointer("/metadata/notice").and_then(Value::as_str) == Some("reload")),
+        "reload continuation notice missing"
+    );
+    let requests = provider.requests.lock().unwrap_or_else(|err| err.into_inner());
+    assert_eq!(requests.len(), 2, "question turn should continue after reload");
+    drop(requests);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn empty_tool_calls_finish_triggers_empty_response_continuation() {
+    let root = std::env::temp_dir().join(format!("opencode-rust-session-empty-toolcalls-{}-{}", std::process::id(), now_ms()));
+    std::fs::create_dir_all(&root).unwrap();
+    let responses = Arc::new(Mutex::new(vec![
+        vec![StreamEvent::Done {
+            finish_reason: Some("tool-calls".to_string()),
+        }],
+        vec![
+            StreamEvent::TextDelta("visible reply".to_string()),
+            StreamEvent::Done {
+                finish_reason: Some("stop".to_string()),
+            },
+        ],
+    ]));
+    let provider = PluginLoopProvider {
+        responses,
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let model: ModelInfo = serde_json::from_value(serde_json::json!({
+        "id": "mock", "modelID": "mock", "providerID": "mock", "type": "chat", "name": "Mock",
+        "settings": {}, "headers": {}, "capabilities": {}, "variants": []
+    }))
+    .unwrap();
+    let registry = Arc::new(Registry {
+        providers: vec![Arc::new(provider.clone())],
+        infos: Vec::new(),
+        models: std::sync::RwLock::new(vec![model]),
+    });
+    let engine = Arc::new(Engine::new(
+        registry,
+        EventBus::new(),
+        Arc::new(Db::in_memory().unwrap()),
+        root.display().to_string(),
+    ));
+    engine.attach_runtime(&engine, Arc::new(crate::job::JobStore::new()));
+    let info = engine
+        .create_session_with(CreateSessionInput {
+            location: Some(serde_json::json!({"directory": root.display().to_string()})),
+            model: Some(serde_json::json!({"providerID": "mock", "id": "mock"})),
+            ..Default::default()
+        })
+        .unwrap();
+    let id = info["id"].as_str().unwrap().to_string();
+    let result = engine.run_prompt(&id, "say something".to_string()).await;
+    assert!(result.is_ok(), "prompt run failed: {result:?}");
+    let requests = provider.requests.lock().unwrap_or_else(|err| err.into_inner());
+    assert_eq!(requests.len(), 2, "empty tool-calls finish must continue once");
+    assert!(requests[1].0.iter().any(|message| {
+        message
+            .content
+            .as_ref()
+            .is_some_and(|content| content.to_string().contains(EMPTY_RESPONSE_CONTINUATION))
+    }));
+    drop(requests);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn tool_updates_session_records_marker_and_replays_baseline() {
+    let root = std::env::temp_dir().join(format!("opencode-rust-session-tool-updates-{}-{}", std::process::id(), now_ms()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("opencode.json"), r#"{"experimental":{"tool_updates":true}}"#).unwrap();
+    let provider = PluginLoopProvider {
+        responses: Arc::new(Mutex::new(Vec::new())),
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let model: ModelInfo = serde_json::from_value(serde_json::json!({
+        "id": "mock", "modelID": "mock", "providerID": "mock", "type": "chat", "name": "Mock",
+        "settings": {"compatibility": {"supportsToolUpdates": ["add", "remove", "replace"]}},
+        "headers": {}, "capabilities": {}, "variants": []
+    }))
+    .unwrap();
+    let registry = Arc::new(Registry {
+        providers: vec![Arc::new(provider.clone())],
+        infos: Vec::new(),
+        models: std::sync::RwLock::new(vec![model]),
+    });
+    let db = Arc::new(Db::in_memory().unwrap());
+    let engine = Arc::new(Engine::new(registry, EventBus::new(), Arc::clone(&db), root.display().to_string()));
+    engine.attach_runtime(&engine, Arc::new(crate::job::JobStore::new()));
+    let info = engine
+        .create_session_with(CreateSessionInput {
+            location: Some(serde_json::json!({"directory": root.display().to_string()})),
+            model: Some(serde_json::json!({"providerID": "mock", "id": "mock"})),
+            permissions: Some(serde_json::json!([{"action":"*","resource":"*","effect":"allow"}])),
+            ..Default::default()
+        })
+        .unwrap();
+    let id = info["id"].as_str().unwrap().to_string();
+
+    engine.run_prompt(&id, "first".to_string()).await.expect("first prompt");
+    let (stored_model, epoch_start, baseline_json, changes_json) =
+        db.load_tool_state(&id).expect("load tool state").expect("tool state persisted");
+    assert_eq!(stored_model, "mock/mock");
+    assert_eq!(changes_json, "[]");
+    let baseline: Vec<Value> = serde_json::from_str(&baseline_json).expect("baseline JSON");
+    let first_tools = provider.requests.lock().unwrap()[0].1.clone();
+    let mut entries: Vec<Value> = Vec::new();
+    let mut removed_tool: Option<ToolDef> = None;
+    for tool in &first_tools {
+        if tool.name == "list" && removed_tool.is_none() {
+            removed_tool = Some(tool.clone());
+            continue;
+        }
+        let encoded = serde_json::to_string(&serde_json::to_value(tool).expect("tool value")).expect("serialize tool");
+        let hash = crate::storage::sha256_hex(encoded.as_bytes());
+        entries.push(serde_json::json!([tool.name, hash]));
+    }
+    let removed_tool = removed_tool.expect("list tool offered");
+    assert_eq!(entries.len() + 1, baseline.len(), "baseline tracked every offered tool");
+    db.save_tool_state(&id, &stored_model, epoch_start, &Value::Array(entries).to_string(), "[]", &[])
+        .expect("rewrite baseline without list");
+
+    engine.run_prompt(&id, "second".to_string()).await.expect("second prompt");
+    {
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "second prompt issued a request");
+        let (messages, tools) = &requests[1];
+        assert!(
+            tools.iter().all(|tool| tool.name != "list"),
+            "requested tools replay the recorded baseline: {tools:?}"
+        );
+        let marker = messages
+            .iter()
+            .find_map(|message| crate::providers::tool_updates::parse_marker(message).map(|changes| (message.clone(), changes)))
+            .expect("tool update marker injected");
+        assert!(marker.0.content.is_some());
+        assert_eq!(marker.1.add.len(), 1, "marker adds the new tool");
+        assert_eq!(marker.1.add[0].name, removed_tool.name);
+        assert!(marker.1.remove.is_empty());
+    }
+    let (_, _, _, changes_json) = db.load_tool_state(&id).expect("load state").expect("state kept");
+    let changes: Value = serde_json::from_str(&changes_json).expect("changes JSON");
+    assert_eq!(changes.as_array().map(Vec::len), Some(1), "one change recorded: {changes}");
+    assert_eq!(changes[0]["add"][0][0], json!("list"));
+
+    engine.run_prompt(&id, "third".to_string()).await.expect("third prompt");
+    {
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let (messages, tools) = &requests[2];
+        assert!(tools.iter().all(|tool| tool.name != "list"));
+        let marker = messages
+            .iter()
+            .find_map(crate::providers::tool_updates::parse_marker)
+            .expect("recorded marker replayed");
+        assert_eq!(marker.add.len(), 1);
+        assert_eq!(marker.add[0].name, "list");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

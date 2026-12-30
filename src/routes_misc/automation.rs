@@ -486,108 +486,131 @@ fn normalize_at_trigger(trigger: &mut Value, resolved_ms: i64) {
     }
 }
 
-fn has_zone_offset(input: &str) -> bool {
-    let bytes = input.as_bytes();
-    if let Some(last) = bytes.last()
-        && matches!(last, b'z' | b'Z')
-        && bytes.len() >= 2
-        && bytes[bytes.len() - 2].is_ascii_digit()
-    {
-        return true;
-    }
-    let Some(pos) = input.rfind(['+', '-']) else {
-        return false;
-    };
-    if pos < 10 {
-        return false;
-    }
-    let tail = &input[pos + 1..];
-    let bytes = tail.as_bytes();
-    let digits = |range: std::ops::Range<usize>| bytes.get(range).is_some_and(|slice| slice.iter().all(u8::is_ascii_digit));
-    (bytes.len() == 4 && digits(0..4)) || (bytes.len() == 5 && bytes[2] == b':' && digits(0..2) && digits(3..5))
+pub(crate) fn automation_invalid_time(raw: &str) -> String {
+    format!(
+        "Invalid time: {raw}. Use \"in 10 minutes\", an ISO 8601 timestamp with offset (2026-10-27T14:00:00Z), or a wall-clock time (2026-10-27T09:00)."
+    )
 }
 
-fn parse_naive_ms(input: &str) -> Option<i64> {
-    let s = input.trim();
-    let bytes = s.as_bytes();
-    if bytes.len() < 10 {
-        return None;
-    }
-    let num = |a: usize, b: usize| -> Option<i64> { s.get(a..b)?.parse().ok() };
-    if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
-        return None;
-    }
-    let year = num(0, 4)?;
-    let month = num(5, 7)?;
-    let day = num(8, 10)?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    if chrono::NaiveDate::from_ymd_opt(i32::try_from(year).ok()?, u32::try_from(month).ok()?, u32::try_from(day).ok()?).is_none() {
-        return None;
-    }
-    let mut idx = 10usize;
-    let (mut hh, mut mm, mut ss, mut frac_ms) = (0i64, 0i64, 0i64, 0i64);
-    if idx < bytes.len() {
-        if bytes[idx] != b'T' && bytes[idx] != b' ' {
-            return None;
-        }
-        idx += 1;
-        hh = num(idx, idx + 2)?;
-        idx += 2;
-        if bytes.get(idx) != Some(&b':') {
-            return None;
-        }
-        idx += 1;
-        mm = num(idx, idx + 2)?;
-        idx += 2;
-        if bytes.get(idx) == Some(&b':') {
-            idx += 1;
-            ss = num(idx, idx + 2)?;
-            idx += 2;
-        }
-        if bytes.get(idx) == Some(&b'.') {
-            idx += 1;
-            let start = idx;
-            while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-                idx += 1;
-            }
-            let digits = s.get(start..idx)?;
-            if digits.is_empty() {
-                return None;
-            }
-            let mut padded = digits.to_owned();
-            while padded.len() < 3 {
-                padded.push('0');
-            }
-            frac_ms = padded[..3].parse().ok()?;
-        }
-    }
-    if idx != bytes.len() {
-        return None;
-    }
-    if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=60).contains(&ss) {
-        return None;
-    }
-    Some((days_from_civil(year, month, day) * 86_400 + hh * 3600 + mm * 60 + ss) * 1000 + frac_ms)
+/// JavaScript `Date` / Effect `DateTime` supported millisecond range.
+fn valid_epoch_ms(ms: i64) -> Option<i64> {
+    (ms.abs() <= 8_640_000_000_000_000).then_some(ms)
 }
 
 fn naive_to_zone_ms(zone: chrono_tz::Tz, naive_ms: i64, adjust_forward: bool) -> Option<i64> {
     use chrono::TimeZone;
     let naive = chrono::DateTime::from_timestamp_millis(naive_ms)?.naive_utc();
     match zone.from_local_datetime(&naive) {
-        chrono::LocalResult::Single(dt) => Some(dt.timestamp_millis()),
-        chrono::LocalResult::Ambiguous(earliest, _latest) => Some(earliest.timestamp_millis()),
+        chrono::LocalResult::Single(dt) => valid_epoch_ms(dt.timestamp_millis()),
+        chrono::LocalResult::Ambiguous(earliest, _latest) => valid_epoch_ms(earliest.timestamp_millis()),
         chrono::LocalResult::None if adjust_forward => {
             for minutes in 1..=180 {
                 if let chrono::LocalResult::Single(dt) = zone.from_local_datetime(&(naive + chrono::Duration::minutes(minutes))) {
-                    return Some(dt.timestamp_millis());
+                    return valid_epoch_ms(dt.timestamp_millis());
                 }
             }
             None
         }
         chrono::LocalResult::None => None,
     }
+}
+
+/// Strict ISO 8601 automation time matching upstream `ISO_TIME`:
+/// `YYYY-MM-DD[T ]HH:MM[:SS[.fff...]][Z|±HH:MM|±HHMM]`. Returns the naive
+/// UTC-parts millisecond count and the parsed fixed offset in milliseconds.
+fn parse_iso_automation_time(input: &str) -> Option<(i64, Option<i64>)> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 16 {
+        return None;
+    }
+    let digits = |range: std::ops::Range<usize>| bytes.get(range).filter(|slice| slice.iter().all(u8::is_ascii_digit)).map(|_| ());
+    digits(0..4)?;
+    if bytes[4] != b'-' {
+        return None;
+    }
+    digits(5..7)?;
+    if bytes[7] != b'-' {
+        return None;
+    }
+    digits(8..10)?;
+    if bytes[10] != b'T' && bytes[10] != b' ' {
+        return None;
+    }
+    digits(11..13)?;
+    if bytes[13] != b':' {
+        return None;
+    }
+    digits(14..16)?;
+    let num = |a: usize, b: usize| -> Option<i64> { input.get(a..b)?.parse().ok() };
+    let year = num(0, 4)?;
+    let month = num(5, 7)?;
+    let day = num(8, 10)?;
+    let hour = num(11, 13)?;
+    let minute = num(14, 16)?;
+    let mut idx = 16usize;
+    let mut second = 0i64;
+    let mut millisecond = 0i64;
+    if bytes.get(idx) == Some(&b':') {
+        idx += 1;
+        digits(idx..idx + 2)?;
+        second = num(idx, idx + 2)?;
+        idx += 2;
+        if bytes.get(idx) == Some(&b'.') {
+            idx += 1;
+            let start = idx;
+            while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            let frac = input.get(start..idx)?;
+            if frac.is_empty() {
+                return None;
+            }
+            let mut padded = frac.chars().take(3).collect::<String>();
+            while padded.len() < 3 {
+                padded.push('0');
+            }
+            millisecond = padded.parse().ok()?;
+        }
+    }
+    let mut offset: Option<i64> = None;
+    if idx < bytes.len() {
+        match bytes[idx] {
+            b'Z' | b'z' => {
+                if idx + 1 != bytes.len() {
+                    return None;
+                }
+                offset = Some(0);
+            }
+            b'+' | b'-' => {
+                let sign = if bytes[idx] == b'-' { -1i64 } else { 1i64 };
+                idx += 1;
+                digits(idx..idx + 2)?;
+                let offset_hour = num(idx, idx + 2)?;
+                idx += 2;
+                if bytes.get(idx) == Some(&b':') {
+                    idx += 1;
+                }
+                digits(idx..idx + 2)?;
+                let offset_minute = num(idx, idx + 2)?;
+                idx += 2;
+                if idx != bytes.len() || offset_hour > 23 || offset_minute > 59 {
+                    return None;
+                }
+                offset = Some(sign * (offset_hour * 60 + offset_minute) * 60_000);
+            }
+            _ => return None,
+        }
+    }
+    if !(1..=12).contains(&month)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+        || chrono::NaiveDate::from_ymd_opt(i32::try_from(year).ok()?, u32::try_from(month).ok()?, u32::try_from(day).ok()?).is_none()
+    {
+        return None;
+    }
+    let naive_ms = (days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second) * 1000 + millisecond;
+    Some((naive_ms, offset))
 }
 
 /// Upstream `parseTime` in the automation's zone.
@@ -598,15 +621,16 @@ fn parse_time_in_zone(raw: &str, now: i64, zone: chrono_tz::Tz) -> Option<i64> {
         if rest.chars().next().is_some_and(char::is_whitespace) {
             let delay = parse_duration_ms(rest.trim_start())?;
             if delay > 0 {
-                return now.checked_add(delay);
+                return valid_epoch_ms(now.checked_add(delay)?);
             }
             return None;
         }
     }
-    if has_zone_offset(input) {
-        return parse_iso_instant(input);
+    let (naive_ms, offset) = parse_iso_automation_time(input)?;
+    match offset {
+        Some(offset_ms) => valid_epoch_ms(naive_ms.checked_sub(offset_ms)?),
+        None => naive_to_zone_ms(zone, naive_ms, true),
     }
-    naive_to_zone_ms(zone, parse_naive_ms(input)?, true)
 }
 
 /// Next cron occurrence after `now_ms`, evaluated on local civil time in
@@ -2855,6 +2879,44 @@ mod automation_trigger_tests {
         );
         assert_eq!(parse_time_in_zone("in 5 minutes", now, ny), Some(now + 5 * 60_000));
         assert_eq!(parse_time_in_zone("in 0 seconds", now, ny), None);
+        assert_eq!(
+            parse_time_in_zone("2026-11-02T09:30:00-0500", now, ny),
+            parse_time_in_zone("2026-11-02T14:30:00Z", now, ny)
+        );
+        assert_eq!(
+            parse_time_in_zone("2026-11-02T09:30-05:00", now, ny),
+            parse_time_in_zone("2026-11-02T14:30:00Z", now, ny)
+        );
+        assert_eq!(
+            parse_time_in_zone("2026-11-02 09:30:15.5", now, ny),
+            parse_time_in_zone("2026-11-02T14:30:15.500Z", now, ny)
+        );
+        assert_eq!(
+            parse_time_in_zone("2026-11-02T14:30:00.123456Z", now, ny),
+            parse_time_in_zone("2026-11-02T14:30:00.123Z", now, ny)
+        );
+        assert_eq!(
+            parse_time_in_zone("2028-02-29T09:00", now, ny),
+            parse_time_in_zone("2028-02-29T14:00:00Z", now, ny)
+        );
+        for invalid in [
+            "Mon, 02 Nov 2026 14:30:00 GMT",
+            "2026-11-02 14:30:00 Z",
+            "2026-11-02 14:30:00 +02:00",
+            "2026-11-02 14:30:00 UTC",
+            "2026-11-02",
+            "2027-02-29T09:00",
+            "2027-02-30T09:00",
+            "2026-13-01T09:00",
+            "2026-11-02T24:00",
+            "2026-11-02T09:60",
+            "2026-11-02T09:30:60",
+            "2026-11-02T09:30:00+24:00",
+            "2026-11-02T09:30:00+05:60",
+            "in Infinity",
+        ] {
+            assert_eq!(parse_time_in_zone(invalid, now, ny), None, "invalid time {invalid:?}");
+        }
         assert!(resolve_automation_zone(Some("Mars/Olympus")).is_err());
     }
 
@@ -3453,7 +3515,7 @@ pub(crate) async fn create_automation_internal(
         "at" => {
             let at = trigger_json.get("at").and_then(|v| v.as_str()).unwrap_or("");
             let Some(ts) = parse_time_in_zone(at, now, zone) else {
-                return Err(AutomationCreateError::Invalid(format!("Invalid time: {at}")));
+                return Err(AutomationCreateError::Invalid(automation_invalid_time(at)));
             };
             if ts <= now {
                 return Err(AutomationCreateError::Invalid(format!("Time is in the past: {at}")));
@@ -3480,8 +3542,8 @@ pub(crate) async fn create_automation_internal(
                     .to_string(),
                 ));
             }
-            let Some(next) = now.checked_add(ms) else {
-                return Err(AutomationCreateError::Invalid(format!("Duration is too large: {every}")));
+            let Some(next) = now.checked_add(ms).and_then(valid_epoch_ms) else {
+                return Err(AutomationCreateError::Invalid(format!("Invalid duration: {every}")));
             };
             (Some(next), ms)
         }
@@ -3499,7 +3561,7 @@ pub(crate) async fn create_automation_internal(
         None | Some(Value::Null) => None,
         Some(Value::String(e)) => match parse_time_in_zone(e, now, zone) {
             Some(ts) => Some(ts),
-            None => return Err(AutomationCreateError::Invalid(format!("Invalid time: {e}"))),
+            None => return Err(AutomationCreateError::Invalid(automation_invalid_time(e))),
         },
         Some(_) => return Err(AutomationCreateError::Invalid("expires must be a string".to_string())),
     };
@@ -3994,7 +4056,7 @@ async fn update_automation_internal(
                     "at" => {
                         let at = trigger_obj.get("at").and_then(Value::as_str).unwrap_or("");
                         let Some(ts) = parse_time_in_zone(at, now, zone) else {
-                            return Err(automation_invalid(&format!("Invalid time: {at}")));
+                            return Err(automation_invalid(&automation_invalid_time(at)));
                         };
                         if ts <= now {
                             return Err(automation_invalid(&format!("Time is in the past: {at}")));
@@ -4018,7 +4080,10 @@ async fn update_automation_internal(
                                 "every must be at least 1 minute"
                             }));
                         }
-                        Some(now.checked_add(ms).unwrap_or(i64::MAX))
+                        let Some(next) = now.checked_add(ms).and_then(valid_epoch_ms) else {
+                            return Err(automation_invalid(&format!("Invalid duration: {every}")));
+                        };
+                        Some(next)
                     }
                     "cron" => {
                         let cron = trigger_obj.get("cron").and_then(Value::as_str).unwrap_or("");
@@ -4170,7 +4235,7 @@ async fn update_automation_internal(
         Some(Value::Bool(false)) => expires_change = Some(None),
         Some(Value::String(expires)) => match parse_time_in_zone(&expires, now, update_zone) {
             Some(ts) => expires_change = Some(Some(ts)),
-            None => return Err(automation_invalid(&format!("Invalid time: {expires}"))),
+            None => return Err(automation_invalid(&automation_invalid_time(&expires))),
         },
         Some(_) => return Err(automation_invalid("expires must be a string or false")),
     }

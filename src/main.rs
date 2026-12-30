@@ -42,6 +42,7 @@ mod snapshot;
 mod space;
 mod storage;
 mod tool_output;
+mod tool_state;
 mod tools;
 mod tunnel_mux;
 mod tunnel_ws;
@@ -523,6 +524,9 @@ async fn location_reload(State(s): State<AppState>) -> impl IntoResponse {
             directories.push(directory.to_string());
         }
     }
+    // A reload cancels pending interactions without stopping the turn; the
+    // prompt loop settles them with `tool.interrupted` and continues.
+    s.engine.cancel_pending_interactions_for_directories(&directories);
     crate::mcp_runtime::shutdown_for_directory(&s.directory);
     for directory in &directories {
         crate::mcp_runtime::shutdown_for_directory(directory);
@@ -3530,8 +3534,26 @@ fn query_auth_token(raw: &str) -> Option<String> {
     None
 }
 
+/// Upstream `queryParam` (`middleware/authorization.ts`): only one leading
+/// `?` is stripped (so `??auth_token=` has key `?auth_token`), and a query
+/// following a `#` fragment is not parsed.
+fn query_auth_token_from_target(target: &str) -> Option<String> {
+    let start = target.find('?')?;
+    let end = target.find('#');
+    if end.is_some_and(|end| start > end) {
+        return None;
+    }
+    let query = &target[start + 1..end.unwrap_or(target.len())];
+    query_auth_token(query)
+}
+
 fn request_credentials(req: &axum::extract::Request) -> Option<(String, String)> {
-    let query_token = req.uri().query().and_then(query_auth_token).filter(|v| !v.is_empty());
+    let target = req
+        .uri()
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or_else(|| req.uri().path());
+    let query_token = query_auth_token_from_target(target).filter(|v| !v.is_empty());
     match query_token {
         Some(token) => b64_decode(token.trim())
             .and_then(|raw| String::from_utf8(raw).ok())
@@ -4934,6 +4956,20 @@ mod tests {
         assert_eq!(decode_basic_credential("Basic b3BlbmNvZGU="), None);
         assert_eq!(decode_basic_credential("Basic "), None);
         assert_eq!(decode_basic_credential(""), None);
+    }
+
+    #[test]
+    fn auth_token_query_parsing_matches_url_search_params() {
+        assert_eq!(query_auth_token("auth_token=abc").as_deref(), Some("abc"));
+        assert_eq!(query_auth_token("?auth_token=abc"), None);
+        assert_eq!(query_auth_token("a=1&auth_token=abc&b=2").as_deref(), Some("abc"));
+        assert_eq!(query_auth_token_from_target("/api/info?auth_token=abc").as_deref(), Some("abc"));
+        assert_eq!(query_auth_token_from_target("/api/info??auth_token=bad"), None);
+        assert_eq!(query_auth_token_from_target("/api/info#?auth_token=abc"), None);
+        assert_eq!(
+            query_auth_token_from_target("/api/info?auth_token=abc#frag").as_deref(),
+            Some("abc")
+        );
     }
 
     #[test]

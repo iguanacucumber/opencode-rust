@@ -243,15 +243,17 @@ fn chat_body_with_messages(
 }
 
 pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
-    let customs = crate::providers::freeform::custom_tools(model, tools);
-    let messages = crate::providers::openai_compatible_messages_value(messages, &customs)?;
-    chat_body_with_messages(model, tools, &customs, messages)
+    let (folded_tools, folded) = crate::providers::tool_updates::fold_all(messages, tools);
+    let customs = crate::providers::freeform::custom_tools(model, &folded_tools);
+    let messages = crate::providers::openai_compatible_messages_value(&folded, &customs)?;
+    chat_body_with_messages(model, &folded_tools, &customs, messages)
 }
 
 fn build_body_owned(model: &ModelInfo, messages: Vec<ChatMessage>, tools: &[ToolDef]) -> anyhow::Result<Value> {
-    let customs = crate::providers::freeform::custom_tools(model, tools);
-    let messages = crate::providers::openai_compatible_messages_value_owned(messages, &customs)?;
-    chat_body_with_messages(model, tools, &customs, messages)
+    let (folded_tools, folded) = crate::providers::tool_updates::fold_all(&messages, tools);
+    let customs = crate::providers::freeform::custom_tools(model, &folded_tools);
+    let messages = crate::providers::openai_compatible_messages_value_owned(folded, &customs)?;
+    chat_body_with_messages(model, &folded_tools, &customs, messages)
 }
 
 /// Plain-text rendering of a [`ChatMessage`] `content` value for the
@@ -416,9 +418,16 @@ fn anthropic_max_tokens(model: &ModelInfo) -> Value {
 /// call without a usable id or function name, or tool-call arguments
 /// that are not valid JSON.
 pub fn build_anthropic_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
+    let (planned_tools, planned_messages) = crate::providers::tool_updates::plan_anthropic(model, messages, tools);
+    let tools = planned_tools.as_slice();
     let mut system_parts: Vec<String> = Vec::new();
     let mut translated: Vec<Value> = Vec::new();
-    for message in messages {
+    let mut held_tool_updates: Vec<crate::providers::tool_updates::ToolChanges> = Vec::new();
+    for message in &planned_messages {
+        if let Some(changes) = crate::providers::tool_updates::parse_marker(message) {
+            held_tool_updates.push(changes);
+            continue;
+        }
         if message.role.eq_ignore_ascii_case("system") || message.role.eq_ignore_ascii_case("developer") {
             let text = go_content_text(message.content.as_ref());
             if !text.is_empty() {
@@ -455,8 +464,12 @@ pub fn build_anthropic_body(model: &ModelInfo, messages: &[ChatMessage], tools: 
         if blocks.is_empty() {
             blocks.push(anthropic_text_block(&go_content_text(message.content.as_ref())));
         }
+        if role == "assistant" {
+            crate::providers::tool_updates::anthropic_release_held(&mut translated, &mut held_tool_updates)?;
+        }
         translated.push(json!({ "role": role, "content": blocks }));
     }
+    crate::providers::tool_updates::anthropic_release_held(&mut translated, &mut held_tool_updates)?;
 
     let mut body = Map::new();
     if let Some(settings) = model.settings.as_object() {
@@ -526,10 +539,29 @@ fn responses_message_item(role: &str, text: &str) -> Value {
 /// # Errors
 /// Same tool-call/tool-message errors as [`build_anthropic_body`].
 pub fn build_responses_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
-    let customs = crate::providers::freeform::custom_tools(model, tools);
+    let (planned_tools, planned_messages) = crate::providers::tool_updates::plan_responses(model, messages, tools);
+    let declares_in_place = crate::providers::tool_updates::responses_declares_in_place(model);
+    let all_tools = crate::providers::tool_updates::tools_with_markers(&planned_tools, &planned_messages);
+    let customs = crate::providers::freeform::custom_tools(model, &all_tools);
     let mut custom_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut input: Vec<Value> = Vec::new();
-    for message in messages {
+    let declared_in_place = declares_in_place && !planned_tools.is_empty();
+    if declared_in_place {
+        input.push(crate::providers::tool_updates::responses_additional_tools(
+            planned_tools
+                .iter()
+                .map(|tool| crate::providers::freeform::responses_tool(tool, customs.get(&tool.name)))
+                .collect(),
+        ));
+    }
+    let mut tool_update_state = crate::providers::tool_updates::ResponsesToolUpdates::new(declared_in_place);
+    for message in &planned_messages {
+        if let Some(changes) = crate::providers::tool_updates::parse_marker(message) {
+            input.extend(tool_update_state.lower(&changes, |tool| {
+                crate::providers::freeform::responses_tool(tool, customs.get(&tool.name))
+            }));
+            continue;
+        }
         if message.role.eq_ignore_ascii_case("tool") || message.role.eq_ignore_ascii_case("function") {
             let call_id = message
                 .tool_call_id
@@ -613,8 +645,8 @@ pub fn build_responses_body(model: &ModelInfo, messages: &[ChatMessage], tools: 
             break;
         }
     }
-    if !tools.is_empty() {
-        let tools = tools
+    if !declares_in_place && !planned_tools.is_empty() {
+        let tools = planned_tools
             .iter()
             .map(|tool| crate::providers::freeform::responses_tool(tool, customs.get(&tool.name)))
             .collect();
@@ -625,22 +657,29 @@ pub fn build_responses_body(model: &ModelInfo, messages: &[ChatMessage], tools: 
 
 /// Pure: headers that need no provider credentials — `User-Agent`,
 /// `x-opencode-session`, plus any `model.headers`.
-/// `model.headers` entries for `Authorization` and
-/// `x-opencode-session` are skipped so per-model config cannot
-/// spoof the credentials or session; a `User-Agent` entry replaces
-/// the default one.
+/// `model.headers` entries override defaults (including `Authorization` and
+/// `Content-Type`), except `x-opencode-session` which stays session-derived;
+/// a `User-Agent` entry replaces the default one.
 #[must_use]
 pub fn build_headers(model: &ModelInfo, session_id: &str) -> Vec<(String, String)> {
     let mut headers = Vec::new();
     push_header(&mut headers, "User-Agent", &user_agent());
     push_header(&mut headers, "x-opencode-session", session_id);
     for (name, value) in model.headers.iter() {
-        if name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-opencode-session") {
+        if name.eq_ignore_ascii_case("x-opencode-session") {
             continue;
         }
         push_header(&mut headers, name, value);
     }
     headers
+}
+
+fn model_header<'a>(model: &'a ModelInfo, name: &str) -> Option<&'a str> {
+    model
+        .headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
 }
 
 /// Apply headers without panicking on invalid names/values (reqwest's
@@ -917,7 +956,9 @@ impl GoProvider {
     #[must_use]
     pub fn build_headers(&self, model: &ModelInfo, session_id: &str, trace_headers: &[(String, String)]) -> Vec<(String, String)> {
         let mut headers = Vec::new();
-        if let Some(key) = self.resolved_api_key() {
+        if model_header(model, "Authorization").is_none()
+            && let Some(key) = self.resolved_api_key()
+        {
             push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
         }
         for (name, value) in crate::providers::go::build_headers(model, session_id) {
@@ -941,7 +982,7 @@ impl GoProvider {
     #[must_use]
     pub fn build_native_headers(&self, model: &ModelInfo, session_id: &str, trace_headers: &[(String, String)]) -> Vec<(String, String)> {
         let mut headers = self.build_headers(model, session_id, trace_headers);
-        if native_api_for(model) == NativeApi::Anthropic {
+        if native_api_for(model) == NativeApi::Anthropic && model_header(model, "anthropic-version").is_none() {
             push_header(&mut headers, "anthropic-version", ANTHROPIC_VERSION);
         }
         headers
@@ -2327,8 +2368,8 @@ mod tests {
         assert_eq!(header_value(&headers, "X-Custom"), Some("custom-value"));
         let user_agent = header_value(&headers, "User-Agent").expect("user agent present");
         assert!(user_agent.starts_with("opencode-rust/"));
-        // The free helper has no key and refuses model-supplied spoofs.
-        assert_eq!(header_value(&headers, "Authorization"), None);
+        // Caller headers override defaults; only the session header stays spoof-proof.
+        assert_eq!(header_value(&headers, "Authorization"), Some("Bearer evil"));
     }
 
     #[tokio::test]
@@ -2339,6 +2380,22 @@ mod tests {
 
         assert_eq!(header_value(&headers, "Authorization"), Some("Bearer test-key"));
         assert_eq!(header_value(&headers, "x-opencode-org-id"), Some("org_1"));
+        assert_eq!(header_value(&headers, "x-opencode-session"), Some("ses_1"));
+    }
+
+    #[tokio::test]
+    async fn build_headers_method_model_auth_and_content_type_override_defaults() {
+        let mut model = model_with(Value::Null, BTreeMap::new());
+        model.headers = BTreeMap::from([
+            ("Authorization".into(), "Bearer caller-go".into()),
+            ("Content-Type".into(), "application/json; charset=utf-8".into()),
+        ])
+        .into();
+
+        let headers = provider(Some("test-key"), None).build_headers(&model, "ses_1", &[]);
+
+        assert_eq!(header_value(&headers, "Authorization"), Some("Bearer caller-go"));
+        assert_eq!(header_value(&headers, "content-type"), Some("application/json; charset=utf-8"));
         assert_eq!(header_value(&headers, "x-opencode-session"), Some("ses_1"));
     }
 

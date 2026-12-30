@@ -105,6 +105,48 @@ pub(crate) fn form_state(session_id: &str, form_id: &str) -> Option<Value> {
         .and_then(|e| e.get("state").cloned())
 }
 
+/// Form ids closed by a location reload. Upstream keeps a per-location
+/// `closed` flag instead of putting the shutdown message in the form state;
+/// tracking the ids here preserves the wire state `{status:"cancelled"}` while
+/// letting the question tool distinguish shutdown from a user cancellation.
+static LOCATION_CLOSED_FORMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether `form_id` was cancelled by a location reload (consumes the marker).
+pub(crate) fn take_form_location_closed(form_id: &str) -> bool {
+    let mut guard = LOCATION_CLOSED_FORMS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(index) = guard.iter().position(|id| id == form_id) {
+        guard.remove(index);
+        return true;
+    }
+    false
+}
+
+/// Cancel pending forms belonging to sessions in reloading locations.
+/// Returns `(formID, sessionID)` for each settled form so the caller can
+/// publish `form.cancelled`.
+pub(crate) fn cancel_pending_forms_for_sessions(session_ids: &std::collections::HashSet<String>) -> Vec<(String, String)> {
+    let mut guard = lock_forms();
+    let mut cancelled = Vec::new();
+    for entry in guard.iter_mut() {
+        let session_id = entry.get("sessionID").and_then(Value::as_str).unwrap_or("").to_string();
+        if !session_ids.contains(&session_id) || !form_is_pending(entry) {
+            continue;
+        }
+        let form_id = entry.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        if let Some(object) = entry.as_object_mut() {
+            object.insert("state".to_string(), json!({"status": "cancelled"}));
+        }
+        if !form_id.is_empty() {
+            LOCATION_CLOSED_FORMS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(form_id.clone());
+            cancelled.push((form_id, session_id));
+        }
+    }
+    cancelled
+}
+
 /// Cancel a pending form from internal callers (prompt interruption).
 /// Returns true when a pending entry was settled.
 pub(crate) fn cancel_form_entry(session_id: &str, form_id: &str, message: Option<&str>) -> bool {

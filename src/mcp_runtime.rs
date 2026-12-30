@@ -281,7 +281,7 @@ fn persist_refreshed_mcp_credential(
 
 /// Invalidate a refused refresh in place: keep the row selected so no other
 /// saved account takes over, but drop its tokens until a new sign-in replaces it.
-fn invalidate_mcp_credential(credential_id: &str, integration_id: &str, original_value: &Value) {
+fn invalidate_mcp_credential(credential_id: &str, integration_id: &str, original_value: &Value, drop_client: bool) {
     let Some(db) = MCP_CREDENTIAL_DB.get() else {
         return;
     };
@@ -294,6 +294,9 @@ fn invalidate_mcp_credential(credential_id: &str, integration_id: &str, original
     }
     if let Some(metadata) = value.get_mut("metadata").and_then(Value::as_object_mut) {
         metadata.insert("rejected".to_owned(), Value::Bool(true));
+        if drop_client {
+            metadata.remove("client");
+        }
     }
     if let Err(error) = db.update_credential_fields(credential_id, None, Some(&value)) {
         tracing::warn!("failed to invalidate rejected MCP OAuth credential {credential_id}: {error:#}");
@@ -345,15 +348,15 @@ async fn resolve_mcp_oauth_token(server_name: &str, config: &RemoteServerConfig,
         Ok(tokens) => persist_refreshed_mcp_credential(credential_id, value, &tokens),
         Err(crate::oauth_flow::RefreshCredentialError::NoClient) => {
             if force_refresh {
-                invalidate_mcp_credential(credential_id, &integration_id, value);
+                invalidate_mcp_credential(credential_id, &integration_id, value, false);
                 None
             } else {
                 access
             }
         }
-        Err(crate::oauth_flow::RefreshCredentialError::Revoked) => {
+        Err(crate::oauth_flow::RefreshCredentialError::Revoked { client }) => {
             if force_refresh {
-                invalidate_mcp_credential(credential_id, &integration_id, value);
+                invalidate_mcp_credential(credential_id, &integration_id, value, client);
                 None
             } else {
                 access
@@ -624,6 +627,9 @@ fn valid_event_type(value: &Value) -> bool {
         return false;
     };
     if delivery.is_empty() || !delivery.iter().all(|item| item.as_str().is_some_and(|mode| !mode.is_empty())) {
+        return false;
+    }
+    if object.get("title").is_some_and(|value| !value.is_string()) {
         return false;
     }
     if object.get("description").is_some_and(|value| !value.is_string()) {
@@ -932,6 +938,201 @@ fn event_stream_process_json(
         }
         _ => false,
     }
+}
+
+const POLL_INTERVAL_FLOOR_MS: u64 = 3_000;
+const EVENT_STREAM_REJECTED_CODES: [i64; 5] = [-32601, -32602, -32023, -32024, -32026];
+
+struct PollEvent {
+    id: String,
+    name: String,
+    timestamp: String,
+    data: Value,
+}
+
+struct PollBatch {
+    events: Vec<PollEvent>,
+    cursor: Option<String>,
+    truncated: bool,
+    has_more: bool,
+    next_poll_ms: u64,
+}
+
+fn parse_poll_result(value: &Value) -> Result<PollBatch, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "MCP events/poll returned an invalid result".to_string())?;
+    let raw_events = object
+        .get("events")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "MCP events/poll returned an invalid result".to_string())?;
+    let mut events = Vec::with_capacity(raw_events.len());
+    for raw in raw_events {
+        let event = raw
+            .as_object()
+            .ok_or_else(|| "MCP events/poll returned an invalid event".to_string())?;
+        let id = event
+            .get("eventId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "MCP events/poll returned an invalid event".to_string())?
+            .to_owned();
+        let name = event
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "MCP events/poll returned an invalid event".to_string())?
+            .to_owned();
+        let timestamp = event
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .filter(|timestamp| valid_event_timestamp(timestamp))
+            .ok_or_else(|| "MCP events/poll returned an invalid event".to_string())?
+            .to_owned();
+        let data = event
+            .get("data")
+            .filter(|data| data.is_object())
+            .cloned()
+            .ok_or_else(|| "MCP events/poll returned an invalid event".to_string())?;
+        events.push(PollEvent { id, name, timestamp, data });
+    }
+    let cursor = match object.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(cursor)) if cursor.len() <= MAX_EVENT_CURSOR_BYTES => Some(cursor.clone()),
+        _ => return Err("MCP events/poll returned an invalid cursor".to_string()),
+    };
+    let truncated = object
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "MCP events/poll returned an invalid result".to_string())?;
+    let has_more = object
+        .get("hasMore")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "MCP events/poll returned an invalid result".to_string())?;
+    let next_poll_ms = object
+        .get("nextPollMs")
+        .and_then(Value::as_i64)
+        .filter(|ms| *ms >= 0)
+        .ok_or_else(|| "MCP events/poll returned an invalid result".to_string())? as u64;
+    Ok(PollBatch {
+        events,
+        cursor,
+        truncated,
+        has_more,
+        next_poll_ms,
+    })
+}
+
+fn parse_rpc_error_string(message: &str) -> Option<(i64, String)> {
+    let rest = message.strip_prefix("MCP error ")?;
+    let (code, text) = rest.split_once(": ")?;
+    Some((code.parse().ok()?, text.to_owned()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poll_event_loop(
+    handle: Arc<ServerHandle>,
+    subscription_id: u64,
+    event_name: String,
+    arguments: Option<Value>,
+    initial_cursor: Option<String>,
+    payload_schema: Value,
+    tx: tokio::sync::mpsc::UnboundedSender<McpEventStreamUpdate>,
+    cancel: Arc<AtomicBool>,
+) {
+    let mut cursor = initial_cursor.clone();
+    let mut initial = true;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        let mut params = json!({"name": event_name, "cursor": cursor.clone()});
+        if let Some(arguments) = &arguments {
+            params["arguments"] = arguments.clone();
+        }
+        if initial && initial_cursor.is_some() {
+            params["maxAgeMs"] = json!(EVENT_REPLAY_DEFAULT_MS);
+        }
+        if handle.is_modern() {
+            params = with_modern_meta(&params);
+        }
+        let timeout = handle.timeouts().catalog;
+        let request_id = handle.next_id.fetch_add(1, Ordering::SeqCst);
+        let result = if handle.is_remote() {
+            handle.send_remote_rpc("events/poll", Some(&params), Some(request_id), timeout, Some(&cancel))
+        } else {
+            handle.request_with_cancel("events/poll", &params, timeout, Some(&cancel))
+        };
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => {
+                if cancel.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Some((code, message)) = parse_rpc_error_string(&error)
+                    && EVENT_STREAM_REJECTED_CODES.contains(&code)
+                {
+                    let _ = tx.send(McpEventStreamUpdate::Rejected { code: Some(code), message });
+                } else {
+                    let _ = tx.send(McpEventStreamUpdate::StreamError(format!(
+                        "MCP server {} failed to poll events: {error}",
+                        handle.name
+                    )));
+                }
+                break;
+            }
+        };
+        let batch = match parse_poll_result(&value) {
+            Ok(batch) => batch,
+            Err(error) => {
+                let _ = tx.send(McpEventStreamUpdate::StreamError(error));
+                break;
+            }
+        };
+        let prior = cursor.clone();
+        if initial || batch.truncated {
+            let _ = tx.send(McpEventStreamUpdate::Active {
+                cursor: if batch.events.is_empty() {
+                    batch.cursor.clone()
+                } else {
+                    prior.clone()
+                },
+                truncated: batch.truncated,
+            });
+        }
+        let last_index = batch.events.len().saturating_sub(1);
+        for (index, event) in batch.events.iter().enumerate() {
+            if event.name != event_name || !schema_matches(&payload_schema, &event.data) {
+                continue;
+            }
+            let _ = tx.send(McpEventStreamUpdate::Event {
+                id: event.id.clone(),
+                name: event.name.clone(),
+                timestamp: event.timestamp.clone(),
+                data: event.data.clone(),
+                cursor: if index == last_index { batch.cursor.clone() } else { prior.clone() },
+            });
+        }
+        let _ = tx.send(McpEventStreamUpdate::Heartbeat {
+            cursor: batch.cursor.clone(),
+        });
+        let progress = !batch.events.is_empty() || batch.cursor != prior;
+        initial = false;
+        cursor = batch.cursor;
+        if !batch.has_more || !progress {
+            let delay = Duration::from_millis(POLL_INTERVAL_FLOOR_MS.max(batch.next_poll_ms));
+            let deadline = Instant::now() + delay;
+            while Instant::now() < deadline {
+                if cancel.load(Ordering::SeqCst) {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(remaining.min(Duration::from_millis(25)));
+            }
+            if cancel.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+    }
+    lock(&handle.event_cancels).remove(&subscription_id);
 }
 
 fn request_id_matches(value: &Value, expected: u64) -> bool {
@@ -1669,6 +1870,7 @@ struct LocalEventSub {
 enum EventCancel {
     Local,
     Remote(Arc<AtomicBool>),
+    Poll(Arc<AtomicBool>),
 }
 
 struct ServerHandle {
@@ -3425,14 +3627,15 @@ impl ServerHandle {
             .iter()
             .find(|event| event.get("name").and_then(Value::as_str) == Some(event_name))
         else {
-            return Err(format!("No push event type {event_name} on MCP server {server_label}"));
+            return Err(format!("No push or poll event type {event_name} on MCP server {server_label}"));
         };
-        let supports_push = event
-            .get("delivery")
-            .and_then(Value::as_array)
-            .is_some_and(|delivery| delivery.iter().any(|item| item.as_str() == Some("push")));
-        if !supports_push {
-            return Err(format!("No push event type {event_name} on MCP server {server_label}"));
+        let supports_delivery = event.get("delivery").and_then(Value::as_array).is_some_and(|delivery| {
+            delivery
+                .iter()
+                .any(|item| item.as_str() == Some("push") || item.as_str() == Some("poll"))
+        });
+        if !supports_delivery {
+            return Err(format!("No push or poll event type {event_name} on MCP server {server_label}"));
         }
         let schema = event.get("inputSchema").unwrap_or(&Value::Null);
         if !schema_matches(schema, arguments) {
@@ -3448,7 +3651,7 @@ impl ServerHandle {
             let _ = sub.tx.send(McpEventStreamUpdate::StreamError(reason.to_string()));
         }
         for (_, cancel) in cancels {
-            if let EventCancel::Remote(flag) = cancel {
+            if let EventCancel::Remote(flag) | EventCancel::Poll(flag) = cancel {
                 flag.store(true, Ordering::SeqCst);
             }
         }
@@ -3464,7 +3667,7 @@ impl ServerHandle {
                 "params": {"requestId": id},
             });
             let _ = self.send_frame(&frame);
-        } else if let Some(EventCancel::Remote(flag)) = cancel {
+        } else if let Some(EventCancel::Remote(flag) | EventCancel::Poll(flag)) = cancel {
             flag.store(true, Ordering::SeqCst);
         }
     }
@@ -3525,16 +3728,48 @@ impl ServerHandle {
         }
         let event_type = self.resolve_push_event(server_label, event_name, &check_arguments)?;
         let payload_schema = event_type.get("payloadSchema").cloned().unwrap_or_else(|| json!({}));
+        if let Some(cursor) = &cursor
+            && cursor.len() > MAX_EVENT_CURSOR_BYTES
+        {
+            return Err(format!(
+                "MCP event cursor for '{server_label}' exceeds {MAX_EVENT_CURSOR_BYTES} bytes"
+            ));
+        }
+        let offers_push = event_type
+            .get("delivery")
+            .and_then(Value::as_array)
+            .is_some_and(|delivery| delivery.iter().any(|mode| mode.as_str() == Some("push")));
+        if !offers_push {
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            lock(&self.event_cancels).insert(id, EventCancel::Poll(Arc::clone(&cancel)));
+            let handle = Arc::clone(self);
+            let event_name = event_name.to_owned();
+            let server_name = self.name.clone();
+            let arguments = arguments.clone();
+            let initial_cursor = cursor.clone();
+            let spawned = thread::Builder::new()
+                .name(format!("mcp-events-poll-{server_name}"))
+                .spawn(move || {
+                    poll_event_loop(handle, id, event_name, arguments, initial_cursor, payload_schema, tx, cancel);
+                });
+            if let Err(error) = spawned {
+                lock(&self.event_cancels).remove(&id);
+                return Err(format!("failed to start MCP event poll thread: {error}"));
+            }
+            return Ok(McpEventStream {
+                handle: Arc::clone(self),
+                request_id: id,
+                rx,
+                closed: false,
+            });
+        }
         let mut params = json!({"name": event_name});
         if let Some(arguments) = &arguments {
             params["arguments"] = arguments.clone();
         }
         if let Some(cursor) = &cursor {
-            if cursor.len() > MAX_EVENT_CURSOR_BYTES {
-                return Err(format!(
-                    "MCP event cursor for '{server_label}' exceeds {MAX_EVENT_CURSOR_BYTES} bytes"
-                ));
-            }
             params["cursor"] = json!(cursor);
             params["maxAgeMs"] = json!(EVENT_REPLAY_DEFAULT_MS);
         }

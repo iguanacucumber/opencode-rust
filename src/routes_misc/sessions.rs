@@ -558,7 +558,7 @@ pub(crate) async fn session_stats(State(s): State<crate::AppState>, Query(q): Qu
     let mut activity_map: HashMap<String, u64> = HashMap::new();
     let mut model_groups: Vec<(Value, u64, [u64; 5], f64)> = Vec::new();
     let mut filtered_ids: Vec<String> = Vec::new();
-    for info in s.engine.list() {
+    for info in s.engine.list_including_sides() {
         if let Some(p) = &project {
             if info.get("projectID").and_then(Value::as_str) != Some(p.as_str()) {
                 continue;
@@ -1002,6 +1002,106 @@ pub(crate) async fn session_skill_activate(
         spawn_session_run(s.engine.clone(), s.jobs.clone(), id, String::new());
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+pub(crate) async fn session_side_create(
+    State(s): State<crate::AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<Value>>,
+) -> impl IntoResponse {
+    let payload_error = |message: &str| {
+        err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body("InvalidRequestError", message, vec![("kind", json!("Payload"))]),
+        )
+    };
+    let b = body.map(|j| j.0).unwrap_or(json!({}));
+    let Some(object) = b.as_object() else {
+        return payload_error("request body must be a JSON object");
+    };
+    if let Some(unknown) = object.keys().find(|key| key.as_str() != "question") {
+        return payload_error(&format!("unknown field: {unknown}"));
+    }
+    let Some(question) = object.get("question").and_then(Value::as_str) else {
+        return payload_error("question is required and must be a string");
+    };
+    if question.is_empty() {
+        return payload_error("question must not be empty");
+    }
+    match s.engine.create_side(&id, question) {
+        Ok(info) => {
+            if let Some(thread_id) = info.get("id").and_then(Value::as_str) {
+                spawn_session_run(s.engine.clone(), s.jobs.clone(), thread_id.to_string(), question.to_string());
+            }
+            Json(json!({"data": crate::types::session_info_wire(&info)})).into_response()
+        }
+        Err(crate::session::SessionError::NotFound(missing)) => session_not_found_resp(&missing),
+        Err(crate::session::SessionError::ForkEmpty(session_id)) => err_status(
+            StatusCode::BAD_REQUEST,
+            crate::types::err_body(
+                "InvalidRequestError",
+                &format!("Cannot fork empty session: {session_id}"),
+                vec![("kind", json!("empty_session"))],
+            ),
+        ),
+        Err(crate::session::SessionError::Storage(message)) => {
+            err_status(StatusCode::INTERNAL_SERVER_ERROR, crate::types::db_error_body(&message))
+        }
+        Err(error) => err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(&error.to_string())),
+    }
+}
+
+pub(crate) async fn session_side_list(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    if !session_exists(&s, &id) {
+        return session_not_found_resp(&id);
+    }
+    match s.engine.list_sides(&id) {
+        Ok(rows) => {
+            let data: Vec<Value> = rows.iter().map(crate::types::session_info_wire).collect();
+            Json(json!({"data": data})).into_response()
+        }
+        Err(crate::session::SessionError::NotFound(missing)) => session_not_found_resp(&missing),
+        Err(crate::session::SessionError::Storage(message)) => {
+            err_status(StatusCode::INTERNAL_SERVER_ERROR, crate::types::db_error_body(&message))
+        }
+        Err(error) => err_status(StatusCode::BAD_REQUEST, crate::types::invalid_request(&error.to_string())),
+    }
+}
+
+pub(crate) async fn session_side_metadata(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let info = s.engine.get(&id).or_else(|| {
+        if s.engine.hydrate_session_info(&id) {
+            s.engine.get(&id)
+        } else {
+            None
+        }
+    });
+    let Some(info) = info else {
+        return session_not_found_resp(&id);
+    };
+    let main_session_id = if info.get("fork").is_some_and(Value::is_object) {
+        s.engine.side_parent(&id)
+    } else {
+        None
+    };
+    let Some(main_session_id) = main_session_id else {
+        return Json(json!({"data": null})).into_response();
+    };
+    let mut data = serde_json::Map::new();
+    data.insert("mainSessionID".to_string(), Value::String(main_session_id));
+    if let Some(agent) = info.get("agent").filter(|value| !value.is_null()) {
+        data.insert("agent".to_string(), agent.clone());
+    }
+    if let Some(model) = info.get("model").filter(|value| value.is_object()) {
+        let mut picked = serde_json::Map::new();
+        for key in ["id", "providerID", "variant"] {
+            if let Some(value) = model.get(key).filter(|value| !value.is_null()) {
+                picked.insert(key.to_string(), value.clone());
+            }
+        }
+        data.insert("model".to_string(), Value::Object(picked));
+    }
+    Json(json!({"data": Value::Object(data)})).into_response()
 }
 
 pub(crate) async fn session_wait(State(s): State<crate::AppState>, Path(id): Path<String>) -> impl IntoResponse {

@@ -64,6 +64,44 @@ pub(crate) fn wake_permission_waiter(session_id: &str, request_id: &str, reply: 
     }
 }
 
+/// Location reload: cancel every pending permission belonging to a session in
+/// one of the reloading locations. Waiters receive a `cancelled` reply so the
+/// step can record `tool.interrupted` and continue with the reload notice.
+pub(crate) fn cancel_pending_permissions_for_sessions(session_ids: &std::collections::HashSet<String>) -> Vec<(String, String)> {
+    let mut cancelled = Vec::new();
+    {
+        let mut guard = lock_permission_requests();
+        let mut index = 0;
+        while index < guard.len() {
+            let session_id = guard[index].get("sessionID").and_then(Value::as_str).unwrap_or("").to_string();
+            if session_ids.contains(&session_id) {
+                let entry = guard.remove(index);
+                let request_id = entry.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                if !request_id.is_empty() {
+                    cancelled.push((session_id, request_id));
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
+    let mut waiters = lock_permission_waiters();
+    let keys: Vec<(String, String)> = waiters
+        .keys()
+        .filter(|(session_id, _)| session_ids.contains(session_id))
+        .cloned()
+        .collect();
+    for key in keys {
+        if let Some(sender) = waiters.remove(&key) {
+            let _ = sender.send(Some(PermissionReply {
+                decision: "cancelled".to_string(),
+                message: None,
+            }));
+        }
+    }
+    cancelled
+}
+
 /// Saved "Allow always" approvals for `project_id` as permission-policy
 /// rules (upstream `Permission.evaluateInput` `savedPolicy`: project-scoped
 /// rows replayed as `allow` rules through `Policy.fallback`).

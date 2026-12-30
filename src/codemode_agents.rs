@@ -32,6 +32,15 @@ impl AgentCallError {
     }
 }
 
+/// Upstream `CodeModeAgents.CallError.retryable === false`: failures that
+/// retrying cannot fix (content filter, output token limit, empty llm reply).
+pub(crate) fn is_retryable_message(message: &str) -> bool {
+    let withheld = message.starts_with("llm() response from ") && message.contains("was withheld by a content filter");
+    let truncated = message.contains("llm() hit the output token limit");
+    let empty = message.starts_with("llm() returned an empty response from ");
+    !(withheld || truncated || empty)
+}
+
 pub(crate) fn is_limit_error(type_hint: Option<&str>, message: &str) -> bool {
     if let Some(kind) = type_hint {
         let lower = kind.to_ascii_lowercase();
@@ -437,4 +446,39 @@ pub(crate) fn last_tool_input_after(messages: &[Value], name: &str, after_id: Op
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retryable_messages_match_v270_plugin_failures() {
+        assert!(!is_retryable_message(
+            "llm() response from openai/gpt was withheld by a content filter (stop)."
+        ));
+        assert!(!is_retryable_message(
+            "llm() hit the output token limit on openai/gpt (response truncated; output=10, reasoning=2)."
+        ));
+        assert!(!is_retryable_message(
+            "llm() returned an empty response from openai/gpt (finish=stop, output=0, reasoning=0)."
+        ));
+        assert!(is_retryable_message("rate limited"));
+        assert!(is_retryable_message(
+            "llm() response from openai/gpt ended with an error (upstream failed)."
+        ));
+    }
+
+    #[test]
+    fn output_schema_wraps_non_object_roots() {
+        let (schema, wrapped) = normalize_output_schema(&serde_json::json!({"type": "array", "items": {"type": "string"}})).unwrap();
+        assert!(wrapped);
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["required"], serde_json::json!(["value"]));
+        assert_eq!(
+            check_output(&schema, true, &serde_json::json!({"value": ["a"]})).unwrap(),
+            serde_json::json!(["a"])
+        );
+        assert!(check_output(&schema, true, &serde_json::json!({"value": [1]})).is_err());
+    }
 }

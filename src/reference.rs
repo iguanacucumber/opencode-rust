@@ -268,7 +268,7 @@ fn resolve_config_reference(
 fn config_reference(raw: &Value) -> Option<ConfigReference<'_>> {
     match raw {
         Value::String(value) => {
-            if value.starts_with('.') || value.starts_with('/') || value.starts_with('~') {
+            if value.starts_with('.') || value.starts_with('~') || Path::new(value).is_absolute() {
                 Some(ConfigReference::Local {
                     path: value,
                     description: None,
@@ -326,15 +326,27 @@ fn repos_root() -> PathBuf {
     data_home.join("opencode").join("repos")
 }
 
-fn resolve_local_path(directory: &Path, home: &Path, value: &str) -> PathBuf {
+fn expand_home(value: &str, home: &Path) -> PathBuf {
+    if value == "~" {
+        return home.to_path_buf();
+    }
     if let Some(rest) = value.strip_prefix("~/") {
-        return normalize_lexical(Path::new(&format!("{}/{}", home.display(), rest)));
+        return home.join(rest);
     }
-    let path = Path::new(value);
-    if path.is_absolute() {
-        return path.to_path_buf();
+    if cfg!(windows)
+        && let Some(rest) = value.strip_prefix("~\\")
+    {
+        return home.join(rest.replace('\\', "/"));
     }
-    normalize_lexical(Path::new(&format!("{}/{}", directory.display(), value)))
+    PathBuf::from(value)
+}
+
+fn resolve_local_path(directory: &Path, home: &Path, value: &str) -> PathBuf {
+    let expanded = expand_home(value, home);
+    if expanded.is_absolute() {
+        return normalize_lexical(&expanded);
+    }
+    normalize_lexical(&directory.join(expanded))
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -721,10 +733,9 @@ mod tests {
             resolve_local_path(directory, home, "a/../b//c/."),
             PathBuf::from("/config/project/b/c")
         );
-        assert_eq!(resolve_local_path(directory, home, "/abs/../kept"), PathBuf::from("/abs/../kept"));
+        assert_eq!(resolve_local_path(directory, home, "/abs/../kept"), PathBuf::from("/kept"));
         assert_eq!(resolve_local_path(directory, home, "~/docs"), PathBuf::from("/home/user/docs"));
-        // Upstream only expands the "~/" prefix; a bare "~" stays relative.
-        assert_eq!(resolve_local_path(directory, home, "~"), PathBuf::from("/config/project/~"));
+        assert_eq!(resolve_local_path(directory, home, "~"), PathBuf::from("/home/user"));
     }
 
     #[test]

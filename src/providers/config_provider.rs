@@ -1476,8 +1476,16 @@ impl ConfigProvider {
         }
         if let Some(key) = self.resolved_api_key().filter(|key| !key.trim().is_empty()) {
             match self.transport {
-                Transport::ChatCompletions => push_header(&mut headers, "Authorization", &format!("Bearer {key}")),
-                Transport::AzureChatCompletions => push_header(&mut headers, "api-key", &key),
+                Transport::ChatCompletions => {
+                    if !has_header(&headers, "Authorization") {
+                        push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
+                    }
+                }
+                Transport::AzureChatCompletions => {
+                    if !has_header(&headers, "api-key") {
+                        push_header(&mut headers, "api-key", &key);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1494,10 +1502,29 @@ impl ConfigProvider {
         content_type: &str,
         body: Vec<u8>,
     ) -> anyhow::Result<reqwest::Response> {
+        // Caller headers override the JSON content-type, but a multipart body
+        // must keep the generated boundary.
+        let multipart = content_type.starts_with("multipart/");
+        let caller_content_type = !multipart && has_header(headers, "content-type");
+        let filtered: Vec<(String, String)>;
+        let applied_headers: &[(String, String)] = if multipart {
+            filtered = headers
+                .iter()
+                .filter(|(name, _)| !name.eq_ignore_ascii_case("content-type"))
+                .cloned()
+                .collect();
+            &filtered
+        } else {
+            headers
+        };
         let send = crate::providers::with_retry(&self.retry, || {
-            let request = apply_headers(self.client.post(url), headers)
-                .header("content-type", content_type)
-                .body(body.clone());
+            let mut request = apply_headers(self.client.post(url), applied_headers);
+            if multipart {
+                request = request.header("content-type", content_type);
+            } else if !caller_content_type {
+                request = request.header("content-type", content_type);
+            }
+            let request = request.body(body.clone());
             request.send()
         });
         let timeout = timeout_for(model, self.timeout);
@@ -2103,15 +2130,19 @@ async fn discover_provider_models(client: &reqwest::Client, target: &DiscoveryTa
                 let project = provider.resolve_vertex_project().await?;
                 let location = provider.vertex_location_value();
                 let publisher = provider.vertex_publisher_value().to_owned();
-                let token = provider.vertex_access_token().await?;
-                push_header(&mut headers, "Authorization", &format!("Bearer {token}"));
+                if !has_header(&headers, "Authorization") {
+                    let token = provider.vertex_access_token().await?;
+                    push_header(&mut headers, "Authorization", &format!("Bearer {token}"));
+                }
                 vertex_models_url(&provider.base_url, &project, &location, &publisher)
             }
             Transport::BedrockMantle => {
                 let url = join_base_path(&provider.base_url, MODELS_PATH);
                 match provider.resolve_bedrock_auth()? {
                     BedrockAuth::Bearer(token) => {
-                        push_header(&mut headers, "Authorization", &format!("Bearer {token}"));
+                        if !has_header(&headers, "Authorization") {
+                            push_header(&mut headers, "Authorization", &format!("Bearer {token}"));
+                        }
                     }
                     BedrockAuth::SigV4(credentials) => {
                         let region = if provider.region.trim().is_empty() {
@@ -2140,10 +2171,14 @@ async fn discover_provider_models(client: &reqwest::Client, target: &DiscoveryTa
                 let url = join_base_path(&provider.base_url, MODELS_PATH);
                 if let Some(key) = provider.resolved_api_key().filter(|key| !key.trim().is_empty()) {
                     if package.is_some_and(is_google_package) {
-                        push_header(&mut headers, "x-goog-api-key", &key);
+                        if !has_header(&headers, "x-goog-api-key") {
+                            push_header(&mut headers, "x-goog-api-key", &key);
+                        }
                     } else if package.is_some_and(is_azure_package) {
-                        push_header(&mut headers, "api-key", &key);
-                    } else {
+                        if !has_header(&headers, "api-key") {
+                            push_header(&mut headers, "api-key", &key);
+                        }
+                    } else if !has_header(&headers, "Authorization") {
                         push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
                     }
                 }
@@ -3172,17 +3207,19 @@ fn openai_chat_body_with_messages(
 /// Returns an error only if `messages` cannot be serialized, which
 /// cannot happen for the plain [`ChatMessage`] data model.
 pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
-    let customs = crate::providers::freeform::custom_tools(model, tools);
-    let lowered = lower_openai_chat_messages_value_owned(model, messages.to_vec(), &customs)?;
-    openai_chat_body_with_messages(model, tools, &customs, lowered)
+    let (folded_tools, folded_messages) = crate::providers::tool_updates::fold_all(messages, tools);
+    let customs = crate::providers::freeform::custom_tools(model, &folded_tools);
+    let lowered = lower_openai_chat_messages_value_owned(model, folded_messages, &customs)?;
+    openai_chat_body_with_messages(model, &folded_tools, &customs, lowered)
 }
 
 /// Owned-transcript variant used by production requests so large media
 /// payloads move into the wire body instead of being cloned.
 pub(crate) fn build_body_owned(model: &ModelInfo, messages: Vec<ChatMessage>, tools: &[ToolDef]) -> anyhow::Result<Value> {
-    let customs = crate::providers::freeform::custom_tools(model, tools);
-    let lowered = lower_openai_chat_messages_value_owned(model, messages, &customs)?;
-    openai_chat_body_with_messages(model, tools, &customs, lowered)
+    let (folded_tools, folded_messages) = crate::providers::tool_updates::fold_all(&messages, tools);
+    let customs = crate::providers::freeform::custom_tools(model, &folded_tools);
+    let lowered = lower_openai_chat_messages_value_owned(model, folded_messages, &customs)?;
+    openai_chat_body_with_messages(model, &folded_tools, &customs, lowered)
 }
 
 const WIRE_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
@@ -3877,10 +3914,13 @@ fn google_generation_config(model: &ModelInfo) -> Option<Value> {
 /// Returns an error for an unsupported `tool_calls` shape or a tool call
 /// without id/name/valid JSON arguments.
 pub fn build_google_body<M: Borrow<ChatMessage>>(model: &ModelInfo, messages: &[M], tools: &[ToolDef]) -> anyhow::Result<Value> {
+    let owned: Vec<ChatMessage> = messages.iter().map(|message| message.borrow().clone()).collect();
+    let (clean_tools, clean_messages) = crate::providers::tool_updates::fold_all(&owned, tools);
+    let tools = clean_tools.as_slice();
     let mut system_parts: Vec<Value> = Vec::new();
     let mut contents: Vec<Value> = Vec::new();
-    for message in messages {
-        let message = message.borrow();
+    for message in &clean_messages {
+        let message = message;
         if message.role.eq_ignore_ascii_case("system") || message.role.eq_ignore_ascii_case("developer") {
             let text = content_text(message.content.as_ref());
             if !text.is_empty() {
@@ -3890,7 +3930,7 @@ pub fn build_google_body<M: Borrow<ChatMessage>>(model: &ModelInfo, messages: &[
         }
         if message.role.eq_ignore_ascii_case("tool") || message.role.eq_ignore_ascii_case("function") {
             let call_id = message.tool_call_id.as_deref().or(message.name.as_deref()).unwrap_or_default();
-            let name = google_tool_response_name(messages, message, call_id);
+            let name = google_tool_response_name(&clean_messages, message, call_id);
             let text = content_text(message.content.as_ref());
             let mut response = Map::new();
             response.insert("name".into(), Value::String(name.clone()));
@@ -3975,10 +4015,18 @@ pub fn build_google_body<M: Borrow<ChatMessage>>(model: &ModelInfo, messages: &[
 /// unsupported `tool_calls` shape, a tool call without id/name, or tool-call
 /// arguments that are not valid JSON.
 pub fn build_anthropic_body<M: Borrow<ChatMessage>>(model: &ModelInfo, messages: &[M], tools: &[ToolDef]) -> anyhow::Result<Value> {
+    let owned: Vec<ChatMessage> = messages.iter().map(|message| message.borrow().clone()).collect();
+    let (planned_tools, planned_messages) = crate::providers::tool_updates::plan_anthropic(model, &owned, tools);
+    let tools = planned_tools.as_slice();
     let mut system_parts: Vec<String> = Vec::new();
     let mut translated: Vec<Value> = Vec::new();
-    for message in messages {
-        let message = message.borrow();
+    let mut held_tool_updates: Vec<crate::providers::tool_updates::ToolChanges> = Vec::new();
+    for message in &planned_messages {
+        let message = message;
+        if let Some(changes) = crate::providers::tool_updates::parse_marker(message) {
+            held_tool_updates.push(changes);
+            continue;
+        }
         if message.role.eq_ignore_ascii_case("system") || message.role.eq_ignore_ascii_case("developer") {
             let text = content_text(message.content.as_ref());
             if !text.is_empty() {
@@ -4036,8 +4084,12 @@ pub fn build_anthropic_body<M: Borrow<ChatMessage>>(model: &ModelInfo, messages:
         if blocks.is_empty() {
             blocks.push(anthropic_text_block(&content_text(message.content.as_ref())));
         }
+        if role == "assistant" {
+            crate::providers::tool_updates::anthropic_release_held(&mut translated, &mut held_tool_updates)?;
+        }
         translated.push(json!({ "role": role, "content": blocks }));
     }
+    crate::providers::tool_updates::anthropic_release_held(&mut translated, &mut held_tool_updates)?;
 
     let mut body = Map::new();
     if let Some(settings) = model.settings.as_object() {
@@ -4260,8 +4312,10 @@ fn bedrock_additional_model_fields(model: &ModelInfo) -> Option<Value> {
             if object.get("block_binding").is_some_and(|binding| !binding.is_null()) {
                 push_bedrock_beta(&mut betas, crate::providers::THINKING_BINDING_BETA);
             }
-            if object.get("display").and_then(Value::as_str) == Some("titles") {
-                push_bedrock_beta(&mut betas, crate::providers::THINKING_TITLES_BETA);
+            match object.get("display").and_then(Value::as_str) {
+                Some("titles") => push_bedrock_beta(&mut betas, crate::providers::THINKING_TITLES_BETA),
+                Some("updates") => push_bedrock_beta(&mut betas, crate::providers::THINKING_UPDATES_BETA),
+                _ => {}
             }
         }
     }
@@ -4314,10 +4368,13 @@ fn bedrock_tool_choice(model: &ModelInfo) -> Option<Value> {
 /// unsupported `tool_calls` shape, a tool call without id/name, or tool-call
 /// arguments that are not valid JSON.
 pub fn build_bedrock_body<M: Borrow<ChatMessage>>(model: &ModelInfo, messages: &[M], tools: &[ToolDef]) -> anyhow::Result<Value> {
+    let owned: Vec<ChatMessage> = messages.iter().map(|message| message.borrow().clone()).collect();
+    let (clean_tools, clean_messages) = crate::providers::tool_updates::fold_all(&owned, tools);
+    let tools = clean_tools.as_slice();
     let mut system_blocks: Vec<Value> = Vec::new();
     let mut translated: Vec<Value> = Vec::new();
-    for message in messages {
-        let message = message.borrow();
+    for message in &clean_messages {
+        let message = message;
         if message.role.eq_ignore_ascii_case("system") || message.role.eq_ignore_ascii_case("developer") {
             let text = content_text(message.content.as_ref());
             if !text.is_empty() {
@@ -6011,7 +6068,10 @@ impl ConfigProvider {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<BoxStream>> + Send + 'a>> {
         Box::pin(async move {
             let custom_fields = crate::providers::freeform::custom_fields(model, tools);
-            let can_cache_messages = !openai_chat_needs_full_lowering(model, &messages);
+            let can_cache_messages = !openai_chat_needs_full_lowering(model, &messages)
+                && !messages
+                    .iter()
+                    .any(|message| crate::providers::tool_updates::parse_marker(message).is_some());
             let mut messages = Some(messages);
             let cached_keys = message_keys.filter(|keys| can_cache_messages && keys.len() == messages.as_ref().map_or(0, Vec::len));
             let serialize = |body: Value| -> anyhow::Result<crate::providers::JsonBody> {
@@ -6125,12 +6185,16 @@ impl ConfigProvider {
             let api_key = self.resolved_api_key();
             match self.transport {
                 Transport::ChatCompletions => {
-                    if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty()) {
+                    if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty())
+                        && !has_header(&headers, "Authorization")
+                    {
                         push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
                     }
                 }
                 Transport::AnthropicMessages => {
-                    if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty()) {
+                    if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty())
+                        && !has_header(&headers, "x-api-key")
+                    {
                         push_header(&mut headers, "x-api-key", key);
                     }
                     if !has_header(&headers, "anthropic-version") {
@@ -6138,25 +6202,35 @@ impl ConfigProvider {
                     }
                 }
                 Transport::GoogleGenerateContent => {
-                    if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty()) {
+                    if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty())
+                        && !has_header(&headers, "x-goog-api-key")
+                    {
                         push_header(&mut headers, "x-goog-api-key", key);
                     }
                 }
                 Transport::GoogleVertex => {
-                    let token = self.vertex_access_token().await?;
-                    push_header(&mut headers, "Authorization", &format!("Bearer {token}"));
+                    if !has_header(&headers, "Authorization") {
+                        let token = self.vertex_access_token().await?;
+                        push_header(&mut headers, "Authorization", &format!("Bearer {token}"));
+                    }
                 }
                 Transport::AzureChatCompletions => {
-                    if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty()) {
+                    if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty())
+                        && !has_header(&headers, "api-key")
+                    {
                         push_header(&mut headers, "api-key", key);
                     }
                 }
                 Transport::Bedrock | Transport::BedrockMantle => {
-                    push_header(&mut headers, "content-type", "application/json");
+                    if !has_header(&headers, "content-type") {
+                        push_header(&mut headers, "content-type", "application/json");
+                    }
                     let is_mantle = self.transport == Transport::BedrockMantle;
                     match self.resolve_bedrock_auth()? {
                         BedrockAuth::Bearer(token) => {
-                            push_header(&mut headers, "Authorization", &format!("Bearer {token}"));
+                            if !has_header(&headers, "Authorization") {
+                                push_header(&mut headers, "Authorization", &format!("Bearer {token}"));
+                            }
                         }
                         BedrockAuth::SigV4(credentials) => {
                             let region = if self.region.trim().is_empty() {
@@ -10451,5 +10525,179 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn caller_headers_override_default_auth_and_json_content_type() {
+        // Chat completions: caller Authorization and Content-Type win.
+        let chat_server = spawn_fake_server(200, "OK", "text/event-stream", "data: [DONE]\n\n".into());
+        let provider = ConfigProvider::from_config(
+            "mockprov",
+            &json!({
+                "package": "aisdk:@ai-sdk/openai-compatible",
+                "settings": {"baseURL": chat_server.base_url.clone(), "apiKey": "sk-provider"}
+            }),
+        )
+        .expect("chat provider")
+        .with_retry_policy(no_retry());
+        let mut model = test_model(json!({}));
+        model.headers = BTreeMap::from([
+            ("Authorization".to_owned(), "Bearer caller-token".to_owned()),
+            ("Content-Type".to_owned(), "application/json; charset=utf-8".to_owned()),
+        ])
+        .into();
+        let stream = provider
+            .stream_chat(&model, &[ChatMessage::text("user", "hi")], &[], "ses_1", &[])
+            .await
+            .expect("chat request");
+        drop(stream);
+        assert_eq!(chat_server.captured_header("Authorization").as_deref(), Some("Bearer caller-token"));
+        assert_eq!(
+            chat_server.captured_header("content-type").as_deref(),
+            Some("application/json; charset=utf-8")
+        );
+
+        // Anthropic Messages: caller x-api-key wins while required betas merge
+        // with a caller Anthropic-Beta value.
+        let anthropic_server = spawn_fake_server(200, "OK", "text/event-stream", "data: [DONE]\n\n".into());
+        let anthropic = ConfigProvider::from_config(
+            "anthropic",
+            &json!({
+                "package": "aisdk:@ai-sdk/anthropic",
+                "settings": {"baseURL": anthropic_server.base_url.clone(), "apiKey": "sk-ant-provider"}
+            }),
+        )
+        .expect("anthropic provider")
+        .with_retry_policy(no_retry());
+        let mut anthropic_model = test_model(json!({}));
+        anthropic_model.provider_id = "anthropic".into();
+        anthropic_model.headers = BTreeMap::from([
+            ("X-Api-Key".to_owned(), "sk-ant-caller".to_owned()),
+            ("Anthropic-Beta".to_owned(), "custom-beta-1".to_owned()),
+        ])
+        .into();
+        let stream = anthropic
+            .stream_chat(&anthropic_model, &[ChatMessage::text("user", "hi")], &[], "ses_1", &[])
+            .await
+            .expect("anthropic request");
+        drop(stream);
+        assert_eq!(anthropic_server.captured_header("x-api-key").as_deref(), Some("sk-ant-caller"));
+        let beta_header = anthropic_server.captured_header("anthropic-beta").unwrap_or_default();
+        let betas: Vec<&str> = beta_header.split(',').map(str::trim).collect();
+        assert!(betas.contains(&"custom-beta-1"), "betas: {betas:?}");
+        assert!(betas.contains(&"interleaved-thinking-2025-05-14"), "betas: {betas:?}");
+
+        // Bedrock bearer: caller Authorization and Content-Type win.
+        let bedrock_server = spawn_fake_server(200, "OK", "application/vnd.amazon.eventstream", String::new());
+        let bedrock = ConfigProvider::from_config(
+            "amazon-bedrock",
+            &json!({
+                "package": "aisdk:@ai-sdk/amazon-bedrock",
+                "settings": {
+                    "baseURL": bedrock_server.base_url.clone(),
+                    "region": "us-east-1",
+                    "apiKey": "bedrock-token",
+                    "fetchModels": false
+                }
+            }),
+        )
+        .expect("bedrock provider")
+        .with_retry_policy(no_retry());
+        let mut bedrock_model = test_model(json!({}));
+        bedrock_model.provider_id = "amazon-bedrock".into();
+        bedrock_model.headers = BTreeMap::from([
+            ("Authorization".to_owned(), "Bearer caller-bedrock".to_owned()),
+            ("Content-Type".to_owned(), "application/json; charset=utf-8".to_owned()),
+        ])
+        .into();
+        let stream = bedrock
+            .stream_chat(&bedrock_model, &[ChatMessage::text("user", "hi")], &[], "ses_1", &[])
+            .await
+            .expect("bedrock request");
+        drop(stream);
+        assert_eq!(
+            bedrock_server.captured_header("Authorization").as_deref(),
+            Some("Bearer caller-bedrock")
+        );
+        assert_eq!(
+            bedrock_server.captured_header("content-type").as_deref(),
+            Some("application/json; charset=utf-8")
+        );
+
+        // Media JSON: caller auth and Content-Type win; multipart keeps the
+        // generated boundary even when caller set Content-Type.
+        let speech_server = spawn_fake_server(200, "OK", "audio/mpeg", "abc".into());
+        let speech_provider = ConfigProvider::from_config(
+            "mockprov",
+            &json!({
+                "package": "aisdk:@ai-sdk/openai-compatible",
+                "settings": {"baseURL": speech_server.base_url.clone(), "apiKey": "sk-provider"}
+            }),
+        )
+        .expect("speech provider")
+        .with_retry_policy(no_retry());
+        let mut media_model = test_model(json!({}));
+        media_model.headers = BTreeMap::from([
+            ("Authorization".to_owned(), "Bearer media-caller".to_owned()),
+            ("Content-Type".to_owned(), "application/vnd.test+json".to_owned()),
+        ])
+        .into();
+        speech_provider
+            .speech(
+                &media_model,
+                SpeechInput {
+                    text: "hello".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("speech request");
+        assert_eq!(
+            speech_server.captured_header("Authorization").as_deref(),
+            Some("Bearer media-caller")
+        );
+        assert_eq!(
+            speech_server.captured_header("content-type").as_deref(),
+            Some("application/vnd.test+json")
+        );
+
+        let transcribe_server = spawn_fake_server(200, "OK", "application/json", r#"{"text":"hello"}"#.into());
+        let transcribe_provider = ConfigProvider::from_config(
+            "mockprov",
+            &json!({
+                "package": "aisdk:@ai-sdk/openai-compatible",
+                "settings": {"baseURL": transcribe_server.base_url.clone(), "apiKey": "sk-provider"}
+            }),
+        )
+        .expect("transcribe provider")
+        .with_retry_policy(no_retry());
+        let mut transcribe_model = test_model(json!({}));
+        transcribe_model.headers = BTreeMap::from([
+            ("Authorization".to_owned(), "Bearer audio-caller".to_owned()),
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+        ])
+        .into();
+        transcribe_provider
+            .transcribe(
+                &transcribe_model,
+                TranscriptionInput {
+                    audio: vec![1, 2, 3],
+                    mime: "audio/wav".to_owned(),
+                    language: None,
+                    prompt: None,
+                    timestamps: None,
+                },
+            )
+            .await
+            .expect("transcription request");
+        assert_eq!(
+            transcribe_server.captured_header("Authorization").as_deref(),
+            Some("Bearer audio-caller")
+        );
+        let content_type = transcribe_server.captured_header("content-type").unwrap_or_default();
+        assert!(
+            content_type.starts_with("multipart/form-data; boundary="),
+            "content-type: {content_type}"
+        );
     }
 }

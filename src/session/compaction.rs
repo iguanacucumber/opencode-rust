@@ -3,7 +3,7 @@
 //! `Engine::compact` for locations without a resolvable model.
 
 use super::*;
-use serde_json::json;
+use serde_json::{Map, json};
 
 const SUMMARY_TEMPLATE: &str = "You MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.
 <template>
@@ -130,10 +130,6 @@ fn compaction_keep_tokens(directory: &str) -> u64 {
     .flatten()
     .find_map(|value| value.as_u64().or_else(|| value.as_f64().filter(|v| *v >= 0.0).map(|v| v as u64)))
     .unwrap_or(15_000)
-}
-
-fn compaction_jobs_enabled(directory: &str) -> bool {
-    crate::config::feature_flag_enabled(directory, "compaction_jobs")
 }
 
 /// Select the verbatim recent tail kept beside the summary
@@ -440,7 +436,182 @@ struct CompactionRequestResult {
     error: Option<String>,
 }
 
+const COMPACTION_SUBAGENTS_MAX_IDLE: usize = 10;
+const COMPACTION_SUBAGENTS_MAX: usize = 20;
+const COMPACTION_SUBAGENT_TITLE_MAX_CHARS: usize = 120;
+const COMPACTION_BACKGROUND_MAX: usize = 20;
+const COMPACTION_BACKGROUND_COMMAND_MAX_CHARS: usize = 200;
+
+fn collapse_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(value: &str, max: usize) -> String {
+    let mut chars = value.chars();
+    let collected: Vec<char> = chars.by_ref().collect();
+    if collected.len() <= max {
+        value.to_string()
+    } else {
+        let mut out: String = collected[..max.saturating_sub(1)].iter().collect();
+        out.push('…');
+        out
+    }
+}
+
+fn compaction_background_entry(job: &crate::job::JobInfo, session_id: &str) -> Option<Value> {
+    if job.session_id != session_id {
+        return None;
+    }
+    match &job.spec {
+        crate::job::JobSpec::Shell { shell_id, command } => Some(json!({
+            "kind": "shell",
+            "sessionID": session_id,
+            "shellID": shell_id,
+            "command": truncate_chars(&collapse_whitespace(command), COMPACTION_BACKGROUND_COMMAND_MAX_CHARS),
+        })),
+        crate::job::JobSpec::Image { path, model } => Some(json!({
+            "kind": "image",
+            "sessionID": session_id,
+            "path": path,
+            "model": model,
+        })),
+        crate::job::JobSpec::Video { path } => Some(json!({
+            "kind": "video",
+            "sessionID": session_id,
+            "path": path,
+        })),
+        crate::job::JobSpec::CodeMode => Some(json!({
+            "kind": "codemode",
+            "sessionID": session_id,
+            "jobID": job.id,
+        })),
+        crate::job::JobSpec::Subagent { .. } => None,
+    }
+}
+
 impl Engine {
+    /// Direct subagents and running background jobs for compaction metadata
+    /// (upstream `SessionCompactionSubagents.collect` /
+    /// `SessionCompactionBackground.collect`).
+    fn compaction_metadata_lists(&self, session_id: &str) -> (Vec<Value>, Vec<Value>) {
+        let infos = self.all_session_infos();
+        let mut parent_of: HashMap<String, String> = HashMap::new();
+        for info in &infos {
+            if let (Some(id), Some(parent)) = (info.get("id").and_then(Value::as_str), info.get("parentID").and_then(Value::as_str)) {
+                parent_of.insert(id.to_string(), parent.to_string());
+            }
+        }
+        let running_jobs = self
+            .jobs_store()
+            .map(|store| {
+                store.list(
+                    &crate::job::JobFilter {
+                        status: Some(crate::job::JobStatus::Running),
+                        session_id: Some(session_id.to_string()),
+                        descendants: true,
+                        kind: None,
+                    },
+                    &|id| parent_of.get(id).cloned(),
+                )
+            })
+            .unwrap_or_default();
+
+        let direct_child = |from: &str| -> Option<String> {
+            let mut current = from.to_string();
+            let mut seen = std::collections::HashSet::new();
+            while current != session_id && seen.insert(current.clone()) {
+                let parent = parent_of.get(&current)?.clone();
+                if parent == session_id {
+                    return Some(current);
+                }
+                current = parent;
+            }
+            None
+        };
+        let mut working: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut delegated: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for job in &running_jobs {
+            match &job.spec {
+                crate::job::JobSpec::Subagent { child_session_id, .. } => {
+                    delegated.insert(child_session_id.clone());
+                    if let Some(child) = direct_child(child_session_id) {
+                        working.insert(child);
+                    }
+                }
+                _ => {
+                    if let Some(child) = direct_child(&job.session_id) {
+                        working.insert(child);
+                    }
+                }
+            }
+        }
+
+        let mut children: Vec<&Value> = infos
+            .iter()
+            .filter(|info| {
+                info.get("parentID").and_then(Value::as_str) == Some(session_id)
+                    && !side::is_side_info(info)
+                    && !info.pointer("/time/archived").is_some_and(|value| !value.is_null())
+            })
+            .collect();
+        children.sort_by(|a, b| {
+            let key = |info: &Value| {
+                (
+                    info.pointer("/time/updated").and_then(Value::as_i64).unwrap_or(0),
+                    info.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                )
+            };
+            key(b).cmp(&key(a))
+        });
+        let mut subagents: Vec<Value> = Vec::new();
+        for child in children {
+            let Some(child_id) = child.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let automation_run = child_id.starts_with("ses_aut_");
+            let codemode_agent = child.pointer("/metadata/codemodeAgent").is_some();
+            if (automation_run || codemode_agent) && !delegated.contains(child_id) {
+                continue;
+            }
+            let busy = child
+                .pointer("/time/busy")
+                .and_then(Value::as_i64)
+                .is_some_and(|busy| child.pointer("/time/idle").and_then(Value::as_i64).is_none_or(|idle| busy > idle));
+            let status = if working.contains(child_id) || busy { "running" } else { "idle" };
+            let mut entry = Map::new();
+            entry.insert("id".to_string(), Value::String(child_id.to_string()));
+            if let Some(agent) = child.get("agent").and_then(Value::as_str).filter(|value| !value.is_empty()) {
+                entry.insert("agent".to_string(), Value::String(agent.to_string()));
+            }
+            if let Some(title) = child.get("title").and_then(Value::as_str).map(collapse_whitespace) {
+                let title = truncate_chars(&title, COMPACTION_SUBAGENT_TITLE_MAX_CHARS);
+                if !title.is_empty() {
+                    entry.insert("title".to_string(), Value::String(title));
+                }
+            }
+            entry.insert("status".to_string(), Value::String(status.to_string()));
+            subagents.push(Value::Object(entry));
+        }
+        let running: Vec<Value> = subagents
+            .iter()
+            .filter(|entry| entry.get("status").and_then(Value::as_str) == Some("running"))
+            .cloned()
+            .collect();
+        let idle: Vec<Value> = subagents
+            .into_iter()
+            .filter(|entry| entry.get("status").and_then(Value::as_str) == Some("idle"))
+            .take(COMPACTION_SUBAGENTS_MAX_IDLE)
+            .collect();
+        let subagents = running.into_iter().chain(idle).take(COMPACTION_SUBAGENTS_MAX).collect();
+
+        let background: Vec<Value> = running_jobs
+            .iter()
+            .filter_map(|job| compaction_background_entry(job, session_id))
+            .take(COMPACTION_BACKGROUND_MAX)
+            .collect();
+        (subagents, background)
+    }
+
     /// Model-backed compaction used by the HTTP route and automatic
     /// threshold compaction. Falls back to the deterministic local compaction
     /// when the session has no resolvable chat model/provider.
@@ -486,7 +657,7 @@ impl Engine {
             Ok(value) => value,
             Err(error) => return self.publish_compaction_unavailable(id, reason, input_id, delivery, &error),
         };
-        let prompt = build_compaction_prompt(previous.is_some(), previous_legacy, compaction_jobs_enabled(&directory));
+        let prompt = build_compaction_prompt(previous.is_some(), previous_legacy, true);
 
         let mut started_data = json!({"sessionID": id, "reason": reason});
         if reason == "manual" {
@@ -646,6 +817,23 @@ impl Engine {
             return Ok(msg);
         }
 
+        let (subagents, background) = self.compaction_metadata_lists(id);
+        let mut listed = Map::new();
+        if !subagents.is_empty() {
+            listed.insert("subagents".to_string(), Value::Array(subagents));
+        }
+        if !background.is_empty() {
+            listed.insert("background".to_string(), Value::Array(background));
+        }
+        if !listed.is_empty() {
+            if let Some(existing) = metadata.as_object() {
+                for (key, value) in existing {
+                    listed.insert(key.clone(), value.clone());
+                }
+            }
+            metadata = Value::Object(listed);
+        }
+
         let model_ref = model_ref_wire(&model, &info);
         let mut msg = json!({
             "id": compaction_id,
@@ -676,6 +864,7 @@ impl Engine {
             ended_data["inputID"] = json!(compaction_id);
         }
         self.emit_session_event(id, "session.compaction.ended", ended_data);
+        crate::tool_state::clear(&self.db, id);
         self.emit_session_event(id, "session.compaction", msg.clone());
         if reason == "manual" {
             self.ensure_compaction_inbox(id, &compaction_id, delivery);

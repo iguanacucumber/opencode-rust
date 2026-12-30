@@ -662,7 +662,7 @@ fn tool_use_deny_hides_tool_from_provider_catalog() {
         .filter_map(|tool| tool["function"]["name"].as_str())
         .collect();
     assert!(!names.contains(&"bash"), "tool.use-denied bash must not be offered: {names:?}");
-    for expected in ["read", "write", "edit", "grep", "glob", "list", "webfetch", "websearch"] {
+    for expected in ["read", "write", "edit", "grep", "glob", "list", "websearch"] {
         assert!(names.contains(&expected), "{expected} must stay in catalog: {names:?}");
     }
 }

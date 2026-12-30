@@ -1021,39 +1021,31 @@ pub const FLAG_REGISTRY_KEYS: &[&str] = &[
     "console_watches",
     "model_promotions",
     "model_speeds",
+    "tool_updates",
     "full_codemode",
-    "subagent_join",
     "codemode_repl",
-    "codemode_shell_timeout",
     "codemode_agents",
     "machines",
     "home_memory",
     "project_overlay",
-    "opencode_api",
-    "compaction_jobs",
     "sqlite_fts",
-    "litellm_gateways",
     "portkey",
     "bifrost",
     "browser_stream_tunnel",
     "rich_media",
     "mcp_apps",
-    "no_project",
     "sidebar_multi_select",
+    "side_threads",
 ];
 
 /// Flags the server reports to clients at `GET /api/experimental/flag`
 /// (upstream `ConfigFlag.ui`, in order); all other registry flags stay internal.
-pub const FLAG_UI_KEYS: &[&str] = &["full_codemode", "mcp_apps", "sidebar_multi_select", "no_project"];
+pub const FLAG_UI_KEYS: &[&str] = &["full_codemode", "mcp_apps", "sidebar_multi_select", "side_threads"];
 
 /// Opt-in-only flags (upstream `ConfigFlag.optInOnly`): off by default on every
 /// channel, and skipped by both wildcards (`OPENCODE_FLAGS=all`,
 /// `experimental.all_flags`); an explicit per-flag setting still enables them.
 const FLAG_OPT_IN_ONLY: &[&str] = &["todo", "model_speeds"];
-
-/// Local-only flags (upstream `ConfigFlag.localOnly`): off outside local/dev
-/// builds whatever `OPENCODE_FLAGS` or config say.
-const FLAG_LOCAL_ONLY: &[&str] = &["opencode_api"];
 
 /// Upstream `ConfigFlag.wildcard`: the `OPENCODE_FLAGS` entry enabling all
 /// flags except opt-in-only ones.
@@ -1119,20 +1111,21 @@ fn parse_flag_overrides(overrides: Option<&str>) -> BTreeMap<String, bool> {
     env
 }
 
-/// The `experimental` object of the highest-priority document that sets one
-/// (`entries` are lowest-to-highest precedence, as [`config_documents`]
-/// emits them), mirroring upstream `findLast` in `flag/resolve.ts`.
-fn flag_experimental(entries: &[Value]) -> Option<&JsonMap> {
+/// The `experimental.<key>` boolean of the highest-priority document that
+/// sets that key (`entries` are lowest-to-highest precedence, as
+/// [`config_documents`] emits them), mirroring upstream `findLast` in
+/// `flag/resolve.ts`.
+fn flag_experimental_key(entries: &[Value], key: &str) -> Option<bool> {
     entries.iter().rev().find_map(|entry| {
         if cfg_str(entry, "type") != Some("document") {
             return None;
         }
-        entry.get("info")?.get("experimental")?.as_object()
+        entry.get("info")?.get("experimental")?.get(key)?.as_bool()
     })
 }
 
 /// `experimental.all_flags` of the highest-priority document that sets it
-/// (separately from [`flag_experimental`], so a global `all_flags: true`
+/// (separately from [`flag_experimental_key`], so a global `all_flags: true`
 /// survives a project `experimental` block that does not mention it, while a
 /// later `all_flags: false` stops it). Absent means `false`, which is not a
 /// kill switch: resolution falls through to the build defaults.
@@ -1150,26 +1143,23 @@ fn flag_all_flags(entries: &[Value]) -> bool {
 }
 
 /// Resolve every registry flag to a boolean, upstream `Flag.resolve`
-/// precedence: local-only gate, then `OPENCODE_FLAGS` (explicit `-key`/`key`,
-/// then the `all` wildcard), then `experimental.<key>` / `all_flags`, then
-/// the build-channel default (on for local/dev, off otherwise; opt-in-only
-/// flags off on every channel).
+/// precedence: `OPENCODE_FLAGS` (explicit `-key`/`key`, then the `all`
+/// wildcard), then `experimental.<key>` / `all_flags`, then the build-channel
+/// default (on for local/dev, off otherwise; opt-in-only flags off on every
+/// channel).
 fn resolve_feature_flags(entries: &[Value], channel: &str, overrides: Option<&str>) -> JsonMap {
     let env = parse_flag_overrides(overrides);
     let all_env = env.get(FLAG_WILDCARD) == Some(&true);
-    let experimental = flag_experimental(entries);
     let all_flags = flag_all_flags(entries);
     let on_default = flag_on_by_default(channel);
     let mut out = JsonMap::new();
     for &key in FLAG_REGISTRY_KEYS {
         let opt_in_only = FLAG_OPT_IN_ONLY.contains(&key);
-        let enabled = if FLAG_LOCAL_ONLY.contains(&key) && !on_default {
-            false
-        } else if let Some(value) = env.get(key) {
+        let enabled = if let Some(value) = env.get(key) {
             *value
         } else if all_env && !opt_in_only {
             true
-        } else if let Some(value) = experimental.and_then(|exp| exp.get(key)).and_then(Value::as_bool) {
+        } else if let Some(value) = flag_experimental_key(entries, key) {
             value
         } else if all_flags && !opt_in_only {
             true
@@ -1193,7 +1183,7 @@ pub struct FeatureFlagData {
     pub full_codemode: bool,
     pub mcp_apps: bool,
     pub sidebar_multi_select: bool,
-    pub no_project: bool,
+    pub side_threads: bool,
 }
 
 impl FeatureFlagData {
@@ -1202,7 +1192,7 @@ impl FeatureFlagData {
             "full_codemode" => self.full_codemode,
             "mcp_apps" => self.mcp_apps,
             "sidebar_multi_select" => self.sidebar_multi_select,
-            "no_project" => self.no_project,
+            "side_threads" => self.side_threads,
             _ => false,
         }
     }
@@ -1270,7 +1260,7 @@ fn feature_flag_data_in(directory: &str, global_dir: &Path, channel: &str, overr
         full_codemode: flag("full_codemode"),
         mcp_apps: flag("mcp_apps"),
         sidebar_multi_select: flag("sidebar_multi_select"),
-        no_project: flag("no_project"),
+        side_threads: flag("side_threads"),
     }
 }
 
@@ -1287,7 +1277,7 @@ fn feature_flags_in(directory: &str, global_dir: &Path, channel: &str, overrides
 /// Resolved feature flags for `directory`, in the shape the
 /// `GET /api/experimental/flag` handler puts under `data`: an object with
 /// exactly the upstream UI keys (`full_codemode`, `mcp_apps`,
-/// `sidebar_multi_select`, `no_project`) mapped to booleans (upstream
+/// `sidebar_multi_select`, `side_threads`) mapped to booleans (upstream
 /// protocol `Record<String, Boolean>`; the handler in
 /// `packages/server/src/handlers/flag.ts` filters `Flag.all` down to
 /// `ConfigFlag.ui` the same way).
@@ -2180,6 +2170,7 @@ const COMPATIBILITY_KEYS: &[&str] = &[
     "supportsThinkingBlockBinding",
     "supportsEffortUpdates",
     "supportsSystemUpdates",
+    "supportsToolUpdates",
     "mediaInput",
 ];
 
@@ -2193,7 +2184,7 @@ fn pick_compatibility(v: &Value, provider_level: bool) -> Option<Value> {
         if provider_level
             && matches!(
                 key.as_str(),
-                "supportsThinkingBlockBinding" | "supportsEffortUpdates" | "supportsSystemUpdates"
+                "supportsThinkingBlockBinding" | "supportsEffortUpdates" | "supportsSystemUpdates" | "supportsToolUpdates"
             )
         {
             continue;
@@ -2203,6 +2194,9 @@ fn pick_compatibility(v: &Value, provider_level: bool) -> Option<Value> {
             "maxTokensField" => matches!(value.as_str(), Some("max_completion_tokens" | "max_tokens")),
             "cacheFormat" => matches!(value.as_str(), Some("anthropic" | "alibaba")),
             "mediaInput" => matches!(value.as_str(), Some("assets" | "state" | "root")),
+            "supportsToolUpdates" => value
+                .as_array()
+                .is_some_and(|items| items.iter().all(|item| matches!(item.as_str(), Some("add" | "remove" | "replace")))),
             _ => value.is_boolean(),
         };
         if ok {
@@ -2542,6 +2536,9 @@ fn migrate_legacy_mcp_server(raw: &Value) -> Option<Value> {
     if let Some(timeout) = raw.as_object().and_then(|m| m.get("timeout")).and_then(positive_int) {
         out.insert("timeout".to_string(), mcp_timeout_obj(timeout));
     }
+    if let Some(protocol) = cfg_str(raw, "protocol").filter(|p| matches!(*p, "legacy" | "auto" | "2026-07-28")) {
+        out.insert("protocol".to_string(), json!(protocol));
+    }
     Some(Value::Object(out))
 }
 
@@ -2678,25 +2675,21 @@ const EXPERIMENTAL_BOOL_KEYS: &[&str] = &[
     "console_watches",
     "model_promotions",
     "model_speeds",
+    "tool_updates",
     "full_codemode",
-    "subagent_join",
     "codemode_repl",
-    "codemode_shell_timeout",
     "codemode_agents",
     "machines",
     "home_memory",
     "project_overlay",
-    "opencode_api",
-    "compaction_jobs",
     "sqlite_fts",
-    "litellm_gateways",
     "portkey",
     "bifrost",
     "browser_stream_tunnel",
     "rich_media",
     "mcp_apps",
-    "no_project",
     "sidebar_multi_select",
+    "side_threads",
 ];
 
 fn normalize_experimental_section(input: &JsonMap) -> Option<Value> {
@@ -3373,6 +3366,7 @@ fn builtin_agents() -> Vec<Value> {
     let mut plan_permissions = default_agent_permissions();
     plan_permissions.push(permission_rule("question", "*", "allow"));
     plan_permissions.push(permission_rule("edit", "*", "deny"));
+    plan_permissions.push(permission_rule("opencode_api", "*", "deny"));
     let plan_dir = home_dir().unwrap_or_else(|| PathBuf::from(".opencode"));
     let plan_dir = if home_dir().is_some() {
         plan_dir.join(".opencode").join("plan")
@@ -5339,9 +5333,7 @@ mod tests {
             // Opt-in-only flags stay off even on local/dev builds.
             assert_eq!(resolved["todo"], json!(false));
             assert_eq!(resolved["model_speeds"], json!(false));
-            assert_eq!(resolved["opencode_api"], json!(true));
         }
-        assert_eq!(latest["opencode_api"], json!(false));
     }
 
     #[test]
@@ -5354,16 +5346,23 @@ mod tests {
         assert_eq!(off["full_codemode"], json!(false));
         assert_eq!(off["mcp_apps"], json!(true));
 
-        // Only the highest-priority document that sets `experimental` counts:
-        // a later block without the key hides an earlier setting (upstream
-        // core flag.test.ts), and a document with no `experimental` is skipped.
+        // Each flag reads the highest-priority document that sets that key,
+        // so a later experimental block without the key does not hide an
+        // earlier setting, and a document with no experimental is skipped.
         let entries = vec![
             flag_doc(json!({"full_codemode": true})),
             flag_doc(json!({"subagent_depth": 2})),
             json!({"type": "document", "path": "/x/opencode.json", "info": {}}),
         ];
         let resolved = resolve_feature_flags(&entries, "latest", None);
+        assert_eq!(resolved["full_codemode"], json!(true));
+        let entries = vec![
+            flag_doc(json!({"full_codemode": true, "mcp_apps": true})),
+            flag_doc(json!({"full_codemode": false})),
+        ];
+        let resolved = resolve_feature_flags(&entries, "latest", None);
         assert_eq!(resolved["full_codemode"], json!(false));
+        assert_eq!(resolved["mcp_apps"], json!(true));
     }
 
     #[test]
@@ -5421,22 +5420,10 @@ mod tests {
         // nothing (unknown key).
         let resolved = resolve_feature_flags(&[], "latest", Some("model_speeds"));
         assert_eq!(resolved["model_speeds"], json!(true));
+        let resolved = resolve_feature_flags(&[], "latest", Some("tool_updates"));
+        assert_eq!(resolved["tool_updates"], json!(true));
         let resolved = resolve_feature_flags(&[], "latest", Some("all_flags"));
         assert_eq!(resolved["full_codemode"], json!(false));
-
-        // Local-only flag is unavailable outside local/dev, whatever the
-        // env or config say, and can still be disabled there by either.
-        let entries = [flag_doc(json!({"opencode_api": true}))];
-        assert_eq!(
-            resolve_feature_flags(&entries, "latest", Some("opencode_api"))["opencode_api"],
-            json!(false)
-        );
-        assert_eq!(resolve_feature_flags(&[], "dev", Some("all"))["opencode_api"], json!(true));
-        assert_eq!(
-            resolve_feature_flags(&[], "dev", Some("-opencode_api"))["opencode_api"],
-            json!(false)
-        );
-        assert_eq!(resolve_feature_flags(&entries, "dev", None)["opencode_api"], json!(true));
     }
 
     #[test]
@@ -5450,10 +5437,9 @@ mod tests {
         for &key in FLAG_UI_KEYS {
             assert!(FLAG_REGISTRY_KEYS.contains(&key), "ui key {key} not in registry");
         }
-        assert!(!FLAG_LOCAL_ONLY.iter().any(|key| FLAG_UI_KEYS.contains(key)));
         assert!(FLAG_OPT_IN_ONLY.contains(&"todo"));
         assert!(FLAG_OPT_IN_ONLY.contains(&"model_speeds"));
-        assert_eq!(FLAG_UI_KEYS, &["full_codemode", "mcp_apps", "sidebar_multi_select", "no_project"]);
+        assert_eq!(FLAG_UI_KEYS, &["full_codemode", "mcp_apps", "sidebar_multi_select", "side_threads"]);
     }
 
     #[test]
@@ -5482,7 +5468,7 @@ mod tests {
                 "full_codemode": true,
                 "mcp_apps": false,
                 "sidebar_multi_select": false,
-                "no_project": false
+                "side_threads": false
             })
         );
         assert_eq!(
@@ -5491,7 +5477,7 @@ mod tests {
                 "full_codemode": true,
                 "mcp_apps": false,
                 "sidebar_multi_select": true,
-                "no_project": true
+                "side_threads": true
             })
         );
         assert_eq!(
@@ -5500,11 +5486,11 @@ mod tests {
                 "full_codemode": true,
                 "mcp_apps": true,
                 "sidebar_multi_select": false,
-                "no_project": false
+                "side_threads": false
             })
         );
         let keys: Vec<&str> = latest.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, vec!["full_codemode", "mcp_apps", "no_project", "sidebar_multi_select"]);
+        assert_eq!(keys, vec!["full_codemode", "mcp_apps", "side_threads", "sidebar_multi_select"]);
     }
 
     #[test]
@@ -5523,7 +5509,7 @@ mod tests {
             json!({
                 "full_codemode": false,
                 "mcp_apps": false,
-                "no_project": false,
+                "side_threads": false,
                 "sidebar_multi_select": false
             })
         );
@@ -5532,7 +5518,7 @@ mod tests {
             json!({
                 "full_codemode": true,
                 "mcp_apps": true,
-                "no_project": true,
+                "side_threads": true,
                 "sidebar_multi_select": true
             })
         );
@@ -5567,11 +5553,11 @@ mod tests {
             full_codemode: true,
             mcp_apps: true,
             sidebar_multi_select: false,
-            no_project: false,
+            side_threads: false,
         };
         assert_eq!(
             serde_json::to_string(&data).unwrap(),
-            r#"{"full_codemode":true,"mcp_apps":true,"sidebar_multi_select":false,"no_project":false}"#
+            r#"{"full_codemode":true,"mcp_apps":true,"sidebar_multi_select":false,"side_threads":false}"#
         );
         let response = FeatureFlagsResponse {
             location: FeatureFlagLocation {
@@ -5581,7 +5567,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&response).unwrap(),
-            r#"{"location":{"directory":"/tmp/project"},"data":{"full_codemode":true,"mcp_apps":true,"sidebar_multi_select":false,"no_project":false}}"#
+            r#"{"location":{"directory":"/tmp/project"},"data":{"full_codemode":true,"mcp_apps":true,"sidebar_multi_select":false,"side_threads":false}}"#
         );
     }
 
@@ -6081,17 +6067,13 @@ fn experimental_all_flags_value(info: &Value) -> Option<bool> {
 /// explicitly: mirrors the `media_blob` leg of [`resolve_feature_flags`]
 /// with no per-flag config entry — `OPENCODE_FLAGS` explicit `media_blob`,
 /// then the `all` wildcard, then config `all_flags`, then the build-channel
-/// default. `media_blob` is in neither [`FLAG_OPT_IN_ONLY`] nor
-/// [`FLAG_LOCAL_ONLY`], so the wildcard/`all_flags` legs apply and the
-/// channel leg is on exactly for `local`/`dev` ([`flag_on_by_default`]);
-/// the opt-in/local-only checks stay explicit so this remains a mirror of
-/// the resolver, not a hard-coded channel switch. The env token
+/// default. `media_blob` is not opt-in-only, so the wildcard/`all_flags` legs
+/// apply and the channel leg is on exactly for `local`/`dev`
+/// ([`flag_on_by_default`]); the opt-in check stays explicit so this remains
+/// a mirror of the resolver, not a hard-coded channel switch. The env token
 /// `all_flags` is *not* special here (unknown key, as in the resolver);
 /// the config wildcard arrives as the `all_flags` parameter. No I/O.
 fn media_blob_default_for_channel(channel: &str, flags_env: Option<&str>, all_flags: bool) -> bool {
-    if FLAG_LOCAL_ONLY.contains(&"media_blob") && !flag_on_by_default(channel) {
-        return false;
-    }
     let env = parse_flag_overrides(flags_env);
     if let Some(value) = env.get("media_blob") {
         return *value;
@@ -6118,16 +6100,12 @@ fn media_blob_env_override(value: Option<&str>) -> Option<bool> {
 }
 
 /// The `OPENCODE_FLAGS` leg of upstream `Flag.resolve` for `media_blob`
-/// (resolve.ts:54-56): the local-only gate, then an explicit
-/// `media_blob`/`-media_blob`, then the `all` wildcard (which applies,
-/// as `media_blob` is not opt-in-only). `Some` when the env layer decides
-/// the flag — upstream puts it above config — `None` when it is silent
-/// (`-all` included: false is no kill switch) and resolution falls
-/// through. No I/O.
-fn media_blob_env_leg(channel: &str, flags_env: Option<&str>) -> Option<bool> {
-    if FLAG_LOCAL_ONLY.contains(&"media_blob") && !flag_on_by_default(channel) {
-        return Some(false);
-    }
+/// (resolve.ts:54-56): an explicit `media_blob`/`-media_blob`, then the
+/// `all` wildcard (which applies, as `media_blob` is not opt-in-only).
+/// `Some` when the env layer decides the flag — upstream puts it above
+/// config — `None` when it is silent (`-all` included: false is no kill
+/// switch) and resolution falls through. No I/O.
+fn media_blob_env_leg(_channel: &str, flags_env: Option<&str>) -> Option<bool> {
     let env = parse_flag_overrides(flags_env);
     if let Some(value) = env.get("media_blob") {
         return Some(*value);

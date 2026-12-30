@@ -1199,7 +1199,7 @@ fn command_listing_builtin_file_and_config_commands() {
 }
 
 // Upstream flag.test.ts: `{location, data}` envelope. Current stub returns
-// the four UI flag keys (full_codemode/mcp_apps/sidebar_multi_select/no_project).
+// the four UI flag keys (full_codemode/mcp_apps/sidebar_multi_select/side_threads).
 #[test]
 fn flag_get_shape() {
     let root = temp_root("flag");
@@ -1258,7 +1258,7 @@ fn config_cors_preflight_echoes_configured_origin_only() {
 // Rust evidence is the wire analogue: (a) spawned servers under
 // `OPENCODE_RUST_CHANNEL` dev/latest/unknown/unset answering
 // `GET /api/experimental/flag` (upstream `flag.test.ts` UI keys
-// `full_codemode`/`mcp_apps`/`sidebar_multi_select`/`no_project`), and (b) a session prompt
+// `full_codemode`/`mcp_apps`/`sidebar_multi_select`/`side_threads`), and (b) a session prompt
 // carrying the same 1x1 png whose externalization (prompt payload +
 // stored message under the media capability header + referenced-only
 // `GET /api/experimental/media/{sha256}`) flips with the resolved
@@ -1423,31 +1423,31 @@ fn flag_channel_endpoint_defaults_dev_latest_unknown_unset_and_all() {
             "dev",
             Some("dev"),
             "",
-            r#"{"full_codemode":true,"mcp_apps":true,"sidebar_multi_select":true,"no_project":true}"#,
+            r#"{"full_codemode":true,"mcp_apps":true,"sidebar_multi_select":true,"side_threads":true}"#,
         ),
         (
             "latest",
             Some("latest"),
             "",
-            r#"{"full_codemode":false,"mcp_apps":false,"sidebar_multi_select":false,"no_project":false}"#,
+            r#"{"full_codemode":false,"mcp_apps":false,"sidebar_multi_select":false,"side_threads":false}"#,
         ),
         (
             "unknown",
             Some("unknown"),
             "",
-            r#"{"full_codemode":false,"mcp_apps":false,"sidebar_multi_select":false,"no_project":false}"#,
+            r#"{"full_codemode":false,"mcp_apps":false,"sidebar_multi_select":false,"side_threads":false}"#,
         ),
         (
             "unset",
             None,
             "",
-            r#"{"full_codemode":true,"mcp_apps":true,"sidebar_multi_select":true,"no_project":true}"#,
+            r#"{"full_codemode":true,"mcp_apps":true,"sidebar_multi_select":true,"side_threads":true}"#,
         ),
         (
             "latest+all",
             Some("latest"),
             "all",
-            r#"{"full_codemode":true,"mcp_apps":true,"sidebar_multi_select":true,"no_project":true}"#,
+            r#"{"full_codemode":true,"mcp_apps":true,"sidebar_multi_select":true,"side_threads":true}"#,
         ),
     ] {
         let root = temp_root("flagchannel");

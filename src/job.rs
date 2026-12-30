@@ -659,7 +659,7 @@ pub fn finish_subagent_result(
     let state = status.as_str();
     if let Some(info) = jobs.finish_kind(child_id, JobKind::Subagent, status) {
         publish_updated(bus, &info);
-        if let Some((parent_id, parent_revert)) = engine.deliver_subagent_result(child_id, state, error_detail) {
+        if let Some((parent_id, parent_revert)) = engine.deliver_subagent_result_since(child_id, state, error_detail, Some(info.started)) {
             if !parent_revert {
                 spawn_subagent_parent_wake(engine, parent_id);
             }

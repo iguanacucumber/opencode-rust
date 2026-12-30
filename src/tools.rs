@@ -42,6 +42,31 @@ pub(crate) fn tool_defs_shared() -> &'static [ToolDef] {
     CACHED.get_or_init(build_tool_defs).as_slice()
 }
 
+/// Upstream `HandoffTool` (tool/plugin/handoff.ts): offered only in `/btw`
+/// side threads. The description/input schema are verbatim.
+pub fn handoff_tool_def() -> ToolDef {
+    ToolDef {
+        name: "handoff".into(),
+        description: [
+            "Pass a message from this /btw side thread to the main agent, which keeps working in the main session.",
+            "Use it when the user wants the main agent to do something, such as changing files, or to know something, such as a decision.",
+            "Write a short, self-contained message: the main agent hasn't seen this side thread. The user approves it before it is sent, and the main agent reads it once it finishes its current work.",
+        ]
+        .join("\n"),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "message": {
+                    "type": "string",
+                    "description": "What the main agent should do or know"
+                }
+            },
+            "required": ["message"]
+        }),
+        freeform: None,
+    }
+}
+
 fn build_tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
@@ -84,12 +109,6 @@ fn build_tool_defs() -> Vec<ToolDef> {
             name: "list".into(),
             description: "List directory contents".into(),
             parameters: serde_json::json!({"type":"object","properties":{"path":{"type":"string"}}}),
-            freeform: None,
-        },
-        ToolDef {
-            name: "webfetch".into(),
-            description: "Fetch content from an HTTP or HTTPS URL and return it as text, markdown, or HTML. Markdown is the default. Use a more targeted tool when one is available. This tool is read-only.".into(),
-            parameters: serde_json::json!({"type":"object","properties":{"url":{"type":"string"},"format":{"type":"string","enum":["markdown","text","html"],"default":"markdown"},"timeout":{"type":"integer","description":"Optional timeout in seconds (default 30, maximum 120)","minimum":1,"maximum":120}},"required":["url"]}),
             freeform: None,
         },
         ToolDef {
@@ -197,7 +216,7 @@ It is important to remember:
         },
         ToolDef {
             name: "subagent".into(),
-            description: "Spawns an agent in a child session to work on the specified task.\nSubagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind=\"subagent\">` message each time the child goes idle, including after later work.\nKeep working on non-overlapping tasks, or briefly tell the user what you launched and end your response. Do not sleep, poll, or proactively check on the child's progress.\nNew child sessions start with fresh context, so include all relevant context and instructions when you don't pass a sessionID.\nPass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run.".into(),
+            description: "Spawns an agent in a child session to work on the specified task.\nSubagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind=\"subagent\">` message when the child goes idle.\nKeep working on non-overlapping tasks, or briefly tell the user what you launched and end your response. Do not sleep, poll, or proactively check on the child's progress.\nNew child sessions start with fresh context, so include all relevant context and instructions when you don't pass a sessionID.\nPass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -2265,6 +2284,15 @@ pub fn tool_permission_request(name: &str, args: &Value, cwd: &Path) -> ToolPerm
                     }
                 }
             }
+        };
+    }
+    if name == "handoff" {
+        let message = str_arg(args, "message").unwrap_or("").to_string();
+        return ToolPermissionRequest {
+            metadata: serde_json::json!({"message": message, "required": true}),
+            action: "handoff".to_string(),
+            resources: vec!["*".to_string()],
+            save: Vec::new(),
         };
     }
     // Machine tools (round46 P3): the single-request form returns the
@@ -5919,11 +5947,10 @@ mod tests {
         );
 
         let defs = tool_defs();
-        let def = defs.iter().find(|d| d.name == "webfetch").expect("webfetch tool def");
-        assert_eq!(def.parameters["required"], json!(["url"]));
-        assert_eq!(def.parameters["properties"]["format"]["enum"], json!(["markdown", "text", "html"]));
-        assert!(def.parameters["properties"]["url"].is_object());
-        assert!(def.parameters["properties"]["timeout"].is_object());
+        assert!(
+            defs.iter().all(|d| d.name != "webfetch"),
+            "webfetch is no longer a direct tool; Code Mode offers fetch"
+        );
         cleanup(&dir);
     }
 

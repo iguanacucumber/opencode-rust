@@ -346,7 +346,7 @@ def main() -> int:
         default=os.environ.get("OPENCODE_OFFICIAL_BIN")
         or shutil.which("opencode")
         or "",
-        help="official OpenCode CLI binary (v2.6.7 recommended)",
+        help="official OpenCode CLI binary (v2.7.0 recommended)",
     )
     parser.add_argument("--runs", type=int, default=5, help="fresh launches per server")
     parser.add_argument(
@@ -399,7 +399,7 @@ def main() -> int:
         parser.error(f"rust binary not executable: {rust_bin}")
     if not args.official_bin:
         parser.error(
-            "official binary not found; install @opencode/cli@2.6.7 and pass "
+            "official binary not found; install @opencode/cli@2.7.0 and pass "
             "--official-bin or set OPENCODE_OFFICIAL_BIN"
         )
     official_bin = Path(args.official_bin).resolve()

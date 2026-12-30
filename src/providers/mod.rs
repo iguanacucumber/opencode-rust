@@ -2,6 +2,7 @@ pub mod config_provider;
 pub(crate) mod freeform;
 pub mod go;
 pub mod openrouter;
+pub(crate) mod tool_updates;
 
 use crate::types::{
     ChatMessage, ModelInfo, Provider, ProviderInfo, StreamEvent, TranscriptionInput, TranscriptionOutput, TranscriptionTiming,
@@ -1723,6 +1724,7 @@ pub(crate) fn serialize_json_chunks(value: Value) -> anyhow::Result<JsonBody> {
 
 pub(crate) const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 pub(crate) const THINKING_TITLES_BETA: &str = "thinking-display-titles-2026-12-01";
+pub(crate) const THINKING_UPDATES_BETA: &str = "thinking-display-updates-2026-08-18";
 pub(crate) const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
 
 /// Parse the Claude version in a provider id, gateway namespace or catalog id,
@@ -1844,6 +1846,19 @@ pub(crate) fn required_anthropic_betas(body: &Value) -> Vec<&'static str> {
     if requests_compaction {
         betas.push("compact-2026-01-12");
     }
+    let has_tool_updates = body.get("messages").and_then(Value::as_array).is_some_and(|messages| {
+        messages.iter().any(|message| {
+            message.get("role").and_then(Value::as_str) == Some("system")
+                && message.get("content").and_then(Value::as_array).is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .any(|block| matches!(block.get("type").and_then(Value::as_str), Some("tool_addition" | "tool_removal")))
+                })
+        })
+    });
+    if has_tool_updates {
+        betas.push("inline-tools-2026-09-15");
+    }
     if body.get("speed").is_some_and(|speed| !speed.is_null()) {
         betas.push("fast-mode-2026-02-01");
     }
@@ -1851,8 +1866,10 @@ pub(crate) fn required_anthropic_betas(body: &Value) -> Vec<&'static str> {
         if thinking.get("block_binding").is_some_and(|binding| !binding.is_null()) {
             betas.push(THINKING_BINDING_BETA);
         }
-        if thinking.get("display").and_then(Value::as_str) == Some("titles") {
-            betas.push(THINKING_TITLES_BETA);
+        match thinking.get("display").and_then(Value::as_str) {
+            Some("titles") => betas.push(THINKING_TITLES_BETA),
+            Some("updates") => betas.push(THINKING_UPDATES_BETA),
+            _ => {}
         }
     }
     betas
@@ -1896,7 +1913,7 @@ pub(crate) fn merge_beta_header(headers: &mut Vec<(String, String)>, required: &
 /// Keep bytes undecoded until a complete line is available: a multi-byte
 /// UTF-8 sequence can be split across two network chunks.
 pub(crate) fn push_sse_chunk(buf: &mut Vec<u8>, chunk: &[u8]) -> bool {
-    const MAX_PENDING_SSE_LINE_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_PENDING_SSE_LINE_BYTES: usize = 64 * 1024 * 1024;
     if buf.len().saturating_add(chunk.len()) > MAX_PENDING_SSE_LINE_BYTES {
         buf.clear();
         return false;
@@ -1906,7 +1923,7 @@ pub(crate) fn push_sse_chunk(buf: &mut Vec<u8>, chunk: &[u8]) -> bool {
 }
 
 pub(crate) fn sse_line_overflow_error() -> anyhow::Error {
-    anyhow::anyhow!("provider stream sent an SSE line larger than 8 MiB")
+    anyhow::anyhow!("provider stream sent an SSE line larger than 64 MiB")
 }
 
 /// Move all complete newline-terminated lines out of `buf` as lossy UTF-8,

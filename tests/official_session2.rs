@@ -2056,30 +2056,25 @@ fn inbox_survives_server_restart_active() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn scratch_creation_rejected_when_no_project_disabled() {
+fn removed_scratch_endpoint_is_gone() {
     let server = start_scratch_server("-no_project");
     let (status, body) = http_request("POST", server.port, "/api/experimental/location/scratch", None);
-    assert_eq!(status, 403, "scratch with no_project disabled body: {body}");
-    assert_contains(&body, "\"_tag\":\"ForbiddenError\"", "scratch disabled tag");
-    assert_contains(&body, "\"message\":\"No project is disabled\"", "scratch disabled message");
+    assert_eq!(status, 404, "removed scratch endpoint body: {body}");
+    assert_contains(&body, "\"NotFoundError\"", "removed scratch route tag");
 }
 
 #[test]
 fn scratch_sessions_have_independent_roots_and_move_to_listed_project() {
-    let server = start_scratch_server("no_project");
+    let server = start_scratch_server("");
     let port = server.port;
-    let create_scratch = || -> String {
-        let (status, body) = http_request("POST", port, "/api/experimental/location/scratch", None);
-        assert_eq!(status, 200, "POST scratch body: {body}");
-        let directory = extract_str_field(&body, "directory");
-        assert!(
-            std::path::Path::new(&directory).is_dir(),
-            "scratch directory must exist: {directory}"
-        );
-        directory
+    let scratch_root = server.directory.join(".xdg-data/opencode/scratch");
+    let create_scratch = |name: &str| -> String {
+        let directory = scratch_root.join(name);
+        std::fs::create_dir_all(&directory).expect("create scratch directory");
+        directory.display().to_string()
     };
-    let first_location = create_scratch();
-    let second_location = create_scratch();
+    let first_location = create_scratch("11111111-1111-4111-8111-111111111111");
+    let second_location = create_scratch("22222222-2222-4222-8222-222222222222");
     assert_ne!(first_location, second_location, "scratch locations must be distinct");
 
     let create_scratch_session = |location: &str| -> (String, String) {
@@ -2092,7 +2087,11 @@ fn scratch_sessions_have_independent_roots_and_move_to_listed_project() {
             "scratch session keeps location",
         );
         let project_id = extract_str_field(&resp, "projectID");
-        assert!(project_id.starts_with("scratch-"), "scratch projectID: {resp}");
+        let basename = std::path::Path::new(location)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        assert_eq!(project_id, format!("scratch-{basename}"), "scratch projectID: {resp}");
         (extract_id(&resp), resp)
     };
     let (first_id, first_body) = create_scratch_session(&first_location);

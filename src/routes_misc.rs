@@ -1475,6 +1475,19 @@ pub(crate) fn policy_match_effect(directory: &str, action: &str, resource: &str)
 /// callers evaluating several actions/resources in one request without
 /// re-walking and re-parsing every config file each time.
 pub(crate) fn policy_match_effect_in_documents(docs: &[Value], action: &str, resource: &str) -> Option<String> {
+    policy_match_effect_in_documents_with_aliases(docs, action, resource, None)
+}
+
+/// Like [`policy_match_effect_in_documents`], matching each rule against the
+/// resource and any extra candidate forms (relative file paths resolved to
+/// absolute aliases, upstream `PermissionPolicy.candidates`).
+pub(crate) fn policy_match_effect_in_documents_with_aliases(
+    docs: &[Value],
+    action: &str,
+    resource: &str,
+    aliases: Option<&dyn Fn(&str) -> Vec<String>>,
+) -> Option<String> {
+    let candidates = crate::permission_policy::candidate_resources(resource, aliases);
     for doc in docs {
         let mut found: Option<String> = None;
         for section in [doc.pointer("/experimental/policies"), doc.get("policies")] {
@@ -1488,7 +1501,7 @@ pub(crate) fn policy_match_effect_in_documents(docs: &[Value], action: &str, res
                 let Some(rule_resource) = rule.get("resource").and_then(|v| v.as_str()) else {
                     continue;
                 };
-                if glob_match(rule_resource, resource) {
+                if candidates.iter().any(|candidate| glob_match(rule_resource, candidate)) {
                     // Only a well-formed allow/deny effect decides (mirrors
                     // `pairing.rs` skipping effectless statements): a rule
                     // with a missing/non-string/invalid effect must not
@@ -1942,6 +1955,11 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/session/{sessionID}/log", get(session_log))
         .route("/api/experimental/session/{sessionID}/skill", post(session_skill_activate))
         .route("/api/experimental/session/{sessionID}/wait", post(session_wait))
+        .route(
+            "/api/experimental/session/{sessionID}/side",
+            get(session_side_list).post(session_side_create),
+        )
+        .route("/api/experimental/session/{sessionID}/side/metadata", get(session_side_metadata))
         .route("/api/fs/list", get(fs_list).post(fs_list))
         .route("/api/fs/find", get(fs_find))
         .route("/api/fs/read/{*path}", get(fs_read).head(fs_read))
@@ -1982,7 +2000,6 @@ pub fn router() -> Router<crate::AppState> {
         .route("/api/experimental/generate/transcription", post(generate_transcription_handler))
         .route("/api/experimental/generate/speech", post(generate_speech_handler))
         .route("/api/experimental/generate/decisions", post(generate_decisions_handler))
-        .route("/api/experimental/location/scratch", post(location_scratch))
         .route("/api/experimental/config", patch(config_patch))
         .route(
             "/api/experimental/blob",

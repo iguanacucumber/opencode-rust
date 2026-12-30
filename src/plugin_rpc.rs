@@ -2970,6 +2970,29 @@ struct FoldTarget {
 /// absolute paths stay absolute. Bare specifiers (npm names, scopes,
 /// `git:`/`https:` URLs) return `None` and are skipped — the rpc slice
 /// installs nothing and touches no network.
+fn plugin_home() -> PathBuf {
+    std::env::var_os("OPENCODE_TEST_HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+fn expand_plugin_home(spec: &str) -> Option<PathBuf> {
+    if spec == "~" {
+        return Some(plugin_home());
+    }
+    if let Some(rest) = spec.strip_prefix("~/") {
+        return Some(plugin_home().join(rest));
+    }
+    if cfg!(windows)
+        && let Some(rest) = spec.strip_prefix("~\\")
+    {
+        return Some(plugin_home().join(rest.replace('\\', "/")));
+    }
+    None
+}
+
 fn resolve_spec(spec: &str, document_dir: &Path) -> Option<PathBuf> {
     if let Some(rest) = spec.strip_prefix("file://") {
         let without_host = rest.strip_prefix("localhost").unwrap_or(rest);
@@ -2978,10 +3001,13 @@ fn resolve_spec(spec: &str, document_dir: &Path) -> Option<PathBuf> {
         let joined = if path.is_absolute() { path } else { document_dir.join(path) };
         return Some(normalize_lexical(&joined));
     }
+    if let Some(home_path) = expand_plugin_home(spec) {
+        return Some(normalize_lexical(&home_path));
+    }
     if spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".." {
         return Some(normalize_lexical(&document_dir.join(spec)));
     }
-    if spec.starts_with('/') {
+    if Path::new(spec).is_absolute() {
         return Some(normalize_lexical(Path::new(spec)));
     }
     if crate::plugin_host::is_remote_plugin_spec(spec) {
@@ -3111,7 +3137,24 @@ fn discover(location: &str) -> Vec<PluginTarget> {
             }
         } else if fold.path.is_dir() {
             match directory_entrypoint(&fold.path) {
-                Some(entrypoint) => Some((entrypoint, fold.path.clone(), true)),
+                Some(entrypoint) => {
+                    // The server entrypoint must resolve inside the plugin directory.
+                    let contained = match (std::fs::canonicalize(&fold.path), std::fs::canonicalize(&entrypoint)) {
+                        (Ok(root), Ok(entrypoint)) => entrypoint.starts_with(&root),
+                        _ => false,
+                    };
+                    if contained {
+                        Some((entrypoint, fold.path.clone(), true))
+                    } else {
+                        tracing::warn!(
+                            target: "plugin_rpc",
+                            plugin_target = %target_display,
+                            entrypoint = %entrypoint.display(),
+                            "ignoring plugin whose server entrypoint resolves outside its directory"
+                        );
+                        None
+                    }
+                }
                 None => {
                     tracing::warn!(target: "plugin_rpc", plugin_target = %target_display, "plugin rpc: no server entrypoint, plugin skipped");
                     None
@@ -3474,6 +3517,32 @@ export default {
         assert_eq!(resolve_spec("@scope/pkg", &root), None);
         assert_eq!(resolve_spec("https://example.com/x.js", &root), None);
         assert_eq!(resolve_spec("./ok-plugin", &root), Some(normalize_lexical(&root.join("ok-plugin"))));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plugin_spec_home_expansion_and_entrypoint_containment() {
+        let home = plugin_home();
+        assert_eq!(resolve_spec("~", Path::new("/cfg")), Some(normalize_lexical(&home)));
+        assert_eq!(
+            resolve_spec("~/rel/p", Path::new("/cfg")),
+            Some(normalize_lexical(&home.join("rel/p")))
+        );
+        // `~other` stays a bare package specifier, not a local path.
+        assert_eq!(resolve_spec("~other/p", Path::new("/cfg")), None);
+
+        let root = temp_root("escape");
+        std::fs::create_dir_all(root.join("escape-plugin")).expect("plugin dir");
+        std::fs::write(root.join("outside.js"), "export default { id: 'outside', setup() {} };\n").expect("outside");
+        std::fs::write(root.join("escape-plugin/package.json"), r#"{"exports":{".":"../outside.js"}}"#).expect("package json");
+        std::fs::write(root.join("opencode.json"), r#"{"plugins":["./escape-plugin"]}"#).expect("config");
+        let targets = discover(&root.display().to_string());
+        assert!(
+            !targets
+                .iter()
+                .any(|target| target.root.starts_with(&root) || target.entrypoint.starts_with(&root)),
+            "entrypoint outside plugin dir must be ignored: {targets:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

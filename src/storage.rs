@@ -1789,6 +1789,11 @@ fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
          CREATE TABLE IF NOT EXISTS messages (
            id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data_json TEXT NOT NULL, time_created INTEGER, seq INTEGER, time_updated INTEGER);
          CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, time_created);
+         CREATE TABLE IF NOT EXISTS tool_blob (
+           hash TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS tool_state (
+           session_id TEXT PRIMARY KEY, model TEXT NOT NULL, epoch_start INTEGER NOT NULL,
+           baseline TEXT NOT NULL, changes TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS inbox_items (
            id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT, payload_json TEXT, delivery TEXT, time_created INTEGER, consumed INTEGER DEFAULT 0, enqueued_seq INTEGER DEFAULT 0, wake_on_restart INTEGER NOT NULL DEFAULT 0);
          CREATE INDEX IF NOT EXISTS idx_inbox_session ON inbox_items(session_id, time_created);
@@ -2343,9 +2348,21 @@ impl Db {
     /// upstream `sanitize`/`sanitizeMessage` redaction to the returned copy
     /// only (stored rows are never modified). `Ok(None)` when absent.
     pub fn export_session_sanitized(&self, id: &str, sanitize: bool) -> anyhow::Result<Option<Value>> {
-        let Some(info) = self.get_session(id)? else {
+        let Some(mut info) = self.get_session(id)? else {
             return Ok(None);
         };
+        if let Some(metadata) = info.get("metadata").cloned() {
+            match crate::session::side::public_metadata(&metadata) {
+                Some(public) => {
+                    info["metadata"] = public;
+                }
+                None => {
+                    if let Some(object) = info.as_object_mut() {
+                        object.remove("metadata");
+                    }
+                }
+            }
+        }
         let mut messages = self.list_messages(id)?;
         messages.retain(is_settled);
         let mut data = serde_json::json!({"info": info, "messages": messages});
@@ -2437,6 +2454,17 @@ impl Db {
         }
 
         let mut info = info_value.clone();
+        // Upstream SessionEvent.Created projection forces the hidden side
+        // marker off; imported sessions are never side threads.
+        let imported_metadata = crate::session::side::write_stored(info.get("metadata"), false);
+        match imported_metadata {
+            Some(metadata) => info["metadata"] = metadata,
+            None => {
+                if let Some(object) = info.as_object_mut() {
+                    object.remove("metadata");
+                }
+            }
+        }
         if let Some(location) = location {
             info["location"] = location.clone();
             if let Some(directory) = location_directory(location) {
@@ -2871,6 +2899,7 @@ impl Db {
         hashes.sort();
         hashes.dedup();
         tx.execute("DELETE FROM sessions WHERE id=?1", [id])?;
+        tx.execute("DELETE FROM tool_state WHERE session_id=?1", [id])?;
         tx.execute("DELETE FROM messages WHERE session_id=?1", [id])?;
         tx.execute("DELETE FROM session_asset WHERE session_id=?1", [id])?;
         tx.execute("DELETE FROM inbox_items WHERE session_id=?1", [id])?;
@@ -2896,6 +2925,33 @@ impl Db {
         let data_json = msg.to_string();
         let c = self.conn.lock().unwrap();
         message_insert_json_on(&c, session_id, msg, &data_json)?;
+        Ok(())
+    }
+
+    /// Insert a message at an explicit durable sequence (forks preserve the
+    /// source history's seq). The internal `seq` value is not stored in the
+    /// message JSON payload.
+    pub fn insert_message_at_seq(&self, session_id: &str, msg: &Value, seq: i64) -> anyhow::Result<()> {
+        let mut clean = msg.clone();
+        if let Some(object) = clean.as_object_mut() {
+            object.remove("seq");
+        }
+        let data_json = clean.to_string();
+        let created = clean.pointer("/time/created").and_then(Value::as_i64).unwrap_or(0);
+        let updated = clean.pointer("/time/updated").and_then(Value::as_i64).unwrap_or(created);
+        let c = self.conn.lock().unwrap();
+        c.prepare_cached(
+            "INSERT OR REPLACE INTO messages(id,session_id,data_json,time_created,seq,time_updated) \
+             VALUES(?1,?2,?3,?4,?5,?6)",
+        )?
+        .execute(rusqlite::params![
+            clean.get("id").and_then(Value::as_str),
+            session_id,
+            data_json,
+            created,
+            seq,
+            updated,
+        ])?;
         Ok(())
     }
 
@@ -3265,6 +3321,97 @@ impl Db {
         let mut stmt = c.prepare_cached("SELECT COALESCE(seq, rowid) FROM messages WHERE session_id = ?1 AND id = ?2")?;
         let seq: Option<i64> = stmt.query_row(rusqlite::params![session_id, message_id], |r| r.get(0)).optional()?;
         Ok(seq)
+    }
+
+    /// All message ids of a session mapped to their effective durable seq.
+    pub fn message_seqs(&self, session_id: &str) -> anyhow::Result<HashMap<String, i64>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare_cached("SELECT id, COALESCE(seq, rowid) FROM messages WHERE session_id = ?1")?;
+        let rows = stmt.query_map([session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, seq) = row?;
+            out.insert(id, seq);
+        }
+        Ok(out)
+    }
+
+    /// Read the persisted tool-update state row:
+    /// `(model, epoch_start, baseline_json, changes_json)`.
+    pub fn load_tool_state(&self, session_id: &str) -> anyhow::Result<Option<(String, i64, String, String)>> {
+        let c = self.conn.lock().unwrap();
+        let row = c
+            .query_row(
+                "SELECT model, epoch_start, baseline, changes FROM tool_state WHERE session_id = ?1",
+                [session_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn load_tool_blobs(&self, hashes: &[String]) -> anyhow::Result<HashMap<String, String>> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c.prepare_cached("SELECT value FROM tool_blob WHERE hash = ?1")?;
+        let mut out = HashMap::new();
+        for hash in hashes {
+            let value: Option<String> = stmt.query_row([hash], |r| r.get(0)).optional()?;
+            if let Some(value) = value {
+                out.insert(hash.clone(), value);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_tool_state(
+        &self,
+        session_id: &str,
+        model: &str,
+        epoch_start: i64,
+        baseline: &str,
+        changes: &str,
+        blobs: &[(String, String)],
+    ) -> anyhow::Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut insert_blob = tx.prepare("INSERT OR IGNORE INTO tool_blob(hash, value) VALUES(?1, ?2)")?;
+            for (hash, value) in blobs {
+                insert_blob.execute(rusqlite::params![hash, value])?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO tool_state(session_id, model, epoch_start, baseline, changes) VALUES(?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(session_id) DO UPDATE SET model = excluded.model, epoch_start = excluded.epoch_start, \
+             baseline = excluded.baseline, changes = excluded.changes",
+            rusqlite::params![session_id, model, epoch_start, baseline, changes],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_tool_state_changes(&self, session_id: &str, changes: &str) -> anyhow::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE tool_state SET changes = ?1 WHERE session_id = ?2",
+            rusqlite::params![changes, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_tool_state(&self, session_id: &str) -> anyhow::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute("DELETE FROM tool_state WHERE session_id = ?1", [session_id])?;
+        Ok(())
+    }
+
+    pub fn clear_tool_state_if_model_changed(&self, session_id: &str, model: &str) -> anyhow::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "DELETE FROM tool_state WHERE session_id = ?1 AND model != ?2",
+            rusqlite::params![session_id, model],
+        )?;
+        Ok(())
     }
 
     /// Durable insertion sequence of `message_id` within `session_id` —

@@ -21,7 +21,7 @@ pub(crate) fn known_integration(id: &str) -> Option<(&'static str, Value)> {
         )),
         "openai" => Some((
             "OpenAI",
-            json!([{"id": "chatgpt-browser", "type": "oauth", "label": "Codex browser (legacy)"}, {"type": "key"}]),
+            json!([{"id": "chatgpt-browser", "type": "oauth", "label": "Codex browser"}, {"type": "key"}]),
         )),
         "exa" => Some(("Exa", json!([{"type": "key"}, {"type": "env", "names": ["EXA_API_KEY"]}]))),
         "firecrawl" => Some((
@@ -592,17 +592,17 @@ pub(crate) async fn prepare_oauth_callback(
 
 pub(crate) fn openai_oauth_both_busy_message(ports: &[u16]) -> String {
     if ports == [1455, 1457] {
-        "OpenAI browser login needs local port 1455 or 1457, but both are already in use. Stop the processes using those ports or choose Codex device code (legacy), then try again.".to_owned()
+        "OpenAI browser login needs local port 1455 or 1457, but both are already in use. Stop the processes using those ports or choose Codex device code, then try again.".to_owned()
     } else if let [first, second] = ports {
         format!(
-            "OpenAI browser login needs local port {first} or {second}, but both are already in use. Stop the processes using those ports or choose Codex device code (legacy), then try again."
+            "OpenAI browser login needs local port {first} or {second}, but both are already in use. Stop the processes using those ports or choose Codex device code, then try again."
         )
     } else if let [first] = ports {
         format!(
-            "OpenAI browser login needs local port {first}, but it is already in use. Stop the process using that port or choose Codex device code (legacy), then try again."
+            "OpenAI browser login needs local port {first}, but it is already in use. Stop the process using that port or choose Codex device code, then try again."
         )
     } else {
-        "OpenAI browser login needs a local callback port, but the configured ports are already in use. Stop the processes using those ports or choose Codex device code (legacy), then try again.".to_owned()
+        "OpenAI browser login needs a local callback port, but the configured ports are already in use. Stop the processes using those ports or choose Codex device code, then try again.".to_owned()
     }
 }
 
@@ -3361,33 +3361,6 @@ pub(crate) fn register_project_directory(server_directory: &str, directory: &str
         }));
     }
     id
-}
-
-/// `POST /api/experimental/location/scratch`: create a persistent
-/// projectless working directory, gated by the location's `no_project` flag.
-pub(crate) async fn location_scratch(
-    State(s): State<crate::AppState>,
-    axum::extract::RawQuery(raw): axum::extract::RawQuery,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let pairs = crate::parse_raw_query(raw.as_deref().unwrap_or(""));
-    let dir = crate::request_dir(&s, &pairs, &headers);
-    if let Some(gate) = crate::loc_gate(&dir) {
-        return gate;
-    }
-    if !crate::config::feature_flag_enabled(&dir, "no_project") {
-        return err_status(
-            StatusCode::FORBIDDEN,
-            crate::types::err_body("ForbiddenError", "No project is disabled", Vec::new()),
-        );
-    }
-    match crate::session::create_scratch_location() {
-        Ok(directory) => Json(json!({"directory": directory})).into_response(),
-        Err(message) => err_status(
-            StatusCode::SERVICE_UNAVAILABLE,
-            crate::types::err_body("ServiceUnavailableError", &message, vec![("service", json!("location"))]),
-        ),
-    }
 }
 
 pub(crate) fn project_not_found(id: &str) -> axum::response::Response {

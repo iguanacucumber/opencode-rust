@@ -760,6 +760,16 @@ pub fn session_info_wire(info: &Value) -> Value {
     out.insert("time".into(), Value::Object(time));
     let location = wire_location(wire_get(src, "location"), wire_get(src, "directory"));
     out.insert("location".into(), location);
+    if let Some(metadata) = out.get("metadata").cloned() {
+        match crate::session::side::public_metadata(&metadata) {
+            Some(public) => {
+                out.insert("metadata".into(), public);
+            }
+            None => {
+                out.remove("metadata");
+            }
+        }
+    }
     wire_filter_nested(&mut out, "fork", &["sessionID", "boundary"]);
     wire_filter_nested(&mut out, "model", &["id", "providerID", "variant"]);
     Value::Object(out)

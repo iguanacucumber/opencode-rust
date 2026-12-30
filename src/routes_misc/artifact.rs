@@ -2786,7 +2786,7 @@ pub(crate) async fn mint_xai_voice_transport(model: &str, api_key: &str, base: &
                         Err(e) => Err(format!("xai-realtime client_secrets response was not valid JSON: {e}")),
                         Ok(reply) => {
                             let token = reply.get("value").and_then(|v| v.as_str()).filter(|v| !v.is_empty());
-                            let expires_at = reply.get("expires_at").filter(|v| v.is_number()).cloned();
+                            let expires_at = reply.get("expires_at").filter(|v| v.as_f64().is_some_and(f64::is_finite)).cloned();
                             match (token, expires_at) {
                                 (Some(token), Some(expires_at)) => Ok(json!({
                                     "type": "websocket",

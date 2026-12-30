@@ -387,7 +387,16 @@ pub(crate) fn git_stats_cached(root: &str, head: bool) -> HashMap<String, (u64, 
 
 pub(crate) fn git_patch_against(root: &str, reference: &str, target: Option<&str>, file: &str, context: u64) -> String {
     let unified = format!("--unified={context}");
-    let mut args: Vec<&str> = vec!["diff", "--patch", "--no-ext-diff", "--no-renames", &unified, reference];
+    let mut args: Vec<&str> = vec![
+        "diff",
+        "--patch",
+        "--no-ext-diff",
+        "--no-renames",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        &unified,
+        reference,
+    ];
     if let Some(t) = target {
         args.push(t);
     }
@@ -397,7 +406,16 @@ pub(crate) fn git_patch_against(root: &str, reference: &str, target: Option<&str
 
 pub(crate) fn git_patch_cached(root: &str, head: bool, file: &str, context: u64) -> String {
     let unified = format!("--unified={context}");
-    let mut args: Vec<&str> = vec!["diff", "--cached", "--patch", "--no-ext-diff", "--no-renames", &unified];
+    let mut args: Vec<&str> = vec![
+        "diff",
+        "--cached",
+        "--patch",
+        "--no-ext-diff",
+        "--no-renames",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        &unified,
+    ];
     if head {
         args.push("HEAD");
     }
@@ -420,6 +438,8 @@ pub(crate) fn git_patch_untracked(root: &str, file: &str, context: u64) -> Strin
             "--patch",
             "--no-ext-diff",
             "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             &unified,
             "--",
             "/dev/null",

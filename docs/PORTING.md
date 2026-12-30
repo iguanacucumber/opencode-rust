@@ -1,6 +1,6 @@
 # Porting notes (port-to-rust companion to PARITY-CONTRACT.md)
 
-Source: anomalyco/opencode @ v2.6.7 (TypeScript/Effect). Target: standalone Rust binary (end state A).
+Source: anomalyco/opencode @ v2.7.0 (TypeScript/Effect). Target: standalone Rust binary (end state A).
 
 ## Current implementation status (post-r48 feature + refactor pass)
 
@@ -21,7 +21,7 @@ This section supersedes earlier-round statements below where they conflict.
 
 | TS surface | Rust |
 |---|---|
-| HttpApi routes (174 paths/214 ops) | axum Router in src/main.rs + src/routes_misc.rs (214/214 registered); domain handlers and tests split across src/routes_misc/*.rs |
+| HttpApi routes (175 paths/216 ops) | axum Router in src/main.rs + src/routes_misc.rs (216/216 registered); domain handlers and tests split across src/routes_misc/*.rs |
 | Provider runtimes (openrouter, go, config providers) | src/providers/{openrouter,go,config_provider}.rs, normalized SSE in providers/mod.rs |
 | Session execution + inbox/revert engines | src/session.rs `Engine` (tool loop, fork/switch/synthetic; inbox `list_inbox`/`get_inbox`/`cancel_inbox`/`patch_inbox` + enqueue/take-next, revert `stage_revert`/`clear_revert`/`commit_revert`), handlers in src/main.rs, persistence via `Db::set_revert`/`inbox_items` in src/storage.rs — caveat: staging only records the `{messageID}` boundary (no message/file touched until commit); commit truncates inclusively to the boundary message |
 | Tools (read/write/edit/bash/grep/glob/list) | src/tools.rs |
@@ -49,7 +49,7 @@ Round 4 end / round 5 facts (supersede earlier-round numbers below):
 - Release bench (docs/PERF.md, `target/release`, single machine): idle RSS 88.6 MB (88,652 KiB) vs cold TS baseline 133.5 MB (133,508 KiB VmRSS, same machine); `/api/model` 2.7 ms avg (2.72 ms, pre-serialized cached body), `/api/info` 0.15 ms avg. Caveats: idle RSS is dominated by startup catalog parse retention (415 models from models.dev); the loaded TS service (~944-965 MiB, hours of real workload) is not like-for-like and must not be quoted as the baseline — only the cold-idle comparison above is.
 - CI: `.github/workflows/official-tests.yml` ("Official test suite") runs the official suites on push/PR/manual dispatch; green runs recorded (workflow updates the README pass-rate section on main). CI green covers the active official tests only — not the 98 pending.
 - Earlier live smokes (round 1-2, historical): OpenRouter session create -> prompt (async inbox) -> assistant `smoke-ok` persisted via message list. PASS. Live Go smoke pending OPENCODE_API_KEY env (OAuth credential not reused). Earlier debug-bench figures (13.4 MiB idle, /api/model 0.47 ms) are superseded by the release numbers above and are not comparable (debug `opt-level 0`, smaller catalog then).
-- Official upstream suite (75 files in packages/server/test at v2.6.7): ported black-box per-file + bun shim; results in docs/official-classification.md, docs/upstream-shim.md, and docs/UPSTREAM-TESTS.md. Report passes against explicit denominators, not percentages alone. Historical round notes below retain the v2.5.1 checkout facts for their dates.
+- Official upstream suite (75 files in packages/server/test at v2.7.0): ported black-box per-file + bun shim; results in docs/official-classification.md, docs/upstream-shim.md, and docs/UPSTREAM-TESTS.md. Report passes against explicit denominators, not percentages alone. Historical round notes below retain the v2.5.1 checkout facts for their dates.
 
 ### Round 6 verification (2026-12-12; supersedes the round 4/5 numbers above)
 
@@ -127,13 +127,13 @@ is no full plugin host).
 
 | Layer | Main implementation | Round-19 state |
 |---|---|---|
-| HTTP surface | `src/main.rs` + `src/routes_misc.rs` | 214/214 spec operations registered (174 paths); 188 `.route(...)` registrations / 246 method bindings; 31 extra non-spec routes (see `docs/route-coverage.md`) |
+| HTTP surface | `src/main.rs` + `src/routes_misc.rs` | 216/216 spec operations registered (175 paths); 189 `.route(...)` registrations / 248 method bindings (see `docs/route-coverage.md`) |
 | Config / agents / skills | `src/config.rs`, `src/catalog.rs` | Per-directory config merge, provider/model catalog, agent/skill discovery; catalog refresh is the background `catalog::refresh_loop` (`src/catalog.rs:1637`) spawned before bind (`src/main.rs:3060`, bind at `:3132`) |
 | Events | `src/events.rs`, `EventBus` | SSE envelope `{id,created,type,data}` for the 109-variant V2Event union; broadcast bus feeds event and space streams |
 | Providers | `src/providers/{mod,go,openrouter,config_provider}.rs` | Shared `Provider` trait + normalized `StreamEvent`; Go, OpenRouter and generic config providers (package-dispatched: OpenAI-compatible chat, Anthropic Messages, Google GenerateContent, Azure chat completions, AWS Bedrock Converse streaming with SigV4/bearer auth and the AWS binary event-stream parser; `google-vertex` and Bedrock Mantle unclaimed) |
 | Storage | `src/storage.rs` | Own SQLite schema via rusqlite 0.44 (bundled), WAL, `user_version=1`; sessions/messages/inbox/events/blobs/catalog/refs/automations/pty state; blob store is DB-first (`put_catalog2_with_blob` atomic bytes+catalog transaction, `list_catalog_wire_page` newest-first cursor pagination, DB-persisted `patch_catalog_full`/`delete_catalog`, restart-durable) |
 | Session engine | `src/session.rs` `Engine` | Async prompt/tool loop, inbox, revert, fork/switch, diffs; DB persistence through `Db` |
-| Tools | `src/tools.rs` | Built-ins: `read`, `write`, `edit`, `bash`, `grep`, `glob`, `list`, `webfetch`, `websearch`; snapshots/diffs for write/edit |
+| Tools | `src/tools.rs` | Built-ins: `read`, `write`, `edit`, `bash`, `grep`, `glob`, `list`, `websearch`, `question`, `skill`, `patch`, `subagent`, `todowrite`, `handoff`, `execute`; `webfetch` moved into Code Mode `fetch` in v2.7.0; snapshots/diffs for write/edit |
 | PTY | `src/pty_ws.rs`, PTY routes in `src/routes_misc.rs` | `PtyHub`/`PtyHandle`, `PersistentPtyHub`, `TicketStore`; ordinary WS spawns a real PTY via util-linux `script(1)` when available; hub/persistent children drain output into a 2 MiB replay ring from spawn (r23) |
 | Space | `src/space.rs` `SpaceStore` | Spec `Space.*` sync/store, bus-backed subscribe, `<db>.space.json` sidecar persistence by default (`with_db_path`), failures logged |
 | Machine | `src/machine.rs` `MachineStore`, `src/machine_workspace.rs`, `src/tunnel_ws.rs`, `src/machine_iroh.rs` | Invite/ticket store, local machine routes, workspace registry, Noise XX Link over WS (Frames echo, r32) and over Iroh QUIC (endpoint/dial/relays/serve, r42–r44); home-side peer dispatch (`src/machine_driver.rs`) landed r42–r46; in-repo `opencode-rust worker stdio` now implements process lifecycle (start/stdin/attach/kill/release/outputFile) and the worker↔worker peer data plane; cross-run against external `opencode-worker` binary remains unverified |
@@ -141,7 +141,7 @@ is no full plugin host).
 | Automation | `src/routes_misc/automation.rs`; scheduler in `src/main.rs` | Experimental CRUD/pause/resume/runNow; persisted in SQLite; background scheduler (`spawn_automation_scheduler`, 150 ms) fires due `at`/`every`/`cron` runs with per-id claims (`automation_claim`), serialized runs, and disabled-directory skip, with lazy ticks on list/get/resume. Session tools expose `automation_create/list/pause/resume/delete` and `opencode_list_mcp_events`; event watches validate trigger args, require `opencode_watch_mcp_event`, follow push streams with cursor/seen checkpoints, run prompt/code actions with untrusted event formatting and 32 KiB skip, admit code `send` handoffs before state/done/cursor commit, replay from saved cursor on resume, and pause/expire/disable on revocation/terminal/expiry/config; stateless HTTP event-trigger create still returns the local-session tool-call error |
 | MCP runtime | `src/mcp_runtime.rs`; handlers in `src/routes_misc/mcp_routes.rs`; prompt-loop exposure in `src/session.rs` | Configured local stdio and remote Streamable HTTP servers: spawn/handshake (`initialize` with `2026-07-28` `server/discover` fallback), paginated tools/resources/templates/prompts caches with bounded framing/stderr/timeouts, `tools/call` routing, lazy `list_changed` refresh, reconnect/respawn, capability-gated resources/prompts/skills/Apps, MCP Events (`events/list`, local push-schema `check`, `events/stream` over stdio and HTTP SSE with cursor/replay/heartbeat/termination and cancellation); `/api/mcp` lifecycle routes wired; attached client-MCP tools take precedence; `/api/location/reload` and main shutdown reap servers; residual limit: no `subscriptions/listen` auto-relist |
 
-Registration is not behavioral completeness: 214/214 means every spec
+Registration is not behavioral completeness: 216/216 means every spec
 operation resolves to a handler, not that every response branch matches
 upstream. Some handlers are intentionally shape-only or backed by process-local
 stores (see Limitations).
@@ -340,7 +340,7 @@ stores (see Limitations).
 
 | Check | Result | Provenance / caveat |
 |---|---|---|
-| Spec route coverage | **214/214** operations (174 paths) | `docs/route-coverage.md`; registration only, behavioral parity is separate |
+| Spec route coverage | **216/216** operations (175 paths) | `docs/route-coverage.md`; registration only, behavioral parity is separate |
 | Rust ported official suites | **405 active pass, 0 fail, 3 pending** | `tests/official_*.rs`; **405 active** (408 `official_*` attrs − 3 ignores, anchored grep r65); pending = 3 `#[ignore]` anchors (2 events: live-xAI voice entitlement + generated-client SSE propagation; 1 experimental: workerd WebSocketPair); r53 flipped encode-once/encoding-failure/session-log-failure via env-gated seams (`docs/r53-event-feed-seams.md`), r55 flipped the machine-iroh add/join wire leg (`docs/r55-space-store-waiver.md`), r62 added 4 machine-link live-gap mirrors (`docs/r62-machine-link-mirrors.md`), r65 added 2 space-store restart/multi-space legs (`docs/r65-space-legs.md`); newer suites in separate non-`official_*` files do not change the official count |
 | Upstream A | **64/64 pass, 0 fail** | 23 files (`automation`, `config`, `heap-dump`, `session-*`, …) incl. `persistent-pty` 7 gated (r26), `process` 4 gated (joined upstream-a r41; T2/T4 Rust-served, T1/T3 vacuous TS-boot), `browser-tunnel` 2 gated (r42), and `machine-routes` 7 Rust-served via process shim + real WS link (r46); arithmetic: 57/57 (22 files) + machine-routes 7 = 64/64 (23 files) |
 | Upstream B | **42/42 pass, 0 fail** | re-verified result JSON for 13 files, including `fetch` 14/14, `fs` 5/5, `space` 2/2, `media` 2/2; `integration-policy` now Rust-forwarded via createRoutes (r46) |
@@ -559,8 +559,8 @@ What these numbers do **not** mean:
   comments), `src/space.rs` (`SpaceStore::with_db_path`/sidecar), `src/machine.rs`
   (`MachineStore`), the machine/artifact/automation sections of
   `src/routes_misc.rs`, and `src/providers/config_provider.rs`/`go.rs`.
-- Route count from `docs/route-coverage.md` (214 registered / 0 missing; 188
-  `.route(...)` registrations, 246 method bindings, 31 extra routes).
+- Route count from `docs/route-coverage.md` (216 registered / 0 missing; 189
+  `.route(...)` registrations, 248 method bindings).
 - Pending count re-checked in r47 with the anchored grep
   (`^\s*#\[ignore\b` over `tests/official_*.rs`, plus a
   `#[test]`/`#[tokio::test]` attr count): 7 = 5 events + 2 experimental

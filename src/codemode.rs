@@ -16,41 +16,60 @@ use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
 pub(crate) const TOOL_NAME: &str = "execute";
+pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 2 * 60 * 1000;
+pub(crate) const MAX_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 
-/// Upstream `CodeModeTool.description(full, repl)`.
-pub(crate) fn execute_description(full: bool, repl: bool) -> String {
+/// Upstream `CodeModeTool.formatTimeout`.
+pub(crate) fn format_timeout(ms: u64) -> String {
+    if ms % 60_000 == 0 {
+        format!("{} minute{}", ms / 60_000, if ms == 60_000 { "" } else { "s" })
+    } else {
+        let seconds = ms as f64 / 1000.0;
+        format!("{seconds} seconds")
+    }
+}
+
+/// Upstream `CodeModeTool.description(full, repl, fetch)`.
+pub(crate) fn execute_description_with_fetch(full: bool, repl: bool, fetch: bool) -> String {
+    let http = if fetch { " and HTTP requests" } else { "" };
     [
         if full {
-            "Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose results."
+            format!("Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls{http}, and compose results.")
         } else {
-            "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results."
+            format!("Run JavaScript in a confined Code Mode runtime to script tool calls{http} and compose their results.")
         },
-        "Send plain JavaScript exactly as written: no code fence, JSON or other wrapper.",
-        "The `sessionID` global is the calling session's ID.",
+        "Send plain JavaScript exactly as written: no code fence, JSON or other wrapper.".to_string(),
+        "The `sessionID` global is the calling session's ID.".to_string(),
         if repl {
-            "Persistent REPL: top-level variables, functions and classes persist across calls (redeclarable, no `globalThis` needed).\nReturned values and logs enter conversation context; variables stay in the REPL. Keep intermediate results in variables, process them programmatically, and return only what you need for the next decision. Inspect stored results in subsequent calls instead of repeating work."
+            "Persistent REPL: top-level variables, functions and classes persist across calls (redeclarable, no `globalThis` needed).\nReturned values and logs enter conversation context; variables stay in the REPL. Keep intermediate results in variables, process them programmatically, and return only what you need for the next decision. Inspect stored results in subsequent calls instead of repeating work.".to_string()
         } else {
-            "Each call is a fresh program; nothing carries over from earlier calls."
+            "Each call is a fresh program; nothing carries over from earlier calls.".to_string()
         },
         if full {
-            "Use `fetch` for HTTP requests, and `Bun.file`, `Bun.write`, and `Bun.Glob` instead of Node's `fs`. Imports and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`."
+            if fetch {
+                "Use `fetch` for HTTP requests, and `file(path)` instead of Node's `fs`. Imports and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`.".to_string()
+            } else {
+                "HTTP `fetch` is denied by permission policy. Use `file(path)` instead of Node's `fs`. Imports and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`.".to_string()
+            }
+        } else if fetch {
+            "Use `fetch` for HTTP requests. Imports, direct filesystem access, and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`.".to_string()
         } else {
-            "Use `fetch` for HTTP requests. Imports, direct filesystem access, and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`."
+            "HTTP `fetch` is denied by permission policy. Imports, direct filesystem access, and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`.".to_string()
         },
-        "Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>[\"tool-name\"](input)`.",
-        "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.",
-        "Await every call whose completion matters; pending calls are interrupted when the script ends. Do as much as you can in one script: independent calls together with `Promise.allSettled`, dependent steps in order.",
+        "Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>[\"tool-name\"](input)`.".to_string(),
+        "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.".to_string(),
+        "Await every call whose completion matters; pending calls are interrupted when the script ends. Do as much as you can in one script: independent calls together with `Promise.allSettled`, dependent steps in order.".to_string(),
     ]
     .into_iter()
     .chain(if full {
         vec![
-            "If a script is still running after its timeout (2 minutes by default), it moves to the background and keeps going; `background: true` starts it there. You will be notified when it finishes. Don't poll, sleep, or run it again.",
-            "Put multi-line text in an input block and read it as `inputs.<name>`; nothing in it needs escaping. Pick a tag absent from the text and close with a line of just that tag, not a comment; for a trailing newline, leave an empty line before it.",
-            "// @input: readme <<'END'",
-            "Run `npm run ${task}` from C:\\work\\app",
-            "END",
-            "await tools.write({ path: \"README.md\", content: inputs.readme })",
-            "A multi-line command works the same way: `tools.shell({ command: inputs.cmd })`.",
+            format!("If a script is still running after its timeout ({} by default), it moves to the background and keeps going; `background: true` starts it there. You will be notified when it finishes. Don't poll, sleep, or run it again.", format_timeout(DEFAULT_TIMEOUT_MS)),
+            format!("Put any multi-line text (a file body, patch, replacement, or command) in an input block at the top of `code` and read it as `inputs.<name>`. Nothing inside needs escaping. Pick a tag absent from the text and close with a line of just that tag, not a comment; for a trailing newline, leave an empty line before it.{}", if repl { " Input blocks only exist for the call that defines them and do not carry over." } else { "" }),
+            "// @input: readme <<'END'".to_string(),
+            "Run `npm run ${task}` from C:\\work\\app".to_string(),
+            "END".to_string(),
+            "await tools.write({ path: \"README.md\", content: inputs.readme })".to_string(),
+            "A multi-line command works the same way: `tools.shell({ command: inputs.cmd })`.".to_string(),
         ]
     } else {
         Vec::new()
@@ -59,7 +78,12 @@ pub(crate) fn execute_description(full: bool, repl: bool) -> String {
     .join("\n")
 }
 
-pub(crate) fn execute_tool_def(full: bool, repl: bool) -> ToolDef {
+/// Backwards-compatible wrapper; fetch is offered by default.
+pub(crate) fn execute_description(full: bool, repl: bool) -> String {
+    execute_description_with_fetch(full, repl, true)
+}
+
+pub(crate) fn execute_tool_def_with_fetch(full: bool, repl: bool, fetch: bool) -> ToolDef {
     let parameters = if full {
         json!({
             "type": "object",
@@ -68,7 +92,7 @@ pub(crate) fn execute_tool_def(full: bool, repl: bool) -> ToolDef {
                 "timeout": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": format!("Optional time in milliseconds to wait for the script before moving it to the background (default {}). The script keeps running in the background after that; it is never stopped. With `background: true` the call returns immediately instead.", 2 * 60 * 1000)
+                    "description": format!("Optional time in milliseconds to wait for the script before moving it to the background. Defaults to {} and is capped at {} (10 minutes). The script keeps running in the background after that; it is never stopped. With `background: true` the call returns immediately instead.", DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)
                 },
                 "background": {
                     "type": "boolean",
@@ -86,10 +110,14 @@ pub(crate) fn execute_tool_def(full: bool, repl: bool) -> ToolDef {
     };
     ToolDef {
         name: TOOL_NAME.to_string(),
-        description: execute_description(full, repl),
+        description: execute_description_with_fetch(full, repl, fetch),
         parameters,
         freeform: Some(json!({"type": "text", "field": "code"})),
     }
+}
+
+pub(crate) fn execute_tool_def(full: bool, repl: bool) -> ToolDef {
+    execute_tool_def_with_fetch(full, repl, true)
 }
 
 /// Code Mode catalog instructions appended to the step system prompt.
@@ -99,8 +127,13 @@ pub(crate) fn catalog_instructions(directory: &str, full_codemode: bool, codemod
         return None;
     }
     let mut text = String::from(
-        "# Code Mode\n\nThe tools and namespaces below, and `search`, cannot be called directly: they only work as JavaScript inside `execute`. Every other tool you have is a normal tool call: call it directly, never inside `execute`.\n\nTools with signatures below are ready to call on `tools` with `await`. For any other tool (standalone tools without signatures, or tools in a namespace) call `search(...)` first and use the exact `path` and `signature` it returns, for example `await tools.github.get_issue({ ... })`. Search before saying you can't do something. Never guess names or arguments.\n",
+        "# Code Mode\n\nEverything below and `search` is a JS API for `execute`, not a direct tool; direct calls fail. Only names supplied as separate tool schemas may be called directly.\n\nTools with signatures below are ready to call on `tools` with `await`. For any other tool (standalone tools without signatures, or tools in a namespace) call `search(...)` first and use the exact `path` and `signature` it returns, for example `await tools.github.get_issue({ ... })`. Search before saying you can't do something. Never guess names or arguments.\n",
     );
+    if full_codemode {
+        text.push_str(
+            "\n## file(path) in Code Mode\n\n```ts\nfile(path: string): FileRef // lazy; supports ~, machine:path, fetch body\n// src: string | Uint8Array | FileRef | Response (creates parents; streams)\ntype FileRef = {\n  path: string\n  text(): Promise<string>; json(): Promise<unknown>; bytes(): Promise<Uint8Array>\n  slice(startByte?: number, endByte?: number): FileRef // 0-based, negative from EOF\n  exists(): Promise<boolean>; stat(): Promise<{ type: \"file\"|\"directory\"|\"symlink\"|\"other\"; size: number; mtimeMs: number } | null>\n  write(src): Promise<number>; append(src): Promise<number>; delete(): Promise<void> // files only\n}\n```\n",
+        );
+    }
     if codemode_agents {
         text.push_str("\n## llm() in Code Mode\n\nCall `llm(prompt, options?)` inside `execute` for a focused model call. Use `agent(prompt, options?)` to delegate work to a subagent.\n");
         if full_codemode {
@@ -126,7 +159,7 @@ pub(crate) fn catalog_instructions(directory: &str, full_codemode: bool, codemod
         }
     }
     if !lines.is_empty() {
-        text.push_str("\nTools available inside `execute`:\n");
+        text.push_str("\n## Runtime API\n\n");
         text.push_str(&lines.join("\n"));
         text.push('\n');
     }
@@ -182,12 +215,96 @@ fn is_js_ident(value: &str) -> bool {
     chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanState {
+    Code,
+    Template,
+    BlockComment,
+}
+
+fn trim_closer(line: &str) -> &str {
+    strip_cr(line).trim_end_matches([' ', '\t'])
+}
+
+fn parse_commented_tag(line: &str) -> Option<&str> {
+    let rest = strip_cr(line).trim_start();
+    let rest = rest.strip_prefix("//")?.trim_start();
+    let bytes = rest.as_bytes();
+    let Some(first) = bytes.first().copied() else {
+        return None;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
+        return None;
+    }
+    let mut end = 1usize;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'$') {
+        end += 1;
+    }
+    let tail = rest[end..].trim_end_matches([' ', '\t']);
+    if tail.is_empty() { Some(&rest[..end]) } else { None }
+}
+
+// Tracks multi-line template literals and block comments so an unmatched opener inside one stays plain text.
+fn scan_line_chars(line: &str, initial: ScanState) -> ScanState {
+    let mut state = initial;
+    let mut quote: Option<char> = None;
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if state == ScanState::BlockComment {
+            if ch == '*' && chars.get(i + 1) == Some(&'/') {
+                state = ScanState::Code;
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            i += 2;
+            continue;
+        }
+        if state == ScanState::Template {
+            if ch == '`' {
+                state = ScanState::Code;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '/' && chars.get(i + 1) == Some(&'/') {
+            return ScanState::Code;
+        }
+        if ch == '/' && chars.get(i + 1) == Some(&'*') {
+            state = ScanState::BlockComment;
+            i += 2;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '`' {
+            state = ScanState::Template;
+        }
+        i += 1;
+    }
+    state
+}
+
 pub(crate) fn parse_input_blocks(source: &str) -> Result<ParsedInputBlocks, String> {
     let lines: Vec<&str> = source.split('\n').collect();
     let mut inputs: BTreeMap<String, String> = BTreeMap::new();
     let mut openers: Vec<(String, usize)> = Vec::new();
     let mut program: Vec<String> = Vec::new();
-    let mut started = false;
+    let mut state = ScanState::Code;
     let mut index = 0usize;
     while index < lines.len() {
         let opener = parse_opener(lines[index]);
@@ -196,30 +313,38 @@ pub(crate) fn parse_input_blocks(source: &str) -> Result<ParsedInputBlocks, Stri
                 .iter()
                 .enumerate()
                 .skip(index + 1)
-                .find(|(_, line)| strip_cr(line) == tag)
+                .find(|(_, line)| trim_closer(line) == tag)
                 .map(|(at, _)| at)
         });
-        if opener.is_none() || (close.is_none() && started) {
-            if !lines[index].trim().is_empty() {
-                started = true;
-            }
+        if opener.is_none() || (close.is_none() && state != ScanState::Code) {
+            state = scan_line_chars(lines[index], state);
             program.push(lines[index].to_string());
             index += 1;
             continue;
         }
         let (name, tag) = opener.unwrap();
-        let Some(close) = close else {
-            return Err(format!(
-                "SyntaxError: input block \"{name}\" has no closing {tag} line\n    at <program>:{}:1",
-                index + 1
-            ));
-        };
         if inputs.contains_key(&name) {
             return Err(format!(
                 "SyntaxError: duplicate input block name \"{name}\"\n    at <program>:{}:1",
                 index + 1
             ));
         }
+        let Some(close) = close else {
+            let commented = lines
+                .iter()
+                .enumerate()
+                .skip(index + 1)
+                .find(|(_, line)| parse_commented_tag(line) == Some(tag.as_str()))
+                .map(|(at, _)| at);
+            let hint = match commented {
+                Some(at) => format!(" (line {} is a comment; close with a line of just {tag}, not a comment)", at + 1),
+                None => String::new(),
+            };
+            return Err(format!(
+                "SyntaxError: input block \"{name}\" has no closing {tag} line{hint}\n    at <program>:{}:1",
+                index + 1
+            ));
+        };
         let body: Vec<&str> = lines[index + 1..close].to_vec();
         let joined = body.join("\n");
         inputs.insert(name, strip_cr(&joined).to_string());
@@ -230,7 +355,7 @@ pub(crate) fn parse_input_blocks(source: &str) -> Result<ParsedInputBlocks, Stri
         index = close + 1;
     }
     let collision = program.iter().enumerate().find_map(|(idx, line)| {
-        let clean = strip_cr(line);
+        let clean = trim_closer(line);
         openers
             .iter()
             .rev()
@@ -654,6 +779,7 @@ impl HostBridge {
 const JS_PRELUDE: &str = r##"
 "use strict";
 const __config = Object.freeze(__CONFIG__);
+globalThis.__executionID = __config.executionID;
 const __logs = [];
 const __warnings = [];
 globalThis.__opencode_logs = __logs;
@@ -672,11 +798,196 @@ globalThis.console = {
   warn: (...a) => { __logs.push(a.map(__fmt).join(" ")); },
   error: (...a) => { __logs.push(a.map(__fmt).join(" ")); },
 };
+globalThis.DOMException = class DOMException extends Error {
+  constructor(message, name) {
+    super(message === undefined ? "" : String(message));
+    this.name = name === undefined ? "Error" : String(name);
+  }
+};
+globalThis.TextEncoder = class TextEncoder {
+  constructor() { this.encoding = "utf-8"; }
+  encode(input) {
+    const text = String(input === undefined ? "" : input);
+    const out = [];
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      if (cp < 0x80) out.push(cp);
+      else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+      else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    }
+    return new Uint8Array(out);
+  }
+};
+globalThis.TextDecoder = class TextDecoder {
+  constructor(label, options) {
+    this.encoding = label || "utf-8";
+    this.ignoreBOM = !!(options && options.ignoreBOM);
+  }
+  decode(input) {
+    if (!input) return "";
+    let bytes;
+    if (input instanceof Uint8Array) bytes = input;
+    else if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
+    else if (ArrayBuffer.isView(input)) bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    else bytes = new Uint8Array(input);
+    let i = 0;
+    if (!this.ignoreBOM && bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) i = 3;
+    let out = "";
+    while (i < bytes.length) {
+      const b = bytes[i];
+      let cp = 0;
+      let n = 1;
+      let valid = true;
+      if (b < 0x80) { cp = b; n = 1; }
+      else if ((b & 0xe0) === 0xc0) { cp = b & 0x1f; n = 2; }
+      else if ((b & 0xf0) === 0xe0) { cp = b & 0x0f; n = 3; }
+      else if ((b & 0xf8) === 0xf0) { cp = b & 0x07; n = 4; }
+      else { valid = false; n = 1; }
+      if (valid && i + n > bytes.length) valid = false;
+      if (valid) {
+        for (let j = 1; j < n; j++) {
+          const next = bytes[i + j];
+          if ((next & 0xc0) !== 0x80) { valid = false; break; }
+          cp = (cp << 6) | (next & 0x3f);
+        }
+        if (valid && ((n === 2 && cp < 0x80) || (n === 3 && (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff))) || (n === 4 && (cp < 0x10000 || cp > 0x10ffff)))) valid = false;
+      }
+      if (!valid) { out += "\ufffd"; i += 1; }
+      else { out += String.fromCodePoint(cp); i += n; }
+    }
+    return out;
+  }
+};
+globalThis.Blob = class Blob {
+  constructor(parts, options) {
+    const chunks = [];
+    const given = parts || [];
+    for (const part of given) {
+      if (part instanceof Blob) chunks.push(part._bytes);
+      else if (part instanceof Uint8Array) chunks.push(part);
+      else if (part instanceof ArrayBuffer) chunks.push(new Uint8Array(part));
+      else if (ArrayBuffer.isView(part)) chunks.push(new Uint8Array(part.buffer, part.byteOffset, part.byteLength));
+      else chunks.push(new TextEncoder().encode(String(part)));
+    }
+    let total = 0;
+    for (const chunk of chunks) total += chunk.byteLength;
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    this._bytes = bytes;
+    this.type = options && options.type !== undefined ? String(options.type).toLowerCase() : "";
+    this.size = bytes.byteLength;
+  }
+  slice(start, end, type) {
+    const size = this._bytes.byteLength;
+    let a = start === undefined ? 0 : Math.trunc(Number(start));
+    let b = end === undefined ? size : Math.trunc(Number(end));
+    if (Number.isNaN(a)) a = 0;
+    if (Number.isNaN(b)) b = 0;
+    if (a < 0) a = Math.max(size + a, 0); else a = Math.min(a, size);
+    if (b < 0) b = Math.max(size + b, 0); else b = Math.min(b, size);
+    if (b < a) b = a;
+    const slice = this._bytes.slice(a, b);
+    const blob = new Blob([], type === undefined ? undefined : { type });
+    blob._bytes = slice;
+    blob.size = slice.byteLength;
+    return blob;
+  }
+  async text() { return new TextDecoder().decode(this._bytes); }
+  async arrayBuffer() { return this._bytes.slice().buffer; }
+  async bytes() { return new Uint8Array(this._bytes); }
+};
+class __AbortSignalImpl {
+  constructor(sources, deadline, timeout) {
+    this._aborted = false;
+    this._reason = undefined;
+    this._listeners = [];
+    this._sources = sources || null;
+    this._deadline = deadline;
+    this._timeout = timeout === true;
+    this.onabort = null;
+  }
+  __normalize() {
+    if (!this._aborted && this._deadline !== undefined && Date.now() >= this._deadline) {
+      this.__abort(this._timeout ? new DOMException("The operation was aborted due to timeout.", "TimeoutError") : new DOMException("The operation was aborted.", "AbortError"));
+    }
+    if (!this._aborted && this._sources) {
+      for (const source of this._sources) {
+        if (source && source.aborted) { this.__abort(source.reason); break; }
+      }
+    }
+    return this._aborted;
+  }
+  __abort(reason) {
+    if (this._aborted) return;
+    this._aborted = true;
+    this._reason = reason === undefined ? new DOMException("The operation was aborted.", "AbortError") : reason;
+    const listeners = this._listeners.slice();
+    this._listeners.length = 0;
+    for (const listener of listeners) {
+      try { listener.call(this, { type: "abort", target: this }); } catch (_) {}
+    }
+    if (typeof this.onabort === "function") {
+      try { this.onabort.call(this, { type: "abort", target: this }); } catch (_) {}
+    }
+  }
+  get aborted() { return this.__normalize(); }
+  get reason() { this.__normalize(); return this._reason; }
+  addEventListener(type, listener, options) {
+    if (type !== "abort" || typeof listener !== "function") return;
+    if (options && options.once) {
+      const signal = this;
+      const wrapped = function(event) { signal.removeEventListener("abort", wrapped); listener.call(signal, event); };
+      wrapped.__original = listener;
+      this._listeners.push(wrapped);
+    } else this._listeners.push(listener);
+  }
+  removeEventListener(type, listener) {
+    if (type !== "abort") return;
+    this._listeners = this._listeners.filter((item) => item !== listener && item.__original !== listener);
+  }
+  throwIfAborted() { if (this.aborted) throw this.reason; }
+}
+__AbortSignalImpl.abort = function(reason) {
+  const signal = new __AbortSignalImpl();
+  signal.__abort(reason === undefined ? new DOMException("The operation was aborted.", "AbortError") : reason);
+  return signal;
+};
+__AbortSignalImpl.timeout = function(ms) {
+  return new __AbortSignalImpl(null, Date.now() + Number(ms), true);
+};
+__AbortSignalImpl.any = function(signals) {
+  return new __AbortSignalImpl(Array.from(signals || []), undefined, false);
+};
+globalThis.AbortSignal = __AbortSignalImpl;
+globalThis.AbortController = class AbortController {
+  constructor() { this.signal = new __AbortSignalImpl(); }
+  abort(reason) {
+    this.signal.__abort(reason === undefined ? new DOMException("The operation was aborted.", "AbortError") : reason);
+  }
+};
+function __signalFailure(signal) {
+  return signal && signal.reason instanceof Error ? signal.reason : new DOMException("The operation was aborted.", "AbortError");
+}
+function __hostError(r) {
+  const message = r && r.error !== undefined ? String(r.error) : "host call failed";
+  let error;
+  if (r && r.errorName === "TypeError") error = new TypeError(message);
+  else if (r && r.errorName === "RangeError") error = new RangeError(message);
+  else if (r && r.errorName === "DOMException") error = new DOMException(message, r.name || "AbortError");
+  else error = new Error(message);
+  if (r && r.code !== undefined) error.code = r.code;
+  if (r && r.errno !== undefined) error.errno = r.errno;
+  if (r && r.syscall !== undefined) error.syscall = r.syscall;
+  if (r && r.path !== undefined) error.path = r.path;
+  return error;
+}
 function __host(kind, payload) {
   const raw = __hostCall(kind, JSON.stringify(payload === undefined ? null : payload));
   let r;
   try { r = JSON.parse(raw); } catch (e) { throw new Error("Invalid host response"); }
-  if (!r || !r.ok) throw new Error(r && r.error ? r.error : "host call failed");
+  if (!r || !r.ok) throw __hostError(r);
   return r.value;
 }
 function __hostAsync(kind, payload) {
@@ -828,7 +1139,6 @@ __posix.posix = __posix;
 __posix.win32 = __win32;
 __win32.posix = __posix;
 __win32.win32 = __win32;
-globalThis.path = __posix;
 
 function __base64Encode(bytes) {
   const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -859,8 +1169,72 @@ function __base64Decode(text) {
   }
   return new Uint8Array(out);
 }
+const __HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+function __headerName(name) {
+  const text = String(name);
+  if (!__HEADER_NAME.test(text)) throw new TypeError("Invalid header name: " + text);
+  return text.toLowerCase();
+}
+function __headerValue(value) {
+  const text = String(value);
+  if (/[\0\r\n]/.test(text)) throw new TypeError("Invalid header value: " + text);
+  return text.replace(/^[ \t]+|[ \t]+$/g, "");
+}
+globalThis.Headers = class Headers {
+  constructor(init) {
+    this.__opencodeHeaders = true;
+    this._entries = new Map();
+    if (init === undefined || init === null) return;
+    if (init.__opencodeHeaders === true) {
+      for (const [k, v] of init._entries.entries()) this._entries.set(__headerName(k), __headerValue(v));
+    } else if (Array.isArray(init)) {
+      for (const pair of init) {
+        if (!pair || pair.length < 2) throw new TypeError("Headers constructor: invalid header pair.");
+        this.append(pair[0], pair[1]);
+      }
+    } else if (init instanceof Map) {
+      for (const [k, v] of init.entries()) this.append(k, v);
+    } else if (typeof init[Symbol.iterator] === "function") {
+      for (const pair of init) {
+        if (!pair || pair.length < 2) throw new TypeError("Headers constructor: invalid header pair.");
+        this.append(pair[0], pair[1]);
+      }
+    } else if (typeof init === "object") {
+      for (const key of Object.keys(init)) this.append(key, init[key]);
+    } else {
+      throw new TypeError("Headers constructor: invalid init.");
+    }
+  }
+  get(name) { const v = this._entries.get(__headerName(name)); return v === undefined ? null : v; }
+  set(name, value) { this._entries.set(__headerName(name), __headerValue(value)); }
+  append(name, value) {
+    const key = __headerName(name);
+    const val = __headerValue(value);
+    const prev = this._entries.get(key);
+    this._entries.set(key, prev === undefined ? val : prev + ", " + val);
+  }
+  has(name) { return this._entries.has(__headerName(name)); }
+  delete(name) { this._entries.delete(__headerName(name)); }
+  entries() { return this._entries.entries(); }
+  keys() { return this._entries.keys(); }
+  values() { return this._entries.values(); }
+  forEach(cb, thisArg) { this._entries.forEach((v, k) => cb.call(thisArg, v, k, this)); }
+  [Symbol.iterator]() { return this._entries.entries(); }
+};
+function __normHeaders(headers) {
+  const out = {};
+  if (!headers) return out;
+  const normalized = headers instanceof Headers ? headers : new Headers(headers);
+  for (const [k, v] of normalized.entries()) out[k] = v;
+  return out;
+}
+function __headersToObject(headers) {
+  const out = {};
+  for (const [k, v] of headers.entries()) out[k] = String(v);
+  return out;
+}
 function __makeResponse(r) {
-  const headers = new Map(Object.entries(r.headers || {}).map(([k, v]) => [k.toLowerCase(), String(v)]));
+  const headers = new Headers(r.headers || {});
   let bytes = null;
   let textValue = null;
   const getBytes = () => {
@@ -868,111 +1242,263 @@ function __makeResponse(r) {
     return bytes;
   };
   const getText = () => {
-    if (textValue === null) textValue = r.bodyText !== undefined && r.bodyText !== null ? String(r.bodyText) : "";
+    if (textValue === null) textValue = r.bodyText !== undefined && r.bodyText !== null ? String(r.bodyText) : new TextDecoder().decode(getBytes());
     return textValue;
   };
-  return {
+  const noBody = r.status === 204 || r.status === 205 || r.status === 304;
+  let stream = null;
+  const getStream = () => {
+    if (noBody) return null;
+    if (stream) return stream;
+    const chunks = getBytes();
+    let consumed = false;
+    stream = {
+      locked: false,
+      getReader() {
+        if (consumed) throw new TypeError("Response body is already used");
+        consumed = true;
+        stream.locked = true;
+        let done = false;
+        return {
+          async read() {
+            if (done) return { done: true, value: undefined };
+            done = true;
+            return chunks.byteLength > 0 ? { done: false, value: new Uint8Array(chunks) } : { done: true, value: undefined };
+          },
+          async cancel() { done = true; return undefined; },
+          releaseLock() { stream.locked = false; },
+          closed: Promise.resolve(),
+        };
+      },
+      async cancel() { consumed = true; return undefined; },
+      [Symbol.asyncIterator]() {
+        const reader = this.getReader();
+        return {
+          next: () => reader.read(),
+          return: async () => ({ done: true, value: undefined }),
+        };
+      },
+    };
+    return stream;
+  };
+  const response = {
     ok: r.status >= 200 && r.status < 300,
     status: r.status,
     statusText: r.statusText || "",
     url: r.url || "",
-    headers: {
-      get: (name) => headers.has(String(name).toLowerCase()) ? headers.get(String(name).toLowerCase()) : null,
-      has: (name) => headers.has(String(name).toLowerCase()),
-      entries: () => headers.entries(),
-      keys: () => headers.keys(),
-      values: () => headers.values(),
-      forEach: (cb) => headers.forEach((v, k) => cb(v, k)),
-      [Symbol.iterator]: () => headers.entries(),
-    },
-    text: async () => getText(),
-    json: async () => JSON.parse(getText()),
+    redirected: !!r.redirected,
+    headers,
+    bodyUsed: false,
+    text: async () => { response.bodyUsed = true; return getText(); },
+    json: async () => { response.bodyUsed = true; return JSON.parse(getText()); },
     arrayBuffer: async () => {
+      response.bodyUsed = true;
       const arr = getBytes();
       return arr.buffer.slice(arr.byteOffset, arr.byteOffset + arr.byteLength);
     },
-    bytes: async () => new Uint8Array(getBytes()),
+    bytes: async () => { response.bodyUsed = true; return new Uint8Array(getBytes()); },
+    blob: async () => new Blob([new Uint8Array(getBytes())], { type: headers.get("content-type") || "" }),
     clone: () => __makeResponse(r),
   };
+  Object.defineProperty(response, "body", { enumerable: true, get() { return getStream(); } });
+  return response;
 }
-globalThis.__HostResponse = { make: __makeResponse, b64encode: __base64Encode, b64decode: __base64Decode };
-function __normHeaders(headers) {
-  const out = {};
-  if (!headers) return out;
-  if (Array.isArray(headers)) {
-    for (const pair of headers) if (pair && pair.length >= 2) out[String(pair[0])] = String(pair[1]);
-  } else if (headers instanceof Map) {
-    for (const [k, v] of headers.entries()) out[String(k)] = String(v);
-  } else if (headers && headers.__opencodeHeaders === true) {
-    for (const [k, v] of headers._entries.entries()) out[String(k)] = String(v);
-  } else if (typeof headers.forEach === "function" && !(headers instanceof Object && Object.keys(headers).length)) {
-    try { headers.forEach((v, k) => { out[String(k)] = String(v); }); } catch (e) {}
-  } else if (typeof headers === "object") {
-    for (const k of Object.keys(headers)) out[k] = String(headers[k]);
+globalThis.Response = class Response {
+  constructor(body, init) {
+    init = init || {};
+    let bytes;
+    if (body === null || body === undefined) bytes = new Uint8Array(0);
+    else if (typeof body === "string") bytes = new TextEncoder().encode(body);
+    else if (body instanceof Uint8Array) bytes = body;
+    else if (body instanceof ArrayBuffer) bytes = new Uint8Array(body);
+    else if (body instanceof Blob) bytes = body._bytes;
+    else bytes = new TextEncoder().encode(String(body));
+    const headers = new Headers(init.headers);
+    const status = init.status === undefined ? 200 : Number(init.status);
+    const raw = {
+      status,
+      statusText: init.statusText === undefined ? "" : String(init.statusText),
+      headers: __headersToObject(headers),
+      bodyBase64: __base64Encode(bytes),
+      bodyText: new TextDecoder().decode(bytes),
+      url: "",
+      redirected: false,
+    };
+    Object.assign(this, __makeResponse(raw));
   }
-  return out;
-}
-globalThis.Headers = class Headers {
-  constructor(init) {
-    this.__opencodeHeaders = true;
-    this._entries = new Map();
-    if (init) {
-      if (init.__opencodeHeaders === true) {
-        for (const [k, v] of init._entries.entries()) this._entries.set(String(k).toLowerCase(), String(v));
-      } else {
-        const obj = __normHeaders(init);
-        for (const k of Object.keys(obj)) this._entries.set(String(k).toLowerCase(), String(obj[k]));
-      }
-    }
+  static json(data, init) {
+    const options = Object.assign({}, init || {});
+    const headers = new Headers(options.headers || {});
+    if (!headers.has("content-type")) headers.set("content-type", "application/json");
+    options.headers = headers;
+    return new Response(JSON.stringify(data), options);
   }
-  get(name) { const v = this._entries.get(String(name).toLowerCase()); return v === undefined ? null : v; }
-  set(name, value) { this._entries.set(String(name).toLowerCase(), String(value)); }
-  append(name, value) {
-    const key = String(name).toLowerCase();
-    const prev = this._entries.get(key);
-    this._entries.set(key, prev === undefined ? String(value) : prev + ", " + String(value));
+  static redirect(url, status) {
+    return new Response(null, { status: status === undefined ? 302 : status, headers: { location: String(url) } });
   }
-  has(name) { return this._entries.has(String(name).toLowerCase()); }
-  delete(name) { this._entries.delete(String(name).toLowerCase()); }
-  entries() { return this._entries.entries(); }
-  keys() { return this._entries.keys(); }
-  values() { return this._entries.values(); }
-  forEach(cb, thisArg) { this._entries.forEach((v, k) => cb.call(thisArg, v, k, this)); }
-  [Symbol.iterator]() { return this._entries.entries(); }
 };
-globalThis.fetch = async function(input, init) {
-  init = init || {};
-  let rawUrl = String(input);
-  if (rawUrl.indexOf("#") >= 0) rawUrl = rawUrl.slice(0, rawUrl.indexOf("#"));
-  let body = init.body;
-  const headers = __normHeaders(init.headers);
-  if (body && body.__opencodeBunFile === true) {
-    if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
-      headers["content-type"] = String(body.type || "application/octet-stream");
-    }
-    body = await body.bytes();
+globalThis.__HostResponse = { make: __makeResponse, b64encode: __base64Encode, b64decode: __base64Decode };
+function __isFileRef(value) {
+  return !!value && typeof value === "object" && value.__opencodeFileRef === true;
+}
+function __fetchBodyTypeError() {
+  return new TypeError("A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from file().");
+}
+async function __resolveFetchBody(value) {
+  if (value === undefined || value === null) return { payload: null, isString: false, file: null };
+  if (__isFileRef(value)) {
+    const info = value.__opencodeFileRef;
+    const prepared = await info.prepare();
+    return {
+      payload: { encoding: "base64", value: __base64Encode(prepared.bytes) },
+      isString: false,
+      file: prepared,
+    };
   }
-  if (body instanceof Uint8Array) body = { encoding: "base64", value: __base64Encode(body) };
-  else if (body instanceof ArrayBuffer) body = { encoding: "base64", value: __base64Encode(new Uint8Array(body)) };
-  else if (body && typeof body === "object" && body.constructor && body.constructor.name === "URLSearchParams")
-    body = { encoding: "text", value: body.toString() };
-  else if (body === undefined || body === null) body = null;
-  else if (typeof body === "string") body = { encoding: "text", value: body };
-  else throw new TypeError("A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().");
-  const method = String(init.method || "GET").toUpperCase();
-  if ((method === "GET" || method === "HEAD") && body !== null) {
+  if (value && typeof value === "object" && value.__opencodeBunFile === true) {
+    const bytes = await value.bytes();
+    return {
+      payload: { encoding: "base64", value: __base64Encode(bytes) },
+      isString: false,
+      blobType: value.type || "application/octet-stream",
+      file: null,
+    };
+  }
+  if (typeof value === "string") return { payload: { encoding: "text", value }, isString: true, file: null };
+  if (value instanceof URLSearchParams) return { payload: { encoding: "text", value: value.toString() }, isString: false, searchParams: true, file: null };
+  if (value instanceof Uint8Array) return { payload: { encoding: "base64", value: __base64Encode(value) }, isString: false, file: null };
+  if (value instanceof ArrayBuffer) return { payload: { encoding: "base64", value: __base64Encode(new Uint8Array(value)) }, isString: false, file: null };
+  if (value instanceof Blob) {
+    const bytes = new Uint8Array(await value.arrayBuffer());
+    return { payload: { encoding: "base64", value: __base64Encode(bytes) }, isString: false, blobType: value.type, file: null };
+  }
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+    const text = String(value);
+    return { payload: { encoding: "text", value: text }, isString: false, primitive: true, file: null };
+  }
+  throw __fetchBodyTypeError();
+}
+function __isOpencodeUrl(url) {
+  return /^opencode:/i.test(String(url).replace(/[\t\n\r]/g, "").trim());
+}
+function __parseUrl(raw) {
+  try { return new URL(raw); } catch (_) { return null; }
+}
+async function __hostFetchAsync(payload, signal) {
+  if (signal && signal.aborted) throw __signalFailure(signal);
+  const started = __host("fetch_start", Object.assign({}, payload, { executionID: globalThis.__executionID || __config.executionID }));
+  const id = started && started.id;
+  if (!id) throw new Error("Invalid host response");
+  for (;;) {
+    if (signal && signal.aborted) {
+      try { __host("fetch_cancel", { id }); } catch (_) {}
+      throw __signalFailure(signal);
+    }
+    const polled = __host("fetch_poll", { id });
+    if (polled && polled.done === true) {
+      if (signal && signal.aborted) throw __signalFailure(signal);
+      if (polled.ok) return polled.value;
+      throw __hostError(polled);
+    }
+    await Promise.resolve();
+  }
+}
+const __REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const __API_METHODS = new Set(["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]);
+async function __fetchOpencode(url, init) {
+  let method;
+  if (typeof init.method === "string") method = init.method.toUpperCase();
+  else if (init.method === undefined) method = "GET";
+  else method = "";
+  if (!__API_METHODS.has(method)) throw new TypeError("Unsupported HTTP method \"" + String(init.method) + "\" for opencode:// URLs.");
+  const headers = new Headers(init.headers);
+  const signal = init.signal === undefined || init.signal === null ? null : init.signal;
+  if (signal && signal.aborted) throw __signalFailure(signal);
+  let body = null;
+  if (method !== "GET" && method !== "HEAD") body = await __resolveFetchBody(init.body);
+  if (method !== "GET" && method !== "HEAD" && body && !headers.has("content-type")) {
+    if (body.isString) headers.set("content-type", "application/json");
+    else if (body.searchParams) headers.set("content-type", "application/x-www-form-urlencoded;charset=UTF-8");
+    else if (body.file && body.file.type) headers.set("content-type", body.file.type);
+    else if (body.blobType) headers.set("content-type", body.blobType);
+  }
+  if (method !== "GET" && method !== "HEAD" && !body && (init.body === undefined || init.body === null)) body = { payload: null };
+  const result = await __hostFetchAsync({
+    url,
+    method,
+    headers: __headersToObject(headers),
+    body: body ? body.payload : null,
+    redirect: init.redirect || "follow",
+    opencode: true,
+    hasSignal: !!(init.signal !== undefined && init.signal !== null),
+  }, signal);
+  if (
+    init.redirect === "error" &&
+    result &&
+    __REDIRECT_STATUSES.has(result.status) &&
+    new Headers(result.headers || {}).get("location") !== null
+  ) {
+    throw new TypeError("fetch got a redirect from " + url + " with redirect: \"error\".");
+  }
+  return __makeResponse(result);
+}
+async function __fetchRegular(url, init) {
+  const headers = new Headers(init.headers);
+  const resolved = await __resolveFetchBody(init.body);
+  const method = init.method === undefined || init.method === null ? "GET" : String(init.method).toUpperCase();
+  let bodyPayload = resolved.payload;
+  if ((method === "GET" || method === "HEAD") && bodyPayload !== null) {
     throw new TypeError("Request with GET/HEAD method cannot have body.");
   }
-  let redirect = init.redirect || "follow";
-  const r = await __hostAsync("fetch", {
-    url: rawUrl,
+  if (resolved.file) {
+    if (!headers.has("content-type")) headers.set("content-type", resolved.file.type);
+    if (resolved.file.size !== undefined && !headers.has("content-length")) headers.set("content-length", String(resolved.file.size));
+  } else if (resolved.blobType && !headers.has("content-type")) {
+    headers.set("content-type", resolved.blobType);
+  } else if (resolved.searchParams && !headers.has("content-type")) {
+    headers.set("content-type", "application/x-www-form-urlencoded;charset=UTF-8");
+  } else if (resolved.isString && !headers.has("content-type")) {
+    headers.set("content-type", "text/plain;charset=UTF-8");
+  }
+  const callerSignal = init.signal !== undefined && init.signal !== null ? init.signal : null;
+  const signal = AbortSignal.any([callerSignal || AbortSignal.timeout(30000)]);
+  if (signal.aborted) throw __signalFailure(signal);
+  const result = await __hostFetchAsync({
+    url,
     method,
-    headers,
-    body,
-    redirect,
-    sessionID: sessionID,
-  });
-  return __makeResponse(r);
+    headers: __headersToObject(headers),
+    body: bodyPayload,
+    redirect: init.redirect || "follow",
+    opencode: false,
+    hasSignal: callerSignal !== null,
+  }, signal);
+  return __makeResponse(result);
+}
+globalThis.fetch = async function(input, init) {
+  init = init || {};
+  let url = String(input);
+  const hash = url.indexOf("#");
+  if (hash >= 0) url = url.slice(0, hash);
+  const parsed = __parseUrl(url);
+  if ((parsed && parsed.protocol === "opencode:") || __isOpencodeUrl(url)) {
+    if (init.signal !== undefined && init.signal !== null && !(init.signal instanceof AbortSignal)) {
+      throw new TypeError("fetch signal must be an AbortSignal.");
+    }
+    if (parsed && (parsed.username || parsed.password)) {
+      throw new TypeError("fetch cannot be used with credentials in the URL.");
+    }
+    return await __fetchOpencode(url, init);
+  }
+  if (init.signal !== undefined && init.signal !== null && !(init.signal instanceof AbortSignal)) {
+    throw new TypeError("fetch signal must be an AbortSignal.");
+  }
+  if (parsed && parsed.protocol === "file:") {
+    throw new Error("fetch cannot be used for filesystem access.");
+  }
+  if (parsed && (parsed.username || parsed.password)) {
+    throw new TypeError("fetch cannot be used with credentials in the URL.");
+  }
+  return await __fetchRegular(url, init);
 };
 globalThis.URLSearchParams = class URLSearchParams {
   constructor(init) {
@@ -988,6 +1514,8 @@ globalThis.URLSearchParams = class URLSearchParams {
         }
       } else if (Array.isArray(init)) {
         for (const pair of init) this._pairs.push([String(pair[0]), String(pair[1])]);
+      } else if (init instanceof URLSearchParams) {
+        for (const pair of init._pairs) this._pairs.push([pair[0], pair[1]]);
       } else if (typeof init === "object") {
         for (const k of Object.keys(init)) this._pairs.push([String(k), String(init[k])]);
       }
@@ -997,6 +1525,12 @@ globalThis.URLSearchParams = class URLSearchParams {
   set(k, v) { this.delete(k); this.append(k, v); }
   delete(k) { this._pairs = this._pairs.filter(([key]) => key !== String(k)); }
   get(k) { const found = this._pairs.find(([key]) => key === String(k)); return found ? found[1] : null; }
+  getAll(k) { return this._pairs.filter(([key]) => key === String(k)).map((pair) => pair[1]); }
+  has(k) { return this._pairs.some(([key]) => key === String(k)); }
+  entries() { return this._pairs.map((pair) => [pair[0], pair[1]])[Symbol.iterator](); }
+  keys() { return this._pairs.map((pair) => pair[0])[Symbol.iterator](); }
+  values() { return this._pairs.map((pair) => pair[1])[Symbol.iterator](); }
+  [Symbol.iterator]() { return this.entries(); }
   toString() {
     return this._pairs.map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&");
   }
@@ -1056,6 +1590,9 @@ globalThis.URL = class URL {
       ? this.protocol + "//" + this.host
       : "null";
   }
+  static parse(input, base) {
+    try { return new URL(input, base); } catch (_) { return null; }
+  }
   get href() {
     const auth = this.username ? this.username + (this.password ? ":" + this.password : "") + "@" : "";
     const slashes = this.protocol === "http:" || this.protocol === "https:" || this.host ? "//" : "";
@@ -1065,9 +1602,239 @@ globalThis.URL = class URL {
   toString() { return this.href; }
   toJSON() { return this.href; }
 };
+
+const __FILE_MAX_READ = 50 * 1024 * 1024;
+function __readTooLarge(name, size) {
+  const what = size === undefined ? "more than 50 MiB from \"" + name + "\"" : size + " bytes from \"" + name + "\"";
+  return new RangeError(
+    "Cannot read " + what + " into memory (limit is 50 MiB). Use file(path).slice(startByte, endByte) to read a smaller range, or stream it with file(dest).write(file(src)).",
+  );
+}
+const __NODE_ERRNO = { ENOENT: 2, EISDIR: 21, ENOTDIR: 20 };
+const __NODE_MESSAGES = { ENOENT: "no such file or directory", EISDIR: "illegal operation on a directory", ENOTDIR: "not a directory" };
+function __nodeError(code, syscall, path) {
+  const error = new Error(code + ": " + (__NODE_MESSAGES[code] || "error") + ", " + syscall + " '" + path + "'");
+  error.code = code;
+  error.errno = -(__NODE_ERRNO[code] || 1);
+  error.syscall = syscall;
+  error.path = path;
+  return error;
+}
+function __mime(name) {
+  const lower = String(name).toLowerCase();
+  const at = lower.lastIndexOf(".");
+  const ext = at >= 0 ? lower.slice(at + 1) : "";
+  const types = {
+    txt: "text/plain;charset=utf-8", log: "text/plain;charset=utf-8", ini: "text/plain;charset=utf-8",
+    js: "text/javascript;charset=utf-8", mjs: "text/javascript;charset=utf-8", cjs: "text/javascript;charset=utf-8",
+    jsx: "text/javascript;charset=utf-8", ts: "text/javascript;charset=utf-8", mts: "text/javascript;charset=utf-8",
+    cts: "text/javascript;charset=utf-8", tsx: "text/javascript;charset=utf-8",
+    json: "application/json;charset=utf-8", map: "application/json;charset=utf-8",
+    html: "text/html;charset=utf-8", htm: "text/html;charset=utf-8", css: "text/css;charset=utf-8",
+    md: "text/markdown", csv: "text/csv", yaml: "text/yaml", yml: "text/yaml",
+    toml: "application/toml", xml: "application/xml", pdf: "application/pdf", zip: "application/zip",
+    gz: "application/gzip", tar: "application/x-tar", wasm: "application/wasm",
+    svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
+    webp: "image/webp", avif: "image/avif", ico: "image/x-icon", mp3: "audio/mpeg", wav: "audio/x-wav",
+    mp4: "video/mp4", webm: "video/webm", woff: "font/woff", woff2: "font/woff2", ttf: "font/ttf", otf: "font/otf",
+  };
+  return types[ext] || "application/octet-stream";
+}
+function __fileUrlToPath(value) {
+  let url;
+  if (value instanceof URL) url = value;
+  else {
+    try { url = new URL(String(value)); } catch (_) { throw new TypeError("Invalid file URL: " + String(value)); }
+  }
+  if (url.protocol !== "file:") throw new TypeError("The URL must be of scheme file: " + url.href);
+  let pathname = url.pathname || "";
+  try { pathname = decodeURIComponent(pathname); } catch (_) {}
+  if (/^\/[A-Za-z]:/.test(pathname)) pathname = pathname.slice(1);
+  return pathname;
+}
+function __filePath(input) {
+  if (typeof input === "string" && input.length > 0) {
+    return input.startsWith("file:") ? __fileUrlToPath(input) : input;
+  }
+  if (input instanceof URL) return __fileUrlToPath(input);
+  throw new TypeError("file(path) expects a non-empty path string or file: URL.");
+}
+function __normalizeBound(value, bound) {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number") throw new TypeError("file.slice expects numeric byte offsets.");
+  if (Number.isNaN(value) || value === -Infinity) return 0;
+  if (value === Infinity) return bound === "end" ? undefined : Number.MAX_SAFE_INTEGER;
+  return Math.trunc(value);
+}
+function __clampBound(value, fallback, size) {
+  if (value === undefined) return fallback;
+  return value < 0 ? Math.max(size + value, 0) : Math.min(value, size);
+}
+function __resolveSlices(slices, size) {
+  let range = { offset: 0, length: size };
+  for (const slice of slices || []) {
+    const start = __clampBound(slice.start, 0, range.length);
+    const end = __clampBound(slice.end, range.length, range.length);
+    range = { offset: range.offset + start, length: Math.max(end - start, 0) };
+  }
+  return range;
+}
+function __trackStart(tool, input) {
+  try { return __host("track_start", { tool, input }); } catch (_) { return null; }
+}
+function __trackEnd(index, status) {
+  if (index === null || index === undefined) return;
+  try { __host("track_end", { index, status }); } catch (_) {}
+}
+async function __withTrack(row, run) {
+  const index = __trackStart(row.tool, row.input);
+  try {
+    const value = await run();
+    __trackEnd(index, "completed");
+    return value;
+  } catch (error) {
+    __trackEnd(index, "error");
+    throw error;
+  }
+}
+async function __readFileHandle(handle) {
+  const stat = __host("fs_stat", { path: handle.name });
+  if (!stat || !stat.exists) throw __nodeError("ENOENT", "open", handle.name);
+  if (stat.type === "directory") throw __nodeError("EISDIR", "open", handle.name);
+  if (stat.type === "other" || stat.type === "symlink") {
+    if (stat.type === "symlink") throw __nodeError("ENOENT", "open", handle.name);
+    throw __nodeError("EISDIR", "open", handle.name);
+  }
+  const size = Number(stat.size || 0);
+  if (handle.slices && handle.slices.length > 0) {
+    const range = __resolveSlices(handle.slices, size);
+    if (range.length === 0) return new Uint8Array(0);
+    if (range.length > __FILE_MAX_READ) throw __readTooLarge(handle.name, range.length);
+    return __base64Decode(__host("fs_read_b64", { path: handle.name, offset: range.offset, length: range.length }));
+  }
+  if (size > __FILE_MAX_READ) throw __readTooLarge(handle.name, size);
+  const bytes = __base64Decode(__host("fs_read_b64", { path: handle.name, offset: 0, length: __FILE_MAX_READ + 1 }));
+  if (bytes.byteLength > __FILE_MAX_READ) throw __readTooLarge(handle.name);
+  return bytes;
+}
+async function __fileContents(data, api) {
+  if (typeof data === "string") return new TextEncoder().encode(data);
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  const reader = data && typeof data === "object"
+    ? (typeof data.bytes === "function" ? data.bytes : typeof data.arrayBuffer === "function" ? data.arrayBuffer : typeof data.text === "function" ? data.text : null)
+    : null;
+  if (!reader) throw new TypeError(api + " expects a string, a Uint8Array, an ArrayBuffer, a file() handle, or a Response.");
+  const result = await reader.call(data);
+  if (typeof result === "string") return new TextEncoder().encode(result);
+  if (result instanceof Uint8Array) return result;
+  if (result instanceof ArrayBuffer) return new Uint8Array(result);
+  throw new TypeError(api + " expects a string, a Uint8Array, an ArrayBuffer, a file() handle, or a Response.");
+}
+function __fileRef(input) {
+  const handle = { name: __filePath(input), slices: null };
+  const readRow = { tool: "read", input: { path: handle.name } };
+  const makeRef = (current) => {
+    const rawRead = () => __readFileHandle(current);
+    const bytes = async () => __withTrack(readRow, rawRead);
+    const mutate = async (src, mode) => {
+      const from = __isFileRef(src) ? src.__opencodeFileRef : null;
+      const row = { tool: "write", input: from ? { path: current.name, from: from.name } : { path: current.name } };
+      return __withTrack(row, async () => {
+        if (from) {
+          return __host("fs_copy", {
+            from: from.name,
+            slices: from.slices || null,
+            to: current.name,
+            append: mode === "append",
+          });
+        }
+        const data = await __fileContents(src, "file." + mode);
+        return __host("fs_write", {
+          path: current.name,
+          data: { encoding: "base64", value: __base64Encode(data) },
+          createPath: true,
+          append: mode === "append",
+        });
+      });
+    };
+    const sliceHandle = (startByte, endByte) => {
+      const start = __normalizeBound(startByte, "start");
+      const end = __normalizeBound(endByte, "end");
+      const next = {};
+      if (start !== undefined) next.start = start;
+      if (end !== undefined) next.end = end;
+      const slices = current.slices ? current.slices.concat([next]) : [next];
+      return makeRef({ name: current.name, slices });
+    };
+    const ref = {
+      path: current.name,
+      text: async () => {
+        const data = await __withTrack(readRow, rawRead);
+        return new TextDecoder().decode(data);
+      },
+      json: async () => {
+        const data = await __withTrack(readRow, rawRead);
+        return JSON.parse(new TextDecoder().decode(data));
+      },
+      bytes,
+      slice: function(startByte, endByte) { return sliceHandle(startByte, endByte); },
+      exists: async () => {
+        const stat = __host("fs_stat", { path: current.name });
+        return !!stat && stat.exists && stat.type === "file";
+      },
+      stat: async () => {
+        const stat = __host("fs_stat", { path: current.name });
+        if (!stat || !stat.exists) return null;
+        return { type: stat.type || "file", size: Number(stat.size || 0), mtimeMs: Number(stat.mtimeMs || 0) };
+      },
+      write: function(src) {
+        if (current.slices) return Promise.reject(new TypeError("Cannot write to a sliced file handle."));
+        return mutate(src, "write");
+      },
+      append: function(src) {
+        if (current.slices) return Promise.reject(new TypeError("Cannot append to a sliced file handle."));
+        return mutate(src, "append");
+      },
+      delete: function() {
+        if (current.slices) return Promise.reject(new TypeError("Cannot delete a sliced file handle."));
+        return __withTrack({ tool: "delete", input: { path: current.name } }, async () => {
+          await __host("fs_delete", { path: current.name });
+        });
+      },
+    };
+    Object.defineProperty(ref, "__opencodeFileRef", {
+      enumerable: false,
+      value: {
+        name: current.name,
+        slices: current.slices,
+        type: __mime(current.name),
+        async prepare() {
+          const data = await rawRead();
+          const stat = __host("fs_stat", { path: current.name });
+          const size = current.slices && current.slices.length > 0
+            ? __resolveSlices(current.slices, Number(stat && stat.exists ? stat.size : data.byteLength)).length
+            : (stat && stat.exists ? Number(stat.size) : data.byteLength);
+          return { bytes: data, type: __mime(current.name), size };
+        },
+        async statRaw() {
+          const stat = __host("fs_stat", { path: current.name });
+          if (!stat || !stat.exists) return null;
+          return { type: stat.type || "file", size: Number(stat.size || 0), mtimeMs: Number(stat.mtimeMs || 0) };
+        },
+        async bytesRaw() { return rawRead(); },
+      },
+    });
+    return ref;
+  };
+  return makeRef(handle);
+}
+function __BunFile(path) {
+  return __fileRef(path);
+}
 const __Bun = {
   file(path) {
-    const rawPath = String(path);
+    const rawPath = __filePath(path);
     const stat = () => __host("fs_stat", { path: rawPath });
     const mark = (file) => {
       Object.defineProperty(file, "__opencodeBunFile", { value: true, enumerable: false });
@@ -1078,7 +1845,8 @@ const __Bun = {
       const sliceEnd = end === undefined ? undefined : Number(end);
       const rangeStat = () => {
         const s = stat();
-        const len = s.size;
+        if (!s || !s.exists) throw __nodeError("ENOENT", "open", rawPath);
+        const len = Number(s.size || 0);
         let a = sliceStart < 0 ? len + sliceStart : sliceStart;
         let b = sliceEnd === undefined ? len : (sliceEnd < 0 ? len + sliceEnd : sliceEnd);
         a = Math.max(0, Math.min(len, a));
@@ -1086,15 +1854,37 @@ const __Bun = {
         return { offset: a, length: b - a };
       };
       const readSlice = () => {
-        if (start === undefined && end === undefined) return __base64Decode(__host("fs_read_b64", { path: rawPath }));
+        const s = stat();
+        if (!s || !s.exists) throw __nodeError("ENOENT", "open", rawPath);
+        if (s.type === "directory") throw __nodeError("EISDIR", "open", rawPath);
+        if (start === undefined && end === undefined) {
+          if (Number(s.size || 0) > __FILE_MAX_READ) throw __readTooLarge(rawPath, Number(s.size));
+          const bytes = __base64Decode(__host("fs_read_b64", { path: rawPath, offset: 0, length: __FILE_MAX_READ + 1 }));
+          if (bytes.byteLength > __FILE_MAX_READ) throw __readTooLarge(rawPath);
+          return bytes;
+        }
         const r = rangeStat();
+        if (r.length > __FILE_MAX_READ) throw __readTooLarge(rawPath, r.length);
         return __base64Decode(__host("fs_read_b64", { path: rawPath, offset: r.offset, length: r.length }));
       };
       const file = {
         name: rawPath,
-        get size() { return start === undefined && end === undefined ? stat().size : rangeStat().length; },
-        get type() { return typeOverride || stat().mime || "application/octet-stream"; },
-        exists: async () => stat().exists,
+        get size() { const s = stat(); return start === undefined && end === undefined ? Number(s.size || 0) : rangeStat().length; },
+        get type() { return typeOverride || (stat().mime || __mime(rawPath)); },
+        get lastModified() { return Number(stat().mtimeMs || 0); },
+        exists: async () => { const s = stat(); return !!(s && s.exists && s.type === "file"); },
+        stat: async () => {
+          const s = stat();
+          if (!s || !s.exists) throw __nodeError("ENOENT", "open", rawPath);
+          return {
+            size: Number(s.size || 0),
+            mtimeMs: Number(s.mtimeMs || 0),
+            mtime: new Date(Number(s.mtimeMs || 0)),
+            isFile: () => s.type === "file",
+            isDirectory: () => s.type === "directory",
+            isSymbolicLink: () => s.type === "symlink",
+          };
+        },
         text: async () => new TextDecoder().decode(readSlice()),
         json: async () => JSON.parse(new TextDecoder().decode(readSlice())),
         bytes: async () => readSlice(),
@@ -1108,8 +1898,8 @@ const __Bun = {
           const nextEnd = typeof b === "number" ? sliceStart + (b < 0 ? Math.max(stat().size + b, 0) : b) : sliceEnd;
           return mark(make(nextStart, nextEnd, nextType));
         },
-        delete: async () => { __host("fs_delete", { path: rawPath }); return true; },
-        unlink: async () => { __host("fs_delete", { path: rawPath }); return true; },
+        delete: async () => { await __host("fs_delete", { path: rawPath }); return true; },
+        unlink: async () => { await __host("fs_delete", { path: rawPath }); return true; },
         write: async (data) => __Bun.write(file, data),
       };
       return mark(file);
@@ -1121,6 +1911,14 @@ const __Bun = {
     if (Object.prototype.hasOwnProperty.call(options, "mode"))
       throw new Error('Bun.write does not support the "mode" option in Code Mode. Supported options: createPath.');
     const createPath = options.createPath !== false;
+    const target = typeof dest === "string" || dest instanceof URL
+      ? __filePath(dest)
+      : (dest && dest.name ? dest.name : String(dest));
+    if (__isFileRef(data)) {
+      const from = data.__opencodeFileRef;
+      const payload = { from: from.name, slices: from.slices || null, to: target, append: false, createPath };
+      return __host("fs_copy", payload);
+    }
     let payload;
     if (typeof data === "string") payload = { encoding: "text", value: data };
     else if (data instanceof Uint8Array) payload = { encoding: "base64", value: __base64Encode(data) };
@@ -1129,7 +1927,6 @@ const __Bun = {
       const buf = await data.arrayBuffer();
       payload = { encoding: "base64", value: __base64Encode(new Uint8Array(buf)) };
     } else payload = { encoding: "text", value: String(data) };
-    const target = typeof dest === "string" ? dest : (dest && dest.name ? dest.name : String(dest));
     return __host("fs_write", { path: target, data: payload, createPath });
   },
   Glob: class BunGlob {
@@ -1157,7 +1954,10 @@ const __Bun = {
   },
 };
 __Bun.writeSync = null;
-if (__config.full) globalThis.Bun = __Bun;
+if (__config.full) {
+  globalThis.Bun = __Bun;
+  globalThis.file = function file(path) { return __fileRef(path); };
+}
 globalThis.require = function(name) {
   if (name === "path" || name === "node:path" || name === "path/posix") return __posix;
   if (name === "path/win32") return __win32;
@@ -1239,7 +2039,7 @@ if (__config.agents) {
         if (__agentRun.stopped === undefined) __agentRun.stopped = message;
         throw new Error(message);
       }
-      if (attempt < (retries || 0)) {
+      if (attempt < (retries || 0) && !(r && r.retryable === false)) {
         attempt++;
         continue;
       }
@@ -1365,6 +2165,10 @@ function __replEncode(value, seen, depth) {
   if (value instanceof Date) return { kind: "date", value: value.toISOString() };
   if (value instanceof RegExp) return { kind: "regexp", source: value.source, flags: value.flags };
   if (typeof value.then === "function") return undefined;
+  if (__isFileRef(value)) {
+    const handle = value.__opencodeFileRef;
+    return handle.slices ? { kind: "file", path: handle.name, slices: handle.slices } : { kind: "file", path: handle.name };
+  }
   if (seen.has(value) || depth > 24) return undefined;
   seen.add(value);
   try {
@@ -1440,6 +2244,11 @@ function __replDecode(encoded) {
       return new Set((encoded.values || []).map(__replDecode));
     case "function":
       return new Function("return (" + encoded.source + ")")();
+    case "file": {
+      let ref = __fileRef(encoded.path);
+      for (const slice of encoded.slices || []) ref = ref.slice(slice.start, slice.end);
+      return ref;
+    }
   }
   return undefined;
 }
@@ -1497,9 +2306,9 @@ fn preprocess_imports(code: &str, full: bool) -> String {
                     let binding = if module == "bun" {
                         if full { "Bun" } else { "null" }
                     } else if module == "path/win32" {
-                        "path.win32"
+                        "__win32"
                     } else {
-                        "path"
+                        "__posix"
                     };
                     if clause.starts_with('{') {
                         let rest = clause.trim_start_matches('{').trim_end_matches('}');
@@ -2618,6 +3427,10 @@ fn repl_thread_main(rx: std_mpsc::Receiver<ReplRequest>) {
                      if (globalThis.__opencode_reset_agents) globalThis.__opencode_reset_agents();",
                 );
             }
+            if let Some(execution_id) = config.get("executionID").and_then(Value::as_str) {
+                let literal = serde_json::to_string(execution_id).unwrap_or_else(|_| "\"\"".to_string());
+                let _ = ctx.eval::<(), _>(format!("globalThis.__executionID = {literal};").as_str());
+            }
             match config.get("inputs") {
                 Some(value) if !value.is_null() => {
                     let literal = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
@@ -2726,7 +3539,21 @@ fn call_line(row: &Value, limit: usize) -> String {
     format!("{tool}({short})")
 }
 
-fn format_result(result: &JsProgramResult, records: &[NestedRecord]) -> (String, bool) {
+const MISSING_INPUTS_HINT: &str = "No // @input: block was defined in this call; input blocks do not carry over between calls. Define it at the top of `code`:\n// @input: name <<'END'\n...\nEND";
+
+fn missing_inputs_error(message: &str) -> bool {
+    let first = message.split('\n').next().unwrap_or("");
+    let lower = first.to_ascii_lowercase();
+    if lower == "referenceerror: unknown identifier 'inputs'." {
+        return true;
+    }
+    (lower.starts_with("referenceerror:") || lower.starts_with("error:"))
+        && (lower.contains("inputs is not defined")
+            || lower.contains("inputs' is not defined")
+            || lower.contains("unknown identifier 'inputs'"))
+}
+
+fn format_result(result: &JsProgramResult, records: &[NestedRecord], has_inputs: bool) -> (String, bool) {
     let calls: Vec<Value> = records.iter().map(|r| r.to_output_value()).collect();
     let (output, error) = if result.kind == "error" {
         let base = result.error.clone().unwrap_or_else(|| "Error".to_string());
@@ -2734,7 +3561,10 @@ fn format_result(result: &JsProgramResult, records: &[NestedRecord]) -> (String,
             .iter()
             .filter(|call| call.get("status").and_then(Value::as_str) == Some("error"))
             .collect();
-        let mut lines = vec![base];
+        let mut lines = vec![base.clone()];
+        if !has_inputs && missing_inputs_error(&base) {
+            lines.push(MISSING_INPUTS_HINT.to_string());
+        }
         if failed.len() == 1 && calls.len() >= 2 {
             lines.push(String::new());
             lines.push(format!("Failed call: {}", call_line(failed[0], 300)));
@@ -2745,7 +3575,7 @@ fn format_result(result: &JsProgramResult, records: &[NestedRecord]) -> (String,
             .collect();
         if !ran.is_empty() {
             lines.push(String::new());
-            lines.push("Tool calls that already ran; a failed script doesn't undo them:".to_string());
+            lines.push("The following tool calls already ran before the script failed:".to_string());
             if ran.len() > 10 {
                 lines.push(format!("- … {} earlier calls", ran.len() - 10));
             }
@@ -2882,17 +3712,25 @@ fn validate_program_syntax(code: &str) -> Result<(), String> {
 }
 
 fn waited_label(timeout_ms: Option<u64>) -> String {
-    match timeout_ms {
-        None => "2 minutes".to_string(),
-        Some(ms) if ms % 60_000 == 0 => {
-            let minutes = ms / 60_000;
-            format!("{minutes} minute{}", if minutes == 1 { "" } else { "s" })
-        }
-        Some(ms) => {
-            let seconds = ms as f64 / 1000.0;
-            format!("{seconds} seconds")
-        }
-    }
+    format_timeout(timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS))
+}
+
+fn codemode_has_pending_permission(session_id: &str, call_id: &str) -> bool {
+    let guard = crate::routes_misc::lock_permission_requests();
+    guard.iter().any(|request| {
+        request.get("sessionID").and_then(Value::as_str) == Some(session_id)
+            && request.pointer("/source/id").and_then(Value::as_str) == Some(call_id)
+    })
+}
+
+fn codemode_job_backgrounded(store: &crate::job::JobStore, session_id: &str, job_id: &str) -> bool {
+    let filter = crate::job::JobFilter {
+        session_id: Some(session_id.to_string()),
+        kind: Some(crate::job::JobKind::CodeMode),
+        status: Some(crate::job::JobStatus::Running),
+        descendants: false,
+    };
+    store.list(&filter, &|_| None).iter().any(|info| info.id == job_id)
 }
 
 fn background_receipt(job_id: &str, text: String) -> ExecuteOutcome {
@@ -2917,6 +3755,7 @@ async fn run_codemode_program(
     full: bool,
     program: String,
     config: Value,
+    has_inputs: bool,
     collision: Option<(usize, usize)>,
 ) -> ExecuteOutcome {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HostRequest>();
@@ -2925,6 +3764,8 @@ async fn run_codemode_program(
     let agents_flag = config.get("agents").and_then(Value::as_bool).unwrap_or(false);
     let mode_key = format!("full:{}", if agents_flag { "agents" } else { "plain" });
     let repl_key = format!("{session_id}\u{0}{mode_key}");
+    let execution_id = config.get("executionID").and_then(Value::as_str).unwrap_or("").to_string();
+    let _fetch_cleanup = PendingFetchGuard(execution_id.clone());
     let initial_snapshot = if repl_enabled {
         prepare_repl_state(&engine, &session_id, &mode_key)
     } else {
@@ -2999,7 +3840,7 @@ async fn run_codemode_program(
     if repl_enabled && let Some(snapshot) = js_result.snapshot.clone() {
         record_repl_snapshot(&engine, &session_id, &message_id, &mode_key, snapshot, &js_result.kind);
     }
-    let (output_text, error) = format_result(&js_result, &records);
+    let (output_text, error) = format_result(&js_result, &records, has_inputs);
     let output_tool_calls: Vec<Value> = records.iter().map(NestedRecord::to_output_value).collect();
     let tool_calls_metadata: Vec<Value> = records.iter().map(NestedRecord::to_metadata_value).collect();
     let mut value = json!({
@@ -3227,6 +4068,7 @@ pub(crate) async fn execute(
         "full": full,
         "agents": agents_flag,
         "inputs": parsed.inputs,
+        "executionID": crate::types::gen_id("cme"),
     });
     if !full {
         return Ok(run_codemode_program(
@@ -3239,6 +4081,7 @@ pub(crate) async fn execute(
             full,
             program,
             config,
+            parsed.inputs.is_some(),
             parsed.collision,
         )
         .await);
@@ -3257,6 +4100,7 @@ pub(crate) async fn execute(
     let task_directory = directory.clone();
     let task_program = program;
     let task_config = config;
+    let task_has_inputs = parsed.inputs.is_some();
     let task_collision = parsed.collision;
     let task = tokio::spawn(async move {
         let result = run_codemode_program(
@@ -3269,6 +4113,7 @@ pub(crate) async fn execute(
             true,
             task_program,
             task_config,
+            task_has_inputs,
             task_collision,
         )
         .await;
@@ -3311,6 +4156,13 @@ pub(crate) async fn execute(
         });
     }
     let hint = " You'll be notified when it finishes. Don't poll, sleep, or run it again.";
+    let waiting = || {
+        if codemode_has_pending_permission(session_id, call_id) {
+            " It is waiting for user approval on a pending permission prompt; don't cancel it or work around it."
+        } else {
+            ""
+        }
+    };
     if background {
         tokio::spawn(deliver_codemode_job(
             engine.clone(),
@@ -3320,14 +4172,15 @@ pub(crate) async fn execute(
             outcome,
             done_rx,
         ));
-        let text = format!("Script {job_id} started in the background.{hint}");
+        let text = format!("Script {job_id} started in the background.{hint}{}", waiting());
         return Ok(background_receipt(&job_id, text));
     }
-    let wait_ms = timeout_ms.unwrap_or(2 * 60 * 1000);
+    let wait_ms = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS);
     let mut wait_rx = done_rx.clone();
-    let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+    let mut wait_deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
     let mut completed = false;
     let mut cancelled_wait = false;
+    let mut moved_background = false;
     loop {
         if *wait_rx.borrow() {
             completed = true;
@@ -3337,8 +4190,18 @@ pub(crate) async fn execute(
             cancelled_wait = true;
             break;
         }
+        if let Some(store) = &jobs
+            && codemode_job_backgrounded(store, session_id, &job_id)
+        {
+            moved_background = true;
+            break;
+        }
         let now = tokio::time::Instant::now();
         if now >= wait_deadline {
+            if codemode_has_pending_permission(session_id, call_id) {
+                wait_deadline = now + Duration::from_millis(wait_ms);
+                continue;
+            }
             break;
         }
         let sleep_for = (wait_deadline - now).min(Duration::from_millis(25));
@@ -3402,11 +4265,652 @@ pub(crate) async fn execute(
             outcome,
             done_rx,
         ));
-        let text = format!(
-            "Script {job_id} is still running after {} and moved to the background.{hint}",
-            waited_label(timeout_ms)
-        );
+        let status = if moved_background {
+            format!("Script {job_id} was moved to the background.")
+        } else {
+            format!(
+                "Script {job_id} is still running after {} and moved to the background.",
+                waited_label(Some(wait_ms))
+            )
+        };
+        let text = format!("{status}{hint}{}", waiting());
         Ok(background_receipt(&job_id, text))
+    }
+}
+
+fn codemode_is_opencode_url(url: &str) -> bool {
+    let cleaned: String = url.chars().filter(|ch| !matches!(ch, '\t' | '\n' | '\r')).collect();
+    cleaned.trim().to_ascii_lowercase().starts_with("opencode:")
+}
+
+fn codemode_decode_body_bytes(body: Option<&Value>) -> Option<Vec<u8>> {
+    match body {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.as_bytes().to_vec()),
+        Some(Value::Object(map)) => {
+            let encoding = map.get("encoding").and_then(Value::as_str).unwrap_or("text");
+            let value = map.get("value").and_then(Value::as_str).unwrap_or("");
+            if encoding == "base64" {
+                Some(crate::session::base64_decode(value).unwrap_or_default())
+            } else {
+                Some(value.as_bytes().to_vec())
+            }
+        }
+        Some(other) => Some(other.to_string().into_bytes()),
+    }
+}
+
+fn codemode_percent_decode_loose(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| value.to_string())
+}
+
+fn codemode_body_preview(body: Option<&Value>) -> Option<String> {
+    match body {
+        Some(Value::String(text)) if !text.is_empty() => {
+            let mut chars = text.chars();
+            let head: String = chars.by_ref().take(500).collect();
+            Some(if chars.next().is_some() { format!("{head}…") } else { head })
+        }
+        Some(Value::Object(map)) => {
+            let encoding = map.get("encoding").and_then(Value::as_str).unwrap_or("text");
+            let value = map.get("value").and_then(Value::as_str).unwrap_or("");
+            if encoding == "base64" {
+                let len = crate::session::base64_decode(value).map(|b| b.len()).unwrap_or(0);
+                if len == 0 { None } else { Some(format!("<{len} bytes>")) }
+            } else if value.is_empty() {
+                None
+            } else {
+                let mut chars = value.chars();
+                let head: String = chars.by_ref().take(500).collect();
+                Some(if chars.next().is_some() { format!("{head}…") } else { head })
+            }
+        }
+        _ => None,
+    }
+}
+
+fn codemode_error_json(message: impl Into<String>, error_name: Option<&str>) -> Value {
+    let mut map = Map::new();
+    map.insert("ok".into(), Value::Bool(false));
+    map.insert("error".into(), Value::String(message.into()));
+    if let Some(name) = error_name {
+        map.insert("errorName".into(), Value::String(name.into()));
+    }
+    Value::Object(map)
+}
+
+fn codemode_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("txt") | Some("log") | Some("ini") => "text/plain;charset=utf-8",
+        Some("js") | Some("mjs") | Some("cjs") | Some("jsx") | Some("ts") | Some("mts") | Some("cts") | Some("tsx") => {
+            "text/javascript;charset=utf-8"
+        }
+        Some("json") | Some("map") => "application/json;charset=utf-8",
+        Some("html") | Some("htm") => "text/html;charset=utf-8",
+        Some("css") => "text/css;charset=utf-8",
+        Some("md") => "text/markdown",
+        Some("csv") => "text/csv",
+        Some("yaml") | Some("yml") => "text/yaml",
+        Some("toml") => "application/toml",
+        Some("xml") => "application/xml",
+        Some("pdf") => "application/pdf",
+        Some("zip") => "application/zip",
+        Some("gz") => "application/gzip",
+        Some("tar") => "application/x-tar",
+        Some("wasm") => "application/wasm",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("ico") => "image/x-icon",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/x-wav",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        _ => "application/octet-stream",
+    }
+}
+
+fn codemode_node_error_json(code: &str, syscall: &str, path: &str) -> Value {
+    let message = match code {
+        "ENOENT" => "no such file or directory",
+        "EISDIR" => "illegal operation on a directory",
+        "ENOTDIR" => "not a directory",
+        _ => "i/o error",
+    };
+    let errno = match code {
+        "ENOENT" => -2,
+        "EISDIR" => -21,
+        "ENOTDIR" => -20,
+        _ => -5,
+    };
+    json!({
+        "ok": false,
+        "error": format!("{code}: {message}, {syscall} '{path}'"),
+        "code": code,
+        "errno": errno,
+        "syscall": syscall,
+        "path": path,
+    })
+}
+
+fn codemode_io_error_json(error: &std::io::Error, path: &str) -> Value {
+    let code = match error.kind() {
+        std::io::ErrorKind::NotFound => "ENOENT",
+        std::io::ErrorKind::IsADirectory => "EISDIR",
+        std::io::ErrorKind::NotADirectory => "ENOTDIR",
+        _ => "EIO",
+    };
+    if code == "EIO" {
+        json!({"ok": false, "error": error.to_string()})
+    } else {
+        codemode_node_error_json(code, "open", path)
+    }
+}
+
+fn codemode_read_too_large_json(name: &str, size: Option<u64>) -> Value {
+    let what = match size {
+        Some(size) => format!("{size} bytes from \"{name}\""),
+        None => format!("more than 50 MiB from \"{name}\""),
+    };
+    json!({
+        "ok": false,
+        "error": format!("Cannot read {what} into memory (limit is 50 MiB). Use file(path).slice(startByte, endByte) to read a smaller range, or stream it with file(dest).write(file(src))."),
+        "errorName": "RangeError",
+    })
+}
+
+fn codemode_resolve_copy_slices(slices: Option<&Value>, size: u64) -> Result<(u64, u64), String> {
+    let mut offset = 0i128;
+    let mut length = size as i128;
+    let clamp = |value: Option<i128>, fallback: i128, size: i128| -> i128 {
+        match value {
+            None => fallback,
+            Some(value) if value < 0 => (size + value).max(0),
+            Some(value) => value.min(size),
+        }
+    };
+    if let Some(items) = slices.and_then(Value::as_array) {
+        for item in items {
+            let read_bound = |key: &str| -> Option<i128> {
+                item.get(key).and_then(Value::as_f64).map(|value| {
+                    if value.is_nan() || value == f64::NEG_INFINITY {
+                        0
+                    } else if value == f64::INFINITY {
+                        if key == "end" { i128::MAX } else { 9_007_199_254_740_991 }
+                    } else {
+                        value.trunc() as i128
+                    }
+                })
+            };
+            let start = clamp(read_bound("start"), 0, length);
+            let end = clamp(read_bound("end"), length, length);
+            offset += start;
+            length = (end - start).max(0);
+        }
+    }
+    Ok((offset.max(0) as u64, length.max(0) as u64))
+}
+
+fn codemode_agent_error_response(error: crate::codemode_agents::AgentCallError) -> Value {
+    let retryable = crate::codemode_agents::is_retryable_message(&error.message);
+    let mut value = json!({"ok": false, "error": error.message, "limit": error.limit});
+    if !retryable {
+        value["retryable"] = Value::Bool(false);
+    }
+    value
+}
+
+async fn handle_http_fetch(
+    engine: &std::sync::Arc<Engine>,
+    session_id: &str,
+    agent: &str,
+    message_id: &str,
+    call_id: &str,
+    payload: Value,
+) -> Value {
+    let url = payload.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+    let method = payload.get("method").and_then(Value::as_str).unwrap_or("GET").to_uppercase();
+    if codemode_is_opencode_url(&url) {
+        let canonical = match crate::routes_misc::codemode_canonical_url(&url) {
+            Ok(canonical) => canonical,
+            Err(error) => return codemode_error_json(error, Some("TypeError")),
+        };
+        if crate::routes_misc::codemode_query_has(&canonical.query, "auth_token") {
+            return codemode_error_json("opencode:// URLs cannot include the auth_token query parameter.", Some("TypeError"));
+        }
+        if !crate::routes_misc::codemode_api_method_allowed(&method) {
+            return codemode_error_json(
+                format!("Unsupported HTTP method \"{method}\" for opencode:// URLs."),
+                Some("TypeError"),
+            );
+        }
+        let Some(pattern) = crate::routes_misc::codemode_matched_pattern(&method, &canonical.pathname) else {
+            return codemode_error_json(crate::routes_misc::codemode_disallowed(&method, &canonical.pathname), None);
+        };
+        let available = engine
+            .self_arc()
+            .map(|arc| crate::app_state_for_engine(&arc).is_some())
+            .unwrap_or(false);
+        if !available {
+            return codemode_error_json("opencode:// URLs are unavailable in this environment.", None);
+        }
+        let headers_value = payload.get("headers").cloned().unwrap_or_else(|| json!({}));
+        let header_directory = headers_value
+            .as_object()
+            .and_then(|headers| {
+                headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("x-opencode-directory"))
+                    .and_then(|(_, value)| value.as_str())
+            })
+            .map(str::to_string);
+        let query_directories: Vec<String> = crate::routes_misc::codemode_query_values(&canonical.query, "location[directory]")
+            .into_iter()
+            .filter(|value| !value.is_empty())
+            .collect();
+        let decoded_header_directory = header_directory
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(codemode_percent_decode_loose);
+        let body_bytes = codemode_decode_body_bytes(payload.get("body"));
+        let json_body: Option<Value> = body_bytes.as_ref().and_then(|bytes| {
+            let text = String::from_utf8_lossy(bytes);
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            serde_json::from_str::<Value>(text).ok().filter(Value::is_object)
+        });
+        let session_write = (method == "POST" && canonical.pathname == "/api/session")
+            || (method == "PATCH" && {
+                let mut parts = canonical.pathname.split('/');
+                matches!(parts.next(), Some(""))
+                    && matches!(parts.next(), Some("api"))
+                    && matches!(parts.next(), Some("session"))
+                    && parts.next().is_some_and(|id| !id.is_empty() && !id.contains('/'))
+                    && parts.next().is_none()
+            });
+        if session_write
+            && json_body
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(|object| object.contains_key("permissions"))
+        {
+            return codemode_error_json("opencode:// cannot set session permissions.", None);
+        }
+        let worktree_write = (method == "POST" || method == "DELETE") && canonical.pathname == "/api/worktree";
+        let project_update = method == "PATCH" && {
+            let mut parts = canonical.pathname.split('/');
+            matches!(parts.next(), Some(""))
+                && matches!(parts.next(), Some("api"))
+                && matches!(parts.next(), Some("project"))
+                && parts.next().is_some_and(|id| !id.is_empty() && !id.contains('/'))
+                && parts.next().is_none()
+        };
+        let body_directory: Option<String> = json_body.as_ref().and_then(|body| {
+            if method == "POST" && canonical.pathname == "/api/session" {
+                body.pointer("/location/directory").and_then(Value::as_str).map(str::to_string)
+            } else if worktree_write {
+                body.get("directory").and_then(Value::as_str).map(str::to_string)
+            } else if project_update {
+                body.get("canonical").and_then(Value::as_str).map(str::to_string)
+            } else {
+                None
+            }
+        });
+        let mut directories: Vec<String> = Vec::new();
+        for value in query_directories
+            .iter()
+            .cloned()
+            .chain(decoded_header_directory.iter().cloned())
+            .chain(body_directory.iter().filter(|value| !value.is_empty()).cloned())
+        {
+            if !directories.contains(&value) {
+                directories.push(value);
+            }
+        }
+        if let Some(relative) = directories.iter().find(|value| !Path::new(value.as_str()).is_absolute()) {
+            return codemode_error_json(
+                format!("opencode:// directory must be an absolute path: \"{relative}\"."),
+                Some("TypeError"),
+            );
+        }
+        let session_directory = normalize_path(Path::new(&engine.session_directory(session_id)));
+        let project_id = engine
+            .find_info_public(session_id)
+            .and_then(|info| info.get("projectID").and_then(Value::as_str).map(str::to_string));
+        let worktree_directories: Vec<std::path::PathBuf> = project_id
+            .and_then(|pid| crate::routes_misc::lock_worktree_inventory().get(&pid).cloned())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| entry.get("directory").and_then(Value::as_str))
+                    .map(|directory| normalize_path(Path::new(directory)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let unauthorized: Vec<String> = directories
+            .iter()
+            .filter(|directory| {
+                let absolute = normalize_path(Path::new(directory.as_str()));
+                !absolute.starts_with(&session_directory) && !worktree_directories.iter().any(|worktree| absolute.starts_with(worktree))
+            })
+            .map(|directory| {
+                let absolute = normalize_path(Path::new(directory.as_str()));
+                format!("{}/*", absolute.display())
+            })
+            .collect();
+        if !unauthorized.is_empty()
+            && let Err(error) = engine
+                .codemode_permission_assert(
+                    session_id,
+                    agent,
+                    message_id,
+                    call_id,
+                    "external_directory",
+                    unauthorized.clone(),
+                    unauthorized,
+                    json!({}),
+                )
+                .await
+        {
+            return codemode_error_json(error, None);
+        }
+        let first_query_directory = crate::routes_misc::codemode_query_values(&canonical.query, "location[directory]")
+            .into_iter()
+            .next()
+            .filter(|value| !value.is_empty());
+        let directory = first_query_directory.or(decoded_header_directory);
+        let preview = codemode_body_preview(payload.get("body"));
+        let mut display_input = Map::new();
+        display_input.insert("method".into(), Value::String(method.clone()));
+        display_input.insert("url".into(), Value::String(format!("opencode://{}", canonical.full())));
+        if let Some(directory) = directory.filter(|value| !value.is_empty()) {
+            display_input.insert("directory".into(), Value::String(directory));
+        }
+        if let Some(preview) = preview.filter(|value| !value.is_empty()) {
+            display_input.insert("body".into(), Value::String(preview));
+        }
+        let display = json!({ "input": Value::Object(display_input) });
+        let resource = format!("{method} {}", canonical.pathname);
+        if let Err(error) = engine
+            .codemode_permission_assert(
+                session_id,
+                agent,
+                message_id,
+                call_id,
+                "opencode_api",
+                vec![resource],
+                vec![pattern],
+                display,
+            )
+            .await
+        {
+            return codemode_error_json(error, None);
+        }
+        return match crate::routes_misc::codemode_host_fetch(
+            engine,
+            &url,
+            &method,
+            headers_value,
+            payload.get("body").cloned(),
+            Some(session_id),
+        )
+        .await
+        {
+            Ok(response) => json!({"ok": true, "value": response}),
+            Err(error) => codemode_error_json(error, None),
+        };
+    }
+    if url.to_ascii_lowercase().starts_with("file:") {
+        return codemode_error_json("fetch cannot be used for filesystem access.", None);
+    }
+    let parsed = match reqwest::Url::parse(&url) {
+        Ok(parsed) => parsed,
+        Err(_) => return codemode_error_json(format!("Invalid URL: {url}"), Some("TypeError")),
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return codemode_error_json("fetch cannot be used with credentials in the URL.", Some("TypeError"));
+    }
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return codemode_error_json(format!("fetch cannot use {} URLs.", parsed.scheme()), Some("TypeError"));
+    }
+    let original_url = url.clone();
+    let display = json!({"method": method, "url": url});
+    if let Err(error) = engine
+        .codemode_permission_assert(
+            session_id,
+            agent,
+            message_id,
+            call_id,
+            "webfetch",
+            vec![url.clone()],
+            crate::tools::permission_site(&url),
+            display,
+        )
+        .await
+    {
+        return codemode_error_json(error, None);
+    }
+    let has_signal = payload.get("hasSignal").and_then(Value::as_bool).unwrap_or(false);
+    let mut builder = crate::client_builder().redirect(reqwest::redirect::Policy::none());
+    if !has_signal {
+        builder = builder.timeout(Duration::from_secs(30));
+    }
+    let client = builder.build().unwrap_or_default();
+    let redirect_mode = payload.get("redirect").and_then(Value::as_str).unwrap_or("follow").to_string();
+    let mut current_method = method.clone();
+    let mut current_headers: Vec<(String, String)> = payload
+        .get("headers")
+        .and_then(Value::as_object)
+        .map(|headers| {
+            headers
+                .iter()
+                .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut current_body: Option<Vec<u8>> = codemode_decode_body_bytes(payload.get("body"));
+    let mut current_url = parsed;
+    let mut redirects = 0usize;
+    loop {
+        let req_method = reqwest::Method::from_bytes(current_method.as_bytes()).unwrap_or(reqwest::Method::GET);
+        let mut request = client.request(req_method, current_url.clone());
+        for (key, value) in &current_headers {
+            if let (Ok(name), Ok(header_value)) = (
+                reqwest::header::HeaderName::from_bytes(key.as_bytes()),
+                reqwest::header::HeaderValue::from_str(value),
+            ) {
+                request = request.header(name, header_value);
+            }
+        }
+        if let Some(bytes) = &current_body {
+            request = request.body(bytes.clone());
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => return codemode_error_json(error.to_string(), None),
+        };
+        let status = response.status();
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let redirect_status = matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308);
+        if redirect_status && location.is_some() && redirect_mode != "manual" {
+            if redirect_mode == "error" {
+                return codemode_error_json(
+                    format!("fetch got a redirect from {} with redirect: \"error\".", current_url.as_str()),
+                    Some("TypeError"),
+                );
+            }
+            if redirects >= 20 {
+                return codemode_error_json("Too many redirects (more than 20)", None);
+            }
+            let next = match current_url.join(location.as_deref().unwrap_or("")) {
+                Ok(next) => next,
+                Err(_) => return codemode_error_json("Invalid redirect URL", None),
+            };
+            if !matches!(next.scheme(), "http" | "https") {
+                return codemode_error_json(format!("fetch cannot follow a redirect to {}: URLs.", next.scheme()), None);
+            }
+            if !next.username().is_empty() || next.password().is_some() {
+                return codemode_error_json("fetch cannot follow a redirect with credentials in the URL.", None);
+            }
+            let mut next = next;
+            next.set_fragment(None);
+            let next_display = json!({
+                "method": method,
+                "url": next.as_str(),
+                "redirectedFrom": original_url,
+            });
+            if let Err(error) = engine
+                .codemode_permission_assert(
+                    session_id,
+                    agent,
+                    message_id,
+                    call_id,
+                    "webfetch",
+                    vec![next.as_str().to_string()],
+                    crate::tools::permission_site(next.as_str()),
+                    next_display,
+                )
+                .await
+            {
+                return codemode_error_json(error, None);
+            }
+            let method_upper = current_method.to_ascii_uppercase();
+            let to_get = if status.as_u16() == 303 {
+                method_upper != "HEAD"
+            } else {
+                matches!(status.as_u16(), 301 | 302) && method_upper == "POST"
+            };
+            if to_get {
+                current_method = "GET".to_string();
+                current_body = None;
+                current_headers.retain(|(key, _)| {
+                    !matches!(
+                        key.to_ascii_lowercase().as_str(),
+                        "content-type" | "content-length" | "content-encoding" | "content-language" | "content-location"
+                    )
+                });
+            }
+            let same_origin = current_url.scheme() == next.scheme()
+                && current_url.host_str() == next.host_str()
+                && current_url.port_or_known_default() == next.port_or_known_default();
+            if !same_origin {
+                current_headers.retain(|(key, _)| {
+                    !matches!(
+                        key.to_ascii_lowercase().as_str(),
+                        "authorization" | "cookie" | "proxy-authorization"
+                    )
+                });
+            }
+            current_url = next;
+            redirects += 1;
+            continue;
+        }
+        let status_u = status.as_u16();
+        let status_text = status.canonical_reason().unwrap_or("").to_string();
+        let headers: Map<String, Value> = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|value| (name.as_str().to_string(), Value::String(value.to_string())))
+            })
+            .collect();
+        const MAX_CODEMODE_FETCH_BYTES: usize = 16 * 1024 * 1024;
+        let bytes = match crate::upload::read_response_bounded(response, MAX_CODEMODE_FETCH_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(error) => return codemode_error_json(error, None),
+        };
+        let body_text = crate::simd::lossy_utf8_owned(&bytes);
+        let body_b64 = crate::pty_ws::base64_encode(&bytes);
+        return json!({
+            "ok": true,
+            "value": {
+                "status": status_u,
+                "statusText": status_text,
+                "headers": headers,
+                "bodyText": body_text,
+                "bodyBase64": body_b64,
+                "url": current_url.as_str(),
+                "redirected": redirects > 0,
+            }
+        });
+    }
+}
+
+struct PendingFetchState {
+    done: bool,
+    result: Option<Value>,
+}
+
+struct PendingFetch {
+    owner: String,
+    state: std::sync::Arc<std::sync::Mutex<PendingFetchState>>,
+    abort: tokio::task::AbortHandle,
+}
+
+static PENDING_FETCHES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, PendingFetch>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static FETCH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct PendingFetchGuard(String);
+
+impl Drop for PendingFetchGuard {
+    fn drop(&mut self) {
+        cleanup_pending_fetches(&self.0);
+    }
+}
+
+fn cleanup_pending_fetches(owner: &str) {
+    let removed: Vec<PendingFetch> = {
+        let mut map = PENDING_FETCHES.lock().unwrap_or_else(|error| error.into_inner());
+        let ids: Vec<String> = map
+            .iter()
+            .filter(|(_, pending)| pending.owner == owner)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+    };
+    for pending in removed {
+        pending.abort.abort();
     }
 }
 
@@ -3443,6 +4947,31 @@ async fn handle_host_request(
         return json!({"ok": false, "error": "Code Mode agents are not enabled."});
     }
     match kind.as_str() {
+        "track_start" => {
+            let tool = payload.get("tool").and_then(Value::as_str).unwrap_or("tool").to_string();
+            let raw_input = payload.get("input").cloned().unwrap_or_else(|| json!({}));
+            let input_display = cap_input(&raw_input, shown_chars);
+            let index = records.len();
+            records.push(NestedRecord {
+                tool,
+                status: "running".to_string(),
+                input: input_display,
+                metadata: None,
+            });
+            json!({"ok": true, "value": index})
+        }
+        "track_end" => {
+            if let Some(index) = payload.get("index").and_then(Value::as_u64).map(|value| value as usize)
+                && let Some(record) = records.get_mut(index)
+            {
+                let status = payload.get("status").and_then(Value::as_str).unwrap_or("error");
+                record.status = match status {
+                    "completed" | "interrupted" | "error" => status.to_string(),
+                    _ => "error".to_string(),
+                };
+            }
+            json!({"ok": true, "value": null})
+        }
         "tool" => {
             let raw_tool = payload.get("tool").and_then(Value::as_str).unwrap_or("").to_string();
             let tool = raw_tool.clone();
@@ -3479,284 +5008,116 @@ async fn handle_host_request(
                 }
             }
         }
-        "fetch" => {
-            let url = payload.get("url").and_then(Value::as_str).unwrap_or("").to_string();
-            let method = payload.get("method").and_then(Value::as_str).unwrap_or("GET").to_uppercase();
-            if url.starts_with("file:") {
-                return json!({"ok": false, "error": "fetch cannot be used for filesystem access."});
-            }
-            if url.starts_with("opencode:") {
-                // Upstream asks shell permission for the equivalent
-                // `opencode api <method> <path>` command before dispatch.
-                let path = url
-                    .strip_prefix("opencode:///")
-                    .map(|rest| format!("/{rest}"))
-                    .filter(|path| path.starts_with("/api/"));
-                let Some(path) = path else {
-                    return json!({
-                        "ok": false,
-                        "error": format!("Invalid opencode URI \"{url}\": use opencode:///api/..., for example \"opencode:///api/session\".")
-                    });
-                };
-                let resource = format!("opencode api {} {}", method.to_ascii_lowercase(), path);
-                let display = json!({"method": method, "url": url});
-                if let Err(error) = engine
-                    .codemode_permission_assert(
-                        session_id,
-                        agent,
-                        message_id,
-                        call_id,
-                        "shell",
-                        vec![resource],
-                        vec!["opencode *".to_string()],
-                        display,
-                    )
-                    .await
-                {
-                    return json!({"ok": false, "error": error});
-                }
-                match crate::routes_misc::codemode_host_fetch(
-                    engine,
-                    &url,
-                    &method,
-                    payload.get("headers").cloned().unwrap_or_else(|| json!({})),
-                    payload.get("body").cloned(),
-                    Some(session_id),
-                )
-                .await
-                {
-                    Ok(response) => return json!({"ok": true, "value": response}),
-                    Err(error) => return json!({"ok": false, "error": error}),
-                }
-            }
-            // Reject URL credentials and non-http(s) schemes.
-            let parsed = match reqwest::Url::parse(&url) {
-                Ok(parsed) => parsed,
-                Err(_) => return json!({"ok": false, "error": format!("Invalid URL: {url}")}),
-            };
-            if !parsed.username().is_empty() || parsed.password().is_some() {
-                return json!({"ok": false, "error": "fetch cannot be used with credentials in the URL."});
-            }
-            if !matches!(parsed.scheme(), "http" | "https") {
-                return json!({"ok": false, "error": format!("fetch cannot use {} URLs.", parsed.scheme())});
-            }
-            let original_url = url.clone();
-            let display = json!({"method": method, "url": url});
-            if let Err(error) = engine
-                .codemode_permission_assert(
-                    session_id,
-                    agent,
-                    message_id,
-                    call_id,
-                    "webfetch",
-                    vec![url.clone()],
-                    crate::tools::permission_site(&url),
-                    display,
-                )
-                .await
-            {
-                return json!({"ok": false, "error": error});
-            }
-            let client = crate::client_builder()
-                .timeout(Duration::from_secs(30))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap_or_default();
-            let redirect_mode = payload.get("redirect").and_then(Value::as_str).unwrap_or("follow").to_string();
-            let mut current_method = method.clone();
-            let mut current_headers: Vec<(String, String)> = payload
-                .get("headers")
-                .and_then(Value::as_object)
-                .map(|headers| {
-                    headers
-                        .iter()
-                        .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut current_body: Option<Vec<u8>> = match payload.get("body").and_then(Value::as_object) {
-                Some(body) => {
-                    let encoding = body.get("encoding").and_then(Value::as_str).unwrap_or("text");
-                    let value = body.get("value").and_then(Value::as_str).unwrap_or("");
-                    if encoding == "base64" {
-                        crate::session::base64_decode(value)
-                    } else {
-                        Some(value.as_bytes().to_vec())
-                    }
-                }
-                None => None,
-            };
-            let mut current_url = parsed;
-            let mut redirects = 0usize;
-            loop {
-                let req_method = reqwest::Method::from_bytes(current_method.as_bytes()).unwrap_or(reqwest::Method::GET);
-                let mut request = client.request(req_method, current_url.clone());
-                for (key, value) in &current_headers {
-                    if let (Ok(name), Ok(header_value)) = (
-                        reqwest::header::HeaderName::from_bytes(key.as_bytes()),
-                        reqwest::header::HeaderValue::from_str(value),
-                    ) {
-                        request = request.header(name, header_value);
-                    }
-                }
-                if let Some(bytes) = &current_body {
-                    request = request.body(bytes.clone());
-                }
-                let response = match request.send().await {
-                    Ok(response) => response,
-                    Err(error) => return json!({"ok": false, "error": error.to_string()}),
-                };
-                let status = response.status();
-                let location = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_string);
-                let redirect_status = matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308);
-                if redirect_status && location.is_some() && redirect_mode != "manual" {
-                    if redirect_mode == "error" {
-                        return json!({
-                            "ok": false,
-                            "error": format!(
-                                "fetch got a redirect from {} with redirect: \"error\".",
-                                current_url.as_str()
-                            )
-                        });
-                    }
-                    if redirects >= 20 {
-                        return json!({"ok": false, "error": "Too many redirects (more than 20)"});
-                    }
-                    let next = match current_url.join(location.as_deref().unwrap_or("")) {
-                        Ok(next) => next,
-                        Err(_) => return json!({"ok": false, "error": "Invalid redirect URL"}),
-                    };
-                    if !matches!(next.scheme(), "http" | "https") {
-                        return json!({
-                            "ok": false,
-                            "error": format!("fetch cannot follow a redirect to {}: URLs.", next.scheme())
-                        });
-                    }
-                    if !next.username().is_empty() || next.password().is_some() {
-                        return json!({
-                            "ok": false,
-                            "error": "fetch cannot follow a redirect with credentials in the URL."
-                        });
-                    }
-                    let mut next = next;
-                    next.set_fragment(None);
-                    let next_display = json!({
-                        "method": method,
-                        "url": next.as_str(),
-                        "redirectedFrom": original_url,
-                    });
-                    if let Err(error) = engine
-                        .codemode_permission_assert(
-                            session_id,
-                            agent,
-                            message_id,
-                            call_id,
-                            "webfetch",
-                            vec![next.as_str().to_string()],
-                            crate::tools::permission_site(next.as_str()),
-                            next_display,
-                        )
-                        .await
-                    {
-                        return json!({"ok": false, "error": error});
-                    }
-                    let method_upper = current_method.to_ascii_uppercase();
-                    let to_get = if status.as_u16() == 303 {
-                        method_upper != "HEAD"
-                    } else {
-                        matches!(status.as_u16(), 301 | 302) && method_upper == "POST"
-                    };
-                    if to_get {
-                        current_method = "GET".to_string();
-                        current_body = None;
-                        current_headers.retain(|(key, _)| {
-                            !matches!(
-                                key.to_ascii_lowercase().as_str(),
-                                "content-type" | "content-length" | "content-encoding" | "content-language" | "content-location"
-                            )
-                        });
-                    }
-                    let same_origin = current_url.scheme() == next.scheme()
-                        && current_url.host_str() == next.host_str()
-                        && current_url.port_or_known_default() == next.port_or_known_default();
-                    if !same_origin {
-                        current_headers.retain(|(key, _)| {
-                            !matches!(
-                                key.to_ascii_lowercase().as_str(),
-                                "authorization" | "cookie" | "proxy-authorization"
-                            )
-                        });
-                    }
-                    current_url = next;
-                    redirects += 1;
-                    continue;
-                }
-                let status_u = status.as_u16();
-                let status_text = status.canonical_reason().unwrap_or("").to_string();
-                let headers: Map<String, Value> = response
-                    .headers()
-                    .iter()
-                    .filter_map(|(name, value)| {
-                        value
-                            .to_str()
-                            .ok()
-                            .map(|value| (name.as_str().to_string(), Value::String(value.to_string())))
-                    })
-                    .collect();
-                const MAX_CODEMODE_FETCH_BYTES: usize = 16 * 1024 * 1024;
-                let bytes = match crate::upload::read_response_bounded(response, MAX_CODEMODE_FETCH_BYTES).await {
-                    Ok(bytes) => bytes,
-                    Err(error) => return json!({"ok": false, "error": error}),
-                };
-                let body_text = crate::simd::lossy_utf8_owned(&bytes);
-                let body_b64 = crate::pty_ws::base64_encode(&bytes);
+        "fetch" => handle_http_fetch(engine, session_id, agent, message_id, call_id, payload).await,
+        "fetch_start" => {
+            let owner = payload.get("executionID").and_then(Value::as_str).unwrap_or("").to_string();
+            let id = format!("cmf_{}", FETCH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+            let state = std::sync::Arc::new(std::sync::Mutex::new(PendingFetchState { done: false, result: None }));
+            let task_state = state.clone();
+            let task_engine = engine.clone();
+            let task_session = session_id.to_string();
+            let task_agent = agent.to_string();
+            let task_message = message_id.to_string();
+            let task_call = call_id.to_string();
+            let handle = tokio::spawn(async move {
+                let result = handle_http_fetch(&task_engine, &task_session, &task_agent, &task_message, &task_call, payload).await;
+                let mut guard = task_state.lock().unwrap_or_else(|error| error.into_inner());
+                guard.done = true;
+                guard.result = Some(result);
+            });
+            PENDING_FETCHES.lock().unwrap_or_else(|error| error.into_inner()).insert(
+                id.clone(),
+                PendingFetch {
+                    owner,
+                    state,
+                    abort: handle.abort_handle(),
+                },
+            );
+            json!({"ok": true, "value": {"id": id}})
+        }
+        "fetch_poll" => {
+            let id = payload.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            let state = PENDING_FETCHES
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&id)
+                .map(|pending| pending.state.clone());
+            let Some(state) = state else {
                 return json!({
                     "ok": true,
                     "value": {
-                        "status": status_u,
-                        "statusText": status_text,
-                        "headers": headers,
-                        "bodyText": body_text,
-                        "bodyBase64": body_b64,
-                        "url": current_url.as_str(),
+                        "done": true,
+                        "ok": false,
+                        "error": "fetch request is no longer available",
                     }
                 });
+            };
+            loop {
+                let finished = {
+                    let mut guard = state.lock().unwrap_or_else(|error| error.into_inner());
+                    if guard.done { guard.result.take() } else { None }
+                };
+                if let Some(result) = finished {
+                    PENDING_FETCHES.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
+                    let mut envelope = Map::new();
+                    envelope.insert("done".into(), Value::Bool(true));
+                    let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                    envelope.insert("ok".into(), Value::Bool(ok));
+                    if ok {
+                        envelope.insert("value".into(), result.get("value").cloned().unwrap_or(Value::Null));
+                    } else {
+                        for key in ["error", "errorName", "name", "code", "errno", "syscall", "path"] {
+                            if let Some(value) = result.get(key) {
+                                envelope.insert(key.into(), value.clone());
+                            }
+                        }
+                        if !envelope.contains_key("error") {
+                            envelope.insert("error".into(), Value::String("fetch failed".into()));
+                        }
+                    }
+                    return json!({"ok": true, "value": Value::Object(envelope)});
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
+        }
+        "fetch_cancel" => {
+            let id = payload.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            let pending = PENDING_FETCHES.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
+            if let Some(pending) = pending {
+                pending.abort.abort();
+            }
+            json!({"ok": true, "value": null})
         }
         "llm" => match engine.codemode_llm_call(session_id, &payload).await {
             Ok(value) => json!({"ok": true, "value": value}),
-            Err(error) => json!({"ok": false, "error": error.message, "limit": error.limit}),
+            Err(error) => codemode_agent_error_response(error),
         },
         "agent_run" => match engine
             .codemode_agent_call(engine, session_id, agent, message_id, call_id, &payload)
             .await
         {
             Ok(value) => json!({"ok": true, "value": value}),
-            Err(error) => json!({"ok": false, "error": error.message, "limit": error.limit}),
+            Err(error) => codemode_agent_error_response(error),
         },
         "worker_start" => match engine.codemode_worker_start(session_id, agent, message_id, call_id, &payload).await {
             Ok(value) => json!({"ok": true, "value": value}),
-            Err(error) => json!({"ok": false, "error": error.message, "limit": error.limit}),
+            Err(error) => codemode_agent_error_response(error),
         },
         "worker_ask" => match engine.codemode_worker_ask(engine, &payload, session_id).await {
             Ok(value) => json!({"ok": true, "value": value}),
-            Err(error) => json!({"ok": false, "error": error.message, "limit": error.limit}),
+            Err(error) => codemode_agent_error_response(error),
         },
         "worker_jobs" => match engine.codemode_worker_jobs(&payload, session_id) {
             Ok(value) => json!({"ok": true, "value": value}),
-            Err(error) => json!({"ok": false, "error": error.message, "limit": error.limit}),
+            Err(error) => codemode_agent_error_response(error),
         },
         "worker_stop" => match engine.codemode_worker_stop(&payload, session_id).await {
             Ok(value) => json!({"ok": true, "value": value}),
-            Err(error) => json!({"ok": false, "error": error.message, "limit": error.limit}),
+            Err(error) => codemode_agent_error_response(error),
         },
         "worker_close" => match engine.codemode_worker_close(&payload, session_id).await {
             Ok(value) => json!({"ok": true, "value": value}),
-            Err(error) => json!({"ok": false, "error": error.message, "limit": error.limit}),
+            Err(error) => codemode_agent_error_response(error),
         },
         "fs_stat" => {
             let raw_path = payload.get("path").and_then(Value::as_str).unwrap_or("");
@@ -3779,27 +5140,59 @@ async fn handle_host_request(
             {
                 return json!({"ok": false, "error": error});
             }
-            match std::fs::metadata(&path) {
+            let mime = codemode_mime(&path);
+            match std::fs::symlink_metadata(&path) {
                 Ok(meta) => {
-                    let mime = match path.extension().and_then(|ext| ext.to_str()) {
-                        Some("json") => "application/json",
-                        Some("txt") | Some("md") => "text/plain;charset=utf-8",
-                        Some("html") => "text/html",
-                        Some("js") => "application/javascript",
-                        Some("css") => "text/css",
-                        Some("png") => "image/png",
-                        Some("jpg") | Some("jpeg") => "image/jpeg",
-                        Some("svg") => "image/svg+xml",
-                        _ => "application/octet-stream",
+                    let own_type = if meta.file_type().is_symlink() {
+                        "symlink"
+                    } else if meta.is_file() {
+                        "file"
+                    } else if meta.is_dir() {
+                        "directory"
+                    } else {
+                        "other"
                     };
-                    json!({"ok": true, "value": {"exists": path.exists(), "size": meta.len(), "mime": mime}})
+                    let (kind, size, modified) = if own_type == "symlink" {
+                        match std::fs::metadata(&path) {
+                            Ok(target) => {
+                                let kind = if target.is_file() {
+                                    "file"
+                                } else if target.is_dir() {
+                                    "directory"
+                                } else {
+                                    "other"
+                                };
+                                (kind, target.len(), target.modified().ok())
+                            }
+                            Err(_) => ("symlink", meta.len(), meta.modified().ok()),
+                        }
+                    } else {
+                        (own_type, meta.len(), meta.modified().ok())
+                    };
+                    let mtime_ms = modified
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|duration| duration.as_millis() as u64)
+                        .unwrap_or(0);
+                    json!({"ok": true, "value": {
+                        "exists": true,
+                        "size": size,
+                        "mime": mime,
+                        "type": kind,
+                        "mtimeMs": mtime_ms,
+                    }})
                 }
-                Err(_) => json!({"ok": true, "value": {"exists": false, "size": 0, "mime": "application/octet-stream"}}),
+                Err(_) => json!({"ok": true, "value": {
+                    "exists": false,
+                    "size": 0,
+                    "mime": "application/octet-stream",
+                    "type": null,
+                    "mtimeMs": 0,
+                }}),
             }
         }
         "fs_read_text" | "fs_read_b64" => {
             use std::io::{Read as _, Seek as _, SeekFrom};
-            const MAX_CODEMODE_READ_BYTES: u64 = 64 * 1024 * 1024;
+            const MAX_CODEMODE_READ_BYTES: u64 = 50 * 1024 * 1024;
             let raw_path = payload.get("path").and_then(Value::as_str).unwrap_or("");
             let (path, resource) = match codemode_confine_path(directory, raw_path) {
                 Ok(value) => value,
@@ -3822,12 +5215,9 @@ async fn handle_host_request(
             }
             let metadata = match std::fs::metadata(&path) {
                 Ok(metadata) if metadata.is_file() => metadata,
-                Ok(_) => {
-                    return json!({
-                        "ok": false,
-                        "error": format!("EIO: not a regular file, open '{raw_path}'"),
-                        "code": "EIO"
-                    });
+                Ok(metadata) => {
+                    let code = if metadata.is_dir() { "EISDIR" } else { "ENOTDIR" };
+                    return codemode_node_error_json(code, "open", raw_path);
                 }
                 Err(error) => {
                     let code = if error.kind() == std::io::ErrorKind::NotFound {
@@ -3835,31 +5225,34 @@ async fn handle_host_request(
                     } else {
                         "EIO"
                     };
-                    return json!({"ok": false, "error": format!("{code}: no such file or directory, open '{raw_path}'"), "code": code});
+                    return codemode_node_error_json(code, "open", raw_path);
                 }
             };
             let total = metadata.len();
             let offset = payload.get("offset").and_then(Value::as_u64).unwrap_or(0);
             let requested = payload.get("length").and_then(Value::as_u64);
+            let whole = requested.is_none() || (offset == 0 && requested == Some(MAX_CODEMODE_READ_BYTES + 1));
+            if whole && total > MAX_CODEMODE_READ_BYTES {
+                return codemode_read_too_large_json(raw_path, Some(total));
+            }
             let offset = offset.min(total);
             let remaining = total - offset;
             let length = requested.unwrap_or(remaining).min(remaining);
-            if length > MAX_CODEMODE_READ_BYTES {
-                return json!({
-                    "ok": false,
-                    "error": format!("read length {length} exceeds the {MAX_CODEMODE_READ_BYTES} byte Code Mode limit"),
-                    "code": "EFBIG"
-                });
+            if !whole && length > MAX_CODEMODE_READ_BYTES {
+                return codemode_read_too_large_json(raw_path, Some(length));
             }
             let read_result = (|| -> std::io::Result<Vec<u8>> {
                 let mut file = std::fs::File::open(&path)?;
                 file.seek(SeekFrom::Start(offset))?;
-                let mut bytes = Vec::with_capacity(length as usize);
+                let mut bytes = Vec::with_capacity(length.min(MAX_CODEMODE_READ_BYTES + 1) as usize);
                 file.take(length).read_to_end(&mut bytes)?;
                 Ok(bytes)
             })();
             match read_result {
                 Ok(bytes) => {
+                    if bytes.len() as u64 > MAX_CODEMODE_READ_BYTES {
+                        return codemode_read_too_large_json(raw_path, None);
+                    }
                     if kind == "fs_read_b64" {
                         json!({"ok": true, "value": crate::pty_ws::base64_encode(&bytes)})
                     } else {
@@ -3869,14 +5262,17 @@ async fn handle_host_request(
                 Err(error) => {
                     let code = if error.kind() == std::io::ErrorKind::NotFound {
                         "ENOENT"
+                    } else if error.kind() == std::io::ErrorKind::IsADirectory {
+                        "EISDIR"
                     } else {
                         "EIO"
                     };
-                    json!({"ok": false, "error": format!("{code}: no such file or directory, open '{raw_path}'"), "code": code})
+                    codemode_node_error_json(code, "open", raw_path)
                 }
             }
         }
         "fs_write" => {
+            use std::io::Write as _;
             let raw_path = payload.get("path").and_then(Value::as_str).unwrap_or("");
             let (path, resource) = match codemode_confine_path(directory, raw_path) {
                 Ok(value) => value,
@@ -3898,13 +5294,11 @@ async fn handle_host_request(
                 return json!({"ok": false, "error": error});
             }
             let create_path = payload.get("createPath").and_then(Value::as_bool).unwrap_or(true);
-            if let Some(parent) = path.parent()
-                && !parent.exists()
-                && create_path
+            let append = payload.get("append").and_then(Value::as_bool).unwrap_or(false);
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && meta.is_dir()
             {
-                if let Err(error) = std::fs::create_dir_all(parent) {
-                    return json!({"ok": false, "error": error.to_string()});
-                }
+                return codemode_node_error_json("EISDIR", "open", raw_path);
             }
             let data = payload.get("data").cloned().unwrap_or_else(|| json!({}));
             let encoding = data.get("encoding").and_then(Value::as_str).unwrap_or("text");
@@ -3916,13 +5310,26 @@ async fn handle_host_request(
             };
             if let Some(parent) = path.parent()
                 && !parent.exists()
-                && !create_path
             {
-                return json!({"ok": false, "error": "ENOENT: no such file or directory", "code": "ENOENT"});
+                if !create_path {
+                    return codemode_node_error_json("ENOENT", "open", raw_path);
+                }
+                if let Err(error) = std::fs::create_dir_all(parent) {
+                    return json!({"ok": false, "error": error.to_string()});
+                }
             }
-            match std::fs::write(&path, &bytes) {
+            let write_result = if append {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .and_then(|mut file| file.write_all(&bytes))
+            } else {
+                std::fs::write(&path, &bytes)
+            };
+            match write_result {
                 Ok(()) => json!({"ok": true, "value": bytes.len()}),
-                Err(error) => json!({"ok": false, "error": error.to_string()}),
+                Err(error) => codemode_io_error_json(&error, raw_path),
             }
         }
         "fs_delete" => {
@@ -3946,9 +5353,136 @@ async fn handle_host_request(
             {
                 return json!({"ok": false, "error": error});
             }
-            match std::fs::remove_file(&path) {
-                Ok(()) => json!({"ok": true, "value": true}),
-                Err(error) => json!({"ok": false, "error": error.to_string()}),
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => codemode_node_error_json("EISDIR", "unlink", raw_path),
+                Ok(_) => match std::fs::remove_file(&path) {
+                    Ok(()) => json!({"ok": true, "value": true}),
+                    Err(error) => codemode_io_error_json(&error, raw_path),
+                },
+                Err(error) => codemode_io_error_json(&error, raw_path),
+            }
+        }
+        "fs_copy" => {
+            use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+            let from_raw = payload.get("from").and_then(Value::as_str).unwrap_or("");
+            let to_raw = payload.get("to").and_then(Value::as_str).unwrap_or("");
+            let (from_path, from_resource) = match codemode_confine_path(directory, from_raw) {
+                Ok(value) => value,
+                Err(error) => return json!({"ok": false, "error": error}),
+            };
+            let (to_path, to_resource) = match codemode_confine_path(directory, to_raw) {
+                Ok(value) => value,
+                Err(error) => return json!({"ok": false, "error": error}),
+            };
+            if let Err(error) = codemode_assert_permission(
+                engine,
+                session_id,
+                agent,
+                message_id,
+                call_id,
+                "read",
+                vec![from_resource.clone()],
+                vec!["*".to_string()],
+                json!({"path": from_resource}),
+            )
+            .await
+            {
+                return json!({"ok": false, "error": error});
+            }
+            if let Err(error) = codemode_assert_permission(
+                engine,
+                session_id,
+                agent,
+                message_id,
+                call_id,
+                "edit",
+                vec![to_resource.clone()],
+                vec![to_resource.clone()],
+                json!({"path": to_resource}),
+            )
+            .await
+            {
+                return json!({"ok": false, "error": error});
+            }
+            let source_meta = match std::fs::metadata(&from_path) {
+                Ok(meta) if meta.is_file() => meta,
+                Ok(meta) => {
+                    let code = if meta.is_dir() { "EISDIR" } else { "ENOTDIR" };
+                    return codemode_node_error_json(code, "open", from_raw);
+                }
+                Err(error) => return codemode_io_error_json(&error, from_raw),
+            };
+            let source_size = source_meta.len();
+            let (offset, length) = match codemode_resolve_copy_slices(payload.get("slices"), source_size) {
+                Ok(range) => range,
+                Err(error) => return json!({"ok": false, "error": error}),
+            };
+            let append = payload.get("append").and_then(Value::as_bool).unwrap_or(false);
+            let create_path = payload.get("createPath").and_then(Value::as_bool).unwrap_or(true);
+            if let Ok(meta) = std::fs::symlink_metadata(&to_path)
+                && meta.is_dir()
+            {
+                return codemode_node_error_json("EISDIR", "open", to_raw);
+            }
+            if let Some(parent) = to_path.parent()
+                && !parent.exists()
+            {
+                if !create_path {
+                    return codemode_node_error_json("ENOENT", "open", to_raw);
+                }
+                if let Err(error) = std::fs::create_dir_all(parent) {
+                    return json!({"ok": false, "error": error.to_string()});
+                }
+            }
+            let same = std::fs::canonicalize(&from_path).ok() == std::fs::canonicalize(&to_path).ok() && from_path == to_path;
+            if same && !append && !payload.get("slices").is_some_and(Value::is_array) {
+                return json!({"ok": true, "value": source_size});
+            }
+            if same {
+                let mut source = match std::fs::File::open(&from_path) {
+                    Ok(file) => file,
+                    Err(error) => return codemode_io_error_json(&error, from_raw),
+                };
+                if let Err(error) = source.seek(SeekFrom::Start(offset)) {
+                    return json!({"ok": false, "error": error.to_string()});
+                }
+                let mut bytes = Vec::with_capacity(length as usize);
+                if let Err(error) = source.take(length).read_to_end(&mut bytes) {
+                    return json!({"ok": false, "error": error.to_string()});
+                }
+                let write_result = if append {
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&to_path)
+                        .and_then(|mut file| file.write_all(&bytes))
+                } else {
+                    std::fs::write(&to_path, &bytes)
+                };
+                return match write_result {
+                    Ok(()) => json!({"ok": true, "value": bytes.len()}),
+                    Err(error) => codemode_io_error_json(&error, to_raw),
+                };
+            }
+            let mut source = match std::fs::File::open(&from_path) {
+                Ok(file) => file,
+                Err(error) => return codemode_io_error_json(&error, from_raw),
+            };
+            if let Err(error) = source.seek(SeekFrom::Start(offset)) {
+                return json!({"ok": false, "error": error.to_string()});
+            }
+            let destination = if append {
+                std::fs::OpenOptions::new().create(true).append(true).open(&to_path)
+            } else {
+                std::fs::File::create(&to_path)
+            };
+            let mut destination = match destination {
+                Ok(file) => file,
+                Err(error) => return codemode_io_error_json(&error, to_raw),
+            };
+            match std::io::copy(&mut source.take(length), &mut destination) {
+                Ok(written) => json!({"ok": true, "value": written}),
+                Err(error) => codemode_io_error_json(&error, to_raw),
             }
         }
         "glob" => {
@@ -4047,8 +5581,30 @@ fn codemode_confine_path(directory: &str, raw: &str) -> Result<(PathBuf, String)
         }
         existing = parent;
     }
-    let canonical_existing =
-        std::fs::canonicalize(existing).map_err(|_| format!("Path cannot be resolved safely inside the workspace: {raw}"))?;
+    let canonical_existing = match std::fs::canonicalize(existing) {
+        Ok(path) => path,
+        Err(_) => {
+            // A dangling symlink still names its link path; allow it only when
+            // the link target itself stays lexically inside the workspace.
+            let is_symlink = std::fs::symlink_metadata(existing)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_symlink && let Ok(link) = std::fs::read_link(existing) {
+                let target = if link.is_absolute() {
+                    normalize_path(&link)
+                } else {
+                    normalize_path(&existing.parent().unwrap_or(&root).join(link))
+                };
+                if target.starts_with(&root) {
+                    existing.to_path_buf()
+                } else {
+                    return Err(format!("Path escapes the workspace: {raw}"));
+                }
+            } else {
+                return Err(format!("Path cannot be resolved safely inside the workspace: {raw}"));
+            }
+        }
+    };
     if !canonical_existing.starts_with(&root) {
         return Err(format!("Path escapes the workspace: {raw}"));
     }
@@ -4295,6 +5851,404 @@ mod tests {
         assert!(has_top_level_return("return 1"));
         assert!(!has_top_level_return("const x = 1; x"));
         assert!(!has_top_level_return("function f(){ return 1 } f()"));
+    }
+
+    #[test]
+    fn input_blocks_v270_trim_comments_and_scan_state() {
+        let parsed = parse_input_blocks(
+            ["// @input: body <<'END'", "hello", "END  \t", "return inputs.body"]
+                .join("\n")
+                .as_str(),
+        )
+        .unwrap();
+        assert_eq!(parsed.inputs.unwrap()["body"], json!("hello"));
+
+        let collided = parse_input_blocks(
+            ["// @input: script <<'EOF'", "cat <<EOF", "EOF", "echo done", "EOF \t"]
+                .join("\n")
+                .as_str(),
+        )
+        .unwrap();
+        assert_eq!(collided.collision, Some((5, 1)));
+
+        let with_real_closer = parse_input_blocks(
+            ["// @input: body <<'END'", "const x = 1", "// END", "END", "return inputs.body"]
+                .join("\n")
+                .as_str(),
+        )
+        .unwrap();
+        assert_eq!(with_real_closer.inputs.unwrap()["body"], json!("const x = 1\n// END"));
+
+        let unclosed = parse_input_blocks(
+            ["// @input: body <<'END'", "hello", "// END", "return inputs.body"]
+                .join("\n")
+                .as_str(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            unclosed,
+            "SyntaxError: input block \"body\" has no closing END line (line 3 is a comment; close with a line of just END, not a comment)\n    at <program>:1:1"
+        );
+
+        let after_code = parse_input_blocks(
+            ["const x = 1", "// @input: note <<'EOF'", "hello", "// EOF", "return x"]
+                .join("\n")
+                .as_str(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            after_code,
+            "SyntaxError: input block \"note\" has no closing EOF line (line 4 is a comment; close with a line of just EOF, not a comment)\n    at <program>:2:1"
+        );
+
+        let in_template = parse_input_blocks(["const s = `", "// @input: note <<'EOF'", "`", "return s"].join("\n").as_str()).unwrap();
+        assert!(in_template.inputs.is_none());
+
+        let in_comment = parse_input_blocks(["/*", "// @input: note <<'EOF'", "*/", "return 1"].join("\n").as_str()).unwrap();
+        assert!(in_comment.inputs.is_none());
+    }
+
+    #[test]
+    fn description_timeout_and_catalog_v270_text() {
+        assert_eq!(DEFAULT_TIMEOUT_MS, 120_000);
+        assert_eq!(MAX_TIMEOUT_MS, 600_000);
+        assert_eq!(format_timeout(120_000), "2 minutes");
+        assert_eq!(format_timeout(60_000), "1 minute");
+        assert_eq!(format_timeout(150), "0.15 seconds");
+        assert_eq!(format_timeout(600_000), "10 minutes");
+        let full = execute_description(true, true);
+        assert!(full.contains("Use `fetch` for HTTP requests, and `file(path)` instead of Node's `fs`."));
+        assert!(full.contains("Input blocks only exist for the call that defines them and do not carry over."));
+        assert!(full.contains("Put any multi-line text (a file body, patch, replacement, or command)"));
+        let denied = execute_description_with_fetch(true, false, false);
+        assert!(denied.contains("HTTP `fetch` is denied by permission policy. Use `file(path)`"));
+        assert!(denied.contains("script tool calls, and compose results."));
+        let def = execute_tool_def(true, false);
+        let timeout_desc = def.parameters["properties"]["timeout"]["description"].as_str().unwrap();
+        assert_eq!(
+            timeout_desc,
+            "Optional time in milliseconds to wait for the script before moving it to the background. Defaults to 120000 and is capped at 600000 (10 minutes). The script keeps running in the background after that; it is never stopped. With `background: true` the call returns immediately instead."
+        );
+        let missing = format_result(
+            &JsProgramResult {
+                kind: "error".into(),
+                raw: None,
+                error: Some("ReferenceError: Unknown identifier 'inputs'.".into()),
+                logs: Vec::new(),
+                warnings: Vec::new(),
+                snapshot: None,
+            },
+            &[],
+            false,
+        );
+        assert!(missing.0.contains(MISSING_INPUTS_HINT));
+        let actual_missing = eval("return inputs.anything");
+        assert!(
+            missing_inputs_error(actual_missing.error.as_deref().unwrap_or("")),
+            "unexpected error: {:?}",
+            actual_missing.error
+        );
+        let ran = format_result(
+            &JsProgramResult {
+                kind: "error".into(),
+                raw: None,
+                error: Some("Error: boom".into()),
+                logs: Vec::new(),
+                warnings: Vec::new(),
+                snapshot: None,
+            },
+            &[NestedRecord {
+                tool: "read".into(),
+                status: "completed".into(),
+                input: Some(json!({"path": "a"})),
+                metadata: None,
+            }],
+            true,
+        );
+        assert!(ran.0.contains("The following tool calls already ran before the script failed:"));
+    }
+
+    #[test]
+    fn js_fetch_and_file_prelude_v270() {
+        let value = |result: JsProgramResult| -> Value {
+            assert!(result.error.is_none(), "js error: {:?}", result.error);
+            serde_json::from_str(result.raw.as_deref().unwrap()).unwrap()
+        };
+        let invalid_signal = value(eval(
+            r#"return await (async () => { try { await fetch("https://example.com/", { signal: 123 }); return null; }
+               catch (e) { return { t: e instanceof TypeError, m: e.message }; } })();"#,
+        ));
+        assert_eq!(invalid_signal, json!({"t": true, "m": "fetch signal must be an AbortSignal."}));
+
+        let opencode_signal = value(eval(
+            r#"return await (async () => { try { await fetch("opencode:///api/info", { signal: {} }); return null; }
+               catch (e) { return { t: e instanceof TypeError, m: e.message }; } })();"#,
+        ));
+        assert_eq!(opencode_signal, json!({"t": true, "m": "fetch signal must be an AbortSignal."}));
+
+        let bad_method = value(eval(
+            r#"return await (async () => { try { await fetch("opencode:///api/info", { method: "FOO" }); return null; }
+               catch (e) { return { t: e instanceof TypeError, m: e.message }; } })();"#,
+        ));
+        assert_eq!(
+            bad_method,
+            json!({"t": true, "m": "Unsupported HTTP method \"FOO\" for opencode:// URLs."})
+        );
+
+        let aborted = value(eval(
+            r#"return await (async () => { try { await fetch("https://example.com/", { signal: AbortSignal.abort() }); return null; }
+               catch (e) { return { dom: e instanceof DOMException, name: e.name }; } })();"#,
+        ));
+        assert_eq!(aborted, json!({"dom": true, "name": "AbortError"}));
+
+        let file_error = value(eval(
+            r#"return await (async () => { try { await fetch("file:///tmp/x"); return null; }
+               catch (e) { return { t: e instanceof TypeError, m: e.message }; } })();"#,
+        ));
+        assert_eq!(file_error, json!({"t": false, "m": "fetch cannot be used for filesystem access."}));
+
+        let body_error = value(eval(
+            r#"return await (async () => { try { await fetch("https://example.com/", { method: "POST", body: {} }); return null; }
+               catch (e) { return { t: e instanceof TypeError, m: e.message }; } })();"#,
+        ));
+        assert_eq!(
+            body_error,
+            json!({"t": true, "m": "A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from file()."})
+        );
+
+        let path_module = value(eval(&preprocess_imports(
+            r#"import path from "path";
+               return [path.join("a", "b"), require("node:path").basename("/x/y.txt")];"#,
+            true,
+        )));
+        assert_eq!(path_module, json!(["a/b", "y.txt"]));
+
+        let surface = value(eval(
+            r#"const f = file("never.txt");
+               const bad = [undefined, null, 123, {}, "", new URL("https://example.com/a")].map((v) => {
+                 try { file(v); return null; } catch (e) { return e.name; }
+               });
+               return {
+                 paths: [f.path, f.slice(0, 4).path, file(new URL("file:///tmp/x")).path],
+                 keys: Object.keys(f).sort(),
+                 hasGlob: "glob" in file,
+                 bad,
+                 typeofPath: typeof path,
+                 bom: new TextDecoder().decode(new Uint8Array([0xef, 0xbb, 0xbf, 104, 105])),
+               };"#,
+        ));
+        assert_eq!(
+            surface,
+            json!({
+                "paths": ["never.txt", "never.txt", "/tmp/x"],
+                "keys": ["append", "bytes", "delete", "exists", "json", "path", "slice", "stat", "text", "write"],
+                "hasGlob": false,
+                "bad": ["TypeError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError"],
+                "typeofPath": "undefined",
+                "bom": "hi"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn js_fetch_runtime_regular_redirect_and_signal() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let root = std::env::temp_dir().join(format!(
+            "opencode-rust-codemode-fetch-{}-{}",
+            std::process::id(),
+            crate::types::now_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("opencode.json"), r#"{"experimental":{"full_codemode":true}}"#).unwrap();
+        let engine = std::sync::Arc::new(Engine::new(
+            std::sync::Arc::new(crate::providers::Registry {
+                providers: Vec::new(),
+                infos: Vec::new(),
+                models: std::sync::RwLock::new(Vec::new()),
+            }),
+            crate::events::EventBus::new(),
+            std::sync::Arc::new(crate::storage::Db::in_memory().unwrap()),
+            root.display().to_string(),
+        ));
+        engine.attach_runtime(&engine, std::sync::Arc::new(crate::job::JobStore::new()));
+        let info = engine
+            .create_session_with(crate::session::CreateSessionInput {
+                location: Some(json!({"directory": root.display().to_string()})),
+                permissions: Some(json!([{"action":"*","resource":"*","effect":"allow"}])),
+                ..Default::default()
+            })
+            .unwrap();
+        let id = info["id"].as_str().unwrap().to_string();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let Ok(n) = stream.read(&mut chunk).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let target = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    if target == "/slow" {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nlate").await;
+                    } else if target == "/start" {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 302 Found\r\nlocation: /final\r\ncontent-length: 0\r\n\r\n")
+                            .await;
+                    } else if target == "/final" {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 5\r\n\r\nfinal")
+                            .await;
+                    } else {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi").await;
+                    }
+                });
+            }
+        });
+        let code = format!(
+            r#"const r = await fetch("http://{addr}/start");
+            const startText = await r.text();
+            const timed = await (async () => {{
+              try {{ await fetch("http://{addr}/slow", {{ signal: AbortSignal.timeout(50) }}); return "ok"; }}
+              catch (e) {{ return e.name; }}
+            }})();
+            const c = new AbortController();
+            const pending = fetch("http://{addr}/slow", {{ signal: c.signal }});
+            c.abort();
+            const aborted = await (async () => {{
+              try {{ await pending; return "ok"; }}
+              catch (e) {{ return e.name; }}
+            }})();
+            return {{ startText, status: r.status, url: r.url.endsWith("/final"), redirected: r.redirected, timed, aborted }};"#,
+            addr = format!("{addr}")
+        );
+        let outcome = execute(&engine, &id, "build", "msg_fetch", "call_fetch", &json!({"code": code}))
+            .await
+            .unwrap();
+        server.abort();
+        assert!(!outcome.error, "output: {}", outcome.output_text);
+        let result: Value = serde_json::from_str(&outcome.output_text).unwrap();
+        assert_eq!(
+            result,
+            json!({
+                "startText": "final",
+                "status": 200,
+                "url": true,
+                "redirected": true,
+                "timed": "TimeoutError",
+                "aborted": "AbortError",
+            })
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn js_file_runtime_operations() {
+        let root = std::env::temp_dir().join(format!(
+            "opencode-rust-codemode-file-{}-{}",
+            std::process::id(),
+            crate::types::now_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("opencode.json"), r#"{"experimental":{"full_codemode":true}}"#).unwrap();
+        let engine = std::sync::Arc::new(Engine::new(
+            std::sync::Arc::new(crate::providers::Registry {
+                providers: Vec::new(),
+                infos: Vec::new(),
+                models: std::sync::RwLock::new(Vec::new()),
+            }),
+            crate::events::EventBus::new(),
+            std::sync::Arc::new(crate::storage::Db::in_memory().unwrap()),
+            root.display().to_string(),
+        ));
+        engine.attach_runtime(&engine, std::sync::Arc::new(crate::job::JobStore::new()));
+        let info = engine
+            .create_session_with(crate::session::CreateSessionInput {
+                location: Some(json!({"directory": root.display().to_string()})),
+                permissions: Some(json!([{"action":"*","resource":"*","effect":"allow"}])),
+                ..Default::default()
+            })
+            .unwrap();
+        let id = info["id"].as_str().unwrap().to_string();
+        let code = r#"
+            const wrote = await file("nested/out.txt").write("hello");
+            const appended = await file("nested/out.txt").append(" world");
+            const text = await file("nested/out.txt").text();
+            const st = await file("nested/out.txt").stat();
+            const slice = await file("nested/out.txt").slice(6, -1).text();
+            const raw = await file("raw.bin").write(new Uint8Array([0, 1, 255]));
+            const bytes = [...(await file("raw.bin").bytes())];
+            await file("src.txt").write("0123456789");
+            const copied = await file("copy.txt").write(file("src.txt"));
+            const slicedCopy = await file("slice.txt").write(file("src.txt").slice(2, 6));
+            const selfCopy = await file("src.txt").write(file("src.txt"));
+            const selfSlice = await file("src.txt").write(file("src.txt").slice(1, 5));
+            const selfAppend = await file("src.txt").append(file("src.txt"));
+            const finalText = await file("src.txt").text();
+            let missingCode = null;
+            let sliceError = null;
+            try { await file("missing.txt").slice(5, 2).text(); } catch (e) { missingCode = e.code; }
+            try { await file("copy.txt").slice(0, 2).write("x"); } catch (e) { sliceError = e.name; }
+            const beforeDelete = await file("copy.txt").exists();
+            await file("copy.txt").delete();
+            const afterDelete = await file("copy.txt").exists();
+            const missingStat = await file("missing.txt").stat();
+            return {
+              wrote, appended, text, slice, raw, bytes, copied, slicedCopy, selfCopy, selfSlice, selfAppend,
+              finalText, missingCode, sliceError, beforeDelete, afterDelete, missingStat,
+              statType: st.type, statSize: st.size, mtimeType: typeof st.mtimeMs,
+            };"#;
+        let outcome = execute(&engine, &id, "build", "msg_file", "call_file", &json!({"code": code}))
+            .await
+            .unwrap();
+        assert!(!outcome.error, "output: {}", outcome.output_text);
+        let result: Value = serde_json::from_str(&outcome.output_text).unwrap();
+        assert_eq!(
+            result,
+            json!({
+                "wrote": 5,
+                "appended": 6,
+                "text": "hello world",
+                "slice": "worl",
+                "raw": 3,
+                "bytes": [0, 1, 255],
+                "copied": 10,
+                "slicedCopy": 4,
+                "selfCopy": 10,
+                "selfSlice": 4,
+                "selfAppend": 4,
+                "finalText": "12341234",
+                "missingCode": "ENOENT",
+                "sliceError": "TypeError",
+                "beforeDelete": true,
+                "afterDelete": false,
+                "missingStat": null,
+                "statType": "file",
+                "statSize": 11,
+                "mtimeType": "number",
+            })
+        );
+        let calls: Vec<&str> = outcome
+            .output_tool_calls
+            .iter()
+            .filter_map(|call| call.get("tool").and_then(Value::as_str))
+            .collect();
+        assert!(calls.contains(&"read"));
+        assert!(calls.contains(&"write"));
+        assert!(calls.contains(&"delete"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -204,17 +204,19 @@ fn chat_body_with_messages(
 }
 
 pub fn build_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
-    let customs = crate::providers::freeform::custom_tools(model, tools);
+    let (folded_tools, folded) = crate::providers::tool_updates::fold_all(messages, tools);
+    let customs = crate::providers::freeform::custom_tools(model, &folded_tools);
     let messages =
-        crate::providers::openai_compatible_messages_value(messages, &customs).context("serialize chat messages for openrouter request")?;
-    chat_body_with_messages(model, tools, &customs, messages)
+        crate::providers::openai_compatible_messages_value(&folded, &customs).context("serialize chat messages for openrouter request")?;
+    chat_body_with_messages(model, &folded_tools, &customs, messages)
 }
 
 fn build_body_owned(model: &ModelInfo, messages: Vec<ChatMessage>, tools: &[ToolDef]) -> anyhow::Result<Value> {
-    let customs = crate::providers::freeform::custom_tools(model, tools);
-    let messages = crate::providers::openai_compatible_messages_value_owned(messages, &customs)
+    let (folded_tools, folded) = crate::providers::tool_updates::fold_all(&messages, tools);
+    let customs = crate::providers::freeform::custom_tools(model, &folded_tools);
+    let messages = crate::providers::openai_compatible_messages_value_owned(folded, &customs)
         .context("serialize chat messages for openrouter request")?;
-    chat_body_with_messages(model, tools, &customs, messages)
+    chat_body_with_messages(model, &folded_tools, &customs, messages)
 }
 
 fn is_managed_or_consumed(key: &str, value: &Value) -> bool {
@@ -523,10 +525,18 @@ fn custom_tool_call_item(call: &Value, custom: &crate::providers::freeform::Cust
 fn responses_input_items_with_custom(
     messages: &[ChatMessage],
     customs: &crate::providers::freeform::CustomTools,
+    declares_in_place: bool,
 ) -> anyhow::Result<Vec<Value>> {
     let mut input = Vec::new();
     let mut custom_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut tool_update_state = crate::providers::tool_updates::ResponsesToolUpdates::new(declares_in_place);
     for message in messages {
+        if let Some(changes) = crate::providers::tool_updates::parse_marker(message) {
+            input.extend(tool_update_state.lower(&changes, |tool| {
+                crate::providers::freeform::responses_tool(tool, customs.get(&tool.name))
+            }));
+            continue;
+        }
         if message.role == "tool" || message.role == "function" {
             let call_id = message
                 .tool_call_id
@@ -617,10 +627,24 @@ fn is_responses_managed_or_consumed(key: &str, value: &Value) -> bool {
 /// without a usable `call_id`/`id` or function name, or tool-call
 /// arguments that cannot be serialized.
 pub fn build_responses_body(model: &ModelInfo, messages: &[ChatMessage], tools: &[ToolDef]) -> anyhow::Result<Value> {
-    let customs = crate::providers::freeform::custom_tools(model, tools);
+    let (planned_tools, planned_messages) = crate::providers::tool_updates::plan_responses(model, messages, tools);
+    let declares_in_place = crate::providers::tool_updates::responses_declares_in_place(model);
+    let all_tools = crate::providers::tool_updates::tools_with_markers(&planned_tools, &planned_messages);
+    let customs = crate::providers::freeform::custom_tools(model, &all_tools);
+    let mut input = Vec::new();
+    let declared_in_place = declares_in_place && !planned_tools.is_empty();
+    if declared_in_place {
+        input.push(crate::providers::tool_updates::responses_additional_tools(
+            planned_tools
+                .iter()
+                .map(|tool| crate::providers::freeform::responses_tool(tool, customs.get(&tool.name)))
+                .collect(),
+        ));
+    }
+    input.extend(responses_input_items_with_custom(&planned_messages, &customs, declared_in_place)?);
     let mut body = Map::new();
     body.insert("model".into(), Value::String(model.model_id.clone()));
-    body.insert("input".into(), Value::Array(responses_input_items_with_custom(messages, &customs)?));
+    body.insert("input".into(), Value::Array(input));
     body.insert("stream".into(), Value::Bool(true));
 
     if let Some(settings) = model.settings.as_object() {
@@ -643,8 +667,8 @@ pub fn build_responses_body(model: &ModelInfo, messages: &[ChatMessage], tools: 
         }
     }
 
-    if !tools.is_empty() {
-        let tools: Vec<Value> = tools
+    if !declares_in_place && !planned_tools.is_empty() {
+        let tools: Vec<Value> = planned_tools
             .iter()
             .map(|tool| crate::providers::freeform::responses_tool(tool, customs.get(&tool.name)))
             .collect();
@@ -654,12 +678,18 @@ pub fn build_responses_body(model: &ModelInfo, messages: &[ChatMessage], tools: 
     Ok(Value::Object(body))
 }
 
+fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
+    if let Some(slot) = headers.iter_mut().find(|(existing, _)| existing.eq_ignore_ascii_case(name)) {
+        *slot = (name.to_owned(), value.to_owned());
+    } else {
+        headers.push((name.to_owned(), value.to_owned()));
+    }
+}
+
 /// Trace-context pairs to send on an OpenRouter request: `trace_headers`
 /// minus any name already carried by `model.headers` (case-insensitive;
-/// reqwest's `header()` appends, so sending both would duplicate the
-/// header on the wire) and minus repeats within `trace_headers` itself
-/// (first occurrence wins). Note this provider does not otherwise emit
-/// `model.headers`, so a name present there suppresses the trace pair.
+/// model headers win) and minus repeats within `trace_headers` itself
+/// (first occurrence wins).
 fn applicable_trace_headers<'a>(model: &ModelInfo, trace_headers: &'a [(String, String)]) -> Vec<&'a (String, String)> {
     let mut applied: Vec<String> = Vec::new();
     let mut out = Vec::new();
@@ -734,24 +764,32 @@ impl Provider for OpenRouterProvider {
             drop(messages);
             let request_body = crate::providers::serialize_json_chunks(body).context("serialize openrouter request body")?;
             let content_length = request_body.len();
-            let trace_sets_content_length = trace_headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+            let mut header_list: Vec<(String, String)> = Vec::new();
+            set_header(&mut header_list, "HTTP-Referer", "https://opencode.ai/");
+            set_header(&mut header_list, "X-Title", "opencode");
+            set_header(&mut header_list, "x-opencode-session", session_id);
+            // Caller (provider/model config) headers override defaults,
+            // including Authorization and Content-Type.
+            for (name, value) in model.headers.iter() {
+                set_header(&mut header_list, name, value);
+            }
+            if !header_list.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization")) {
+                set_header(&mut header_list, "Authorization", &format!("Bearer {key}"));
+            }
+            if !header_list.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
+                set_header(&mut header_list, "content-type", "application/json");
+            }
+            if !header_list.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-length")) {
+                set_header(&mut header_list, "Content-Length", &content_length.to_string());
+            }
+            // Echo inbound trace context, guarded against duplicates in
+            // `model.headers` and repeats (see `applicable_trace_headers`).
+            for (name, value) in applicable_trace_headers(model, trace_headers) {
+                set_header(&mut header_list, name, value);
+            }
             let resp = crate::providers::with_retry(&self.retry, || {
-                let mut request = self
-                    .client
-                    .post(url.as_str())
-                    .bearer_auth(key.as_str())
-                    .header("HTTP-Referer", "https://opencode.ai/")
-                    .header("X-Title", "opencode")
-                    .header("x-opencode-session", session_id)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json");
-                if !trace_sets_content_length {
-                    request = request.header(reqwest::header::CONTENT_LENGTH, content_length.to_string());
-                }
-                // Echo inbound trace context, guarded against duplicates in
-                // `model.headers` (see `applicable_trace_headers`). Invalid
-                // names/values are dropped rather than panicking in
-                // reqwest's `header()`, mirroring `go::apply_headers`.
-                for (name, value) in applicable_trace_headers(model, trace_headers) {
+                let mut request = self.client.post(url.as_str());
+                for (name, value) in &header_list {
                     if let (Ok(name), Ok(value)) = (
                         reqwest::header::HeaderName::from_bytes(name.as_bytes()),
                         reqwest::header::HeaderValue::from_str(value),
@@ -1483,6 +1521,38 @@ mod tests {
         let body = server.captured_body();
         assert_eq!(body["messages"], json!([{"role": "user", "content": "hello"}]));
         assert!(body.get("input").is_none(), "chat body must not carry input: {body}");
+    }
+
+    #[tokio::test]
+    async fn stream_chat_caller_headers_override_auth_and_content_type() {
+        use futures_util::StreamExt as _;
+        let server = spawn_fake_server(
+            "text/event-stream",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".to_owned(),
+        );
+        let provider = OpenRouterProvider::new(Some("test-key".into()), server.base_url.clone());
+        let mut model = test_model(Value::Null);
+        Arc::make_mut(&mut model.headers).insert("Authorization".to_string(), "Bearer caller-or".to_string());
+        Arc::make_mut(&mut model.headers).insert("Content-Type".to_string(), "application/json; charset=utf-8".to_string());
+        Arc::make_mut(&mut model.headers).insert("X-Custom".to_string(), "custom".to_string());
+        let messages = [ChatMessage::text("user", "hello")];
+        let stream = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.stream_chat(&model, &messages, &[], "ses_or_headers", &[]),
+        )
+        .await
+        .expect("request timed out")
+        .expect("stream opens");
+        let _: Vec<_> = tokio::time::timeout(Duration::from_secs(2), stream.collect())
+            .await
+            .expect("stream timed out");
+        assert_eq!(server.captured_header("Authorization").as_deref(), Some("Bearer caller-or"));
+        assert_eq!(
+            server.captured_header("content-type").as_deref(),
+            Some("application/json; charset=utf-8")
+        );
+        assert_eq!(server.captured_header("X-Custom").as_deref(), Some("custom"));
+        assert_eq!(server.captured_header("HTTP-Referer").as_deref(), Some("https://opencode.ai/"));
     }
 
     #[test]
