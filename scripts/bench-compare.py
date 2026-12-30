@@ -483,8 +483,8 @@ def main() -> int:
         f"Measured {printed['date_utc']} on {host}; median of {args.runs} fresh launches; "
         f"isolated empty data dirs, no network, Basic auth on both.",
         "",
-        "| Metric | opencode-rust | official OpenCode "
-        f"({printed['official_version']}) |",
+        f"| Metric | opencode-rust | official TypeScript server "
+        f"({printed['official_version']}, Bun) |",
         "|---|---:|---:|",
         f"| Cold startup → first `/api/info` 200 | {rust['startup_ms']:.1f} ms | {official['startup_ms']:.1f} ms |",
         f"| Idle RSS (ready + 0.2 s) | {format_mib(rust['idle_kib'])} | {format_mib(official['idle_kib'])} |",

@@ -7,7 +7,7 @@
 > **Back up your OpenCode data first.** Stop the official server. This server can alter or remove the session database.
 
 <p align="center">
-  <img src="docs/demo.svg" width="1000" alt="Benchmark comparison of opencode-rust against the official TypeScript server: 44.8x less user CPU time, 13.3x faster startup, 7.0x less idle RAM, and 10.9x less long-context RAM.">
+  <img src="docs/demo.svg" width="1000" alt="Benchmark comparison of opencode-rust against the official TypeScript server on Bun: 44.8x less user CPU time, 13.3x faster startup, 7.0x less idle RAM, and 10.9x less long-context RAM.">
 </p>
 
 ## Quick start
@@ -41,9 +41,9 @@ Measured on 2026-12-30 on Linux x86_64. CPU: AMD Ryzen 7 7840HS, 16 logical CPUs
 
 Most figures use 5 fresh launches; long-context uses 3. Both servers used isolated empty data directories, no external network, and Basic auth.
 
-The official binary was `opencode v2.7.0`. Lower is better in every row.
+The official TypeScript server was `opencode v2.7.0`, run with Bun. Lower is better in every row.
 
-| Metric | Rust server | Official TypeScript server (v2.7.0) |
+| Metric | Rust server | Official TypeScript server (v2.7.0, Bun) |
 |---|---:|---:|
 | Cold startup to first `/api/info` 200 | **10.6 ms** | 140.9 ms |
 | Idle RSS (ready + 0.2 s) | **20.4 MiB** | 142.2 MiB |

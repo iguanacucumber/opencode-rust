@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 440" width="1000" height="440" role="img" aria-labelledby="demo-title demo-desc">
-  <title id="demo-title">Benchmark comparison: opencode-rust vs official TypeScript server</title>
-  <desc id="demo-desc">Compared with the official TypeScript server v2.7.0, opencode-rust uses 44.8 times less long-context user CPU time, starts 13.3 times faster, uses 7.0 times less idle RAM, and uses 10.9 times less long-context peak RAM.</desc>
+  <title id="demo-title">Benchmark comparison: opencode-rust vs official TypeScript server on Bun</title>
+  <desc id="demo-desc">Compared with the official TypeScript server v2.7.0 run with Bun, opencode-rust uses 44.8 times less long-context user CPU time, starts 13.3 times faster, uses 7.0 times less idle RAM, and uses 10.9 times less long-context peak RAM.</desc>
   <defs>
     <clipPath id="ramIdleRust">
       <rect x="300" y="282" width="76" height="12">
@@ -133,7 +133,7 @@
   <text class="muted" x="958" y="48" fill="#8b949e" text-anchor="end">single binary · no Bun or Node</text>
   <line x1="32" y1="68" x2="968" y2="68" stroke="#30363d" stroke-width="2"/>
   <g class="bench">
-    <text class="section" x="38" y="108" fill="#8b949e"><tspan fill="#FF9A62">Rust server</tspan> vs <tspan fill="#4C9AFF">official TypeScript server</tspan> (v2.7.0)</text>
+    <text class="section" x="38" y="108" fill="#8b949e"><tspan fill="#FF9A62">Rust server</tspan> vs <tspan fill="#4C9AFF">official TypeScript server</tspan> (v2.7.0, Bun)</text>
     <text class="section" x="958" y="108" fill="#8b949e" text-anchor="end">lower is better</text>
     <text class="metric" x="38" y="150" fill="#e6edf3">User CPU time</text>
     <text class="speedup" x="38" y="177" fill="#FF9A62">44.8× less CPU</text>
