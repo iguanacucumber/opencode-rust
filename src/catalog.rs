@@ -9,6 +9,10 @@ const GO_PACKAGE: &str = "@opencode/ai/providers/openai/responses";
 const GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
 const OPENROUTER_PACKAGE: &str = "@opencode/ai/providers/openrouter";
 const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+const VERCEL_PACKAGE: &str = "@opencode/ai/providers/vercel-ai-gateway";
+const VERCEL_BASE_URL: &str = "https://ai-gateway.vercel.sh/v1";
+const REFUSELESS_PACKAGE: &str = "@opencode/ai/providers/openai-compatible";
+const REFUSELESS_BASE_URL: &str = "https://api.refuseless.com/v1";
 
 /// Providers whose models.dev `voices` feed the voice catalog, in the
 /// same lookup set upstream `voice.ts` uses (OpenCode's hosted provider is
@@ -209,7 +213,52 @@ fn effort_variants(efforts: &[&str]) -> Arc<[Value]> {
     built
 }
 
-/// Curated fallback catalog (filtered to the two supported providers).
+#[allow(clippy::too_many_arguments)]
+fn fallback_chat_model(
+    provider_id: &str,
+    package: &str,
+    settings: Value,
+    id: &str,
+    name: &str,
+    family: &str,
+    input_modalities: &[&str],
+    efforts: &[&str],
+    context: u64,
+    output: u64,
+    input_price: f64,
+    output_price: f64,
+) -> ModelInfo {
+    ModelInfo {
+        id: id.into(),
+        model_id: id.into(),
+        provider_id: provider_id.into(),
+        model_type: "chat".into(),
+        family: Some(family.into()),
+        name: name.into(),
+        package: Some(package.into()),
+        settings: settings.into(),
+        headers: BTreeMap::new().into(),
+        capabilities: serde_json::json!({
+            "tools": true,
+            "input": input_modalities,
+            "output": ["text"],
+            "temperature": true
+        })
+        .into(),
+        variants: effort_variants(efforts),
+        cost: Some(
+            serde_json::json!({
+                "text": {"input": {"price": input_price}, "output": {"price": output_price}}
+            })
+            .into(),
+        ),
+        limit: Some(serde_json::json!({"context": context, "output": output}).into()),
+        enabled: true,
+        status: Some("active".into()),
+    }
+}
+
+/// Curated fallback catalog (filtered to the supported providers).
 /// Live refresh from models.dev / provider /models appends to this — see refresh().
 pub fn fallback_models() -> Vec<ModelInfo> {
     let caps: Arc<Value> = serde_json::json!({"tools":true,"input":["text","image"],"output":["text"],"temperature":true}).into();
@@ -270,6 +319,245 @@ pub fn fallback_models() -> Vec<ModelInfo> {
             status: Some("active".into()),
         },
     ];
+    let vercel_settings = || serde_json::json!({"baseURL": VERCEL_BASE_URL});
+    let vercel_models: &[(&str, &str, &str, &[&str], &[&str], u64, u64, f64, f64)] = &[
+        (
+            "zai/glm-5.3",
+            "GLM 5.3",
+            "glm",
+            &["text"],
+            &["low", "high", "max"],
+            1_000_000,
+            131_072,
+            1.4,
+            4.4,
+        ),
+        (
+            "zai/glm-5.3-flash",
+            "GLM 5.3 Flash",
+            "glm-flash",
+            &["text", "image/jpeg", "image/png"],
+            &["low", "high", "max"],
+            1_000_000,
+            131_000,
+            0.15,
+            0.5,
+        ),
+        (
+            "zai/glm-5.4",
+            "GLM 5.4",
+            "glm",
+            &["text", "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"],
+            &["low", "high", "max"],
+            1_048_576,
+            262_144,
+            1.4,
+            4.4,
+        ),
+        (
+            "moonshotai/kimi-k3",
+            "Kimi K3",
+            "kimi",
+            &[
+                "text",
+                "image/jpeg",
+                "image/png",
+                "image/gif",
+                "image/webp",
+                "image/bmp",
+                "image/heic",
+                "image/heif",
+                "application/pdf",
+            ],
+            &["low", "high", "max"],
+            1_000_000,
+            131_072,
+            3.0,
+            15.0,
+        ),
+        (
+            "moonshotai/kimi-k3.1-pro",
+            "Kimi K3.1 Pro",
+            "kimi-pro",
+            &[
+                "text",
+                "image/jpeg",
+                "image/png",
+                "image/gif",
+                "image/webp",
+                "image/bmp",
+                "image/heic",
+                "image/heif",
+            ],
+            &["low", "high", "max"],
+            1_000_000,
+            262_144,
+            2.0,
+            10.0,
+        ),
+        (
+            "deepseek/deepseek-v4.1-flash",
+            "DeepSeek V4.1 Flash",
+            "deepseek-flash",
+            &["text", "image/jpeg", "image/png", "image/gif", "image/webp", "application/pdf"],
+            &["none", "low", "high", "max"],
+            1_048_576,
+            32_768,
+            0.3,
+            1.2,
+        ),
+        (
+            "deepseek/deepseek-v4.1-flash-1017",
+            "DeepSeek V4.1 Flash 1017",
+            "deepseek-flash",
+            &["text", "image/jpeg", "image/png", "image/gif", "image/webp", "application/pdf"],
+            &["none", "low", "high", "max"],
+            1_048_576,
+            262_144,
+            0.3,
+            1.2,
+        ),
+        (
+            "deepseek/deepseek-v4.1-flash-1214",
+            "DeepSeek V4.1 Flash 1214",
+            "deepseek-flash",
+            &["text", "image/jpeg", "image/png", "image/gif", "image/webp", "application/pdf"],
+            &["none", "low", "high", "max"],
+            1_048_576,
+            262_144,
+            0.25,
+            1.0,
+        ),
+        (
+            "amazon/ergo-1.0",
+            "Ergo 1.0",
+            "ergo",
+            &["text"],
+            &["low", "medium", "high", "xhigh", "max"],
+            1_048_576,
+            131_072,
+            1.0,
+            3.0,
+        ),
+        (
+            "anthropic/claude-sonnet-5",
+            "Claude Sonnet 5",
+            "claude-sonnet",
+            &["text", "image/jpeg", "image/png", "image/gif", "image/webp", "application/pdf"],
+            &["none", "low", "medium", "high", "xhigh", "max"],
+            1_000_000,
+            128_000,
+            2.0,
+            10.0,
+        ),
+        (
+            "openai/gpt-5.4",
+            "GPT 5.4",
+            "gpt",
+            &["text", "image/jpeg", "image/png", "image/gif", "image/webp", "application/pdf"],
+            &["none", "low", "medium", "high", "xhigh"],
+            1_050_000,
+            128_000,
+            2.5,
+            15.0,
+        ),
+    ];
+    for &(id, name, family, input, efforts, context, output, input_price, output_price) in vercel_models {
+        models.push(fallback_chat_model(
+            "vercel",
+            VERCEL_PACKAGE,
+            vercel_settings(),
+            id,
+            name,
+            family,
+            input,
+            efforts,
+            context,
+            output,
+            input_price,
+            output_price,
+        ));
+    }
+    let refuseless_settings = || {
+        serde_json::json!({
+            "baseURL": REFUSELESS_BASE_URL,
+            "provider": "refuseless",
+            "compatibility": {"reasoningField": "reasoning_content", "maxTokensField": "max_tokens"}
+        })
+    };
+    let refuseless_models: &[(&str, &str, &str, &[&str], &[&str], u64, u64, f64, f64)] = &[
+        (
+            "glm-5.3-abliterated",
+            "GLM 5.3 Abliterated",
+            "glm",
+            &["text"],
+            &["low", "high", "max"],
+            1_048_576,
+            131_072,
+            1.0,
+            2.0,
+        ),
+        (
+            "glm-5.3-flash-abliterated",
+            "GLM 5.3 Flash Abliterated",
+            "glm-flash",
+            &["text", "image/jpeg", "image/png"],
+            &["low", "high", "max"],
+            1_048_576,
+            131_072,
+            0.12,
+            0.5,
+        ),
+        (
+            "deepseek-v4.1-flash-fast",
+            "DeepSeek V4.1 Flash 1017",
+            "deepseek-flash",
+            &["text"],
+            &["none", "low", "high", "max"],
+            1_048_576,
+            262_144,
+            0.01,
+            0.08,
+        ),
+        (
+            "minimax-m3.1-flash",
+            "MiniMax M3.1 Flash",
+            "minimax-m-flash",
+            &["text"],
+            &["low", "high", "max"],
+            1_048_576,
+            524_288,
+            0.02,
+            0.08,
+        ),
+        (
+            "deepseek-v4.1-flash-abliterated",
+            "DeepSeek V4.1 Flash 1017 Abliterated",
+            "deepseek-flash",
+            &["text"],
+            &["none", "low", "high", "max"],
+            1_048_576,
+            131_072,
+            0.12,
+            0.45,
+        ),
+    ];
+    for &(id, name, family, input, efforts, context, output, input_price, output_price) in refuseless_models {
+        models.push(fallback_chat_model(
+            "refuseless",
+            REFUSELESS_PACKAGE,
+            refuseless_settings(),
+            id,
+            name,
+            family,
+            input,
+            efforts,
+            context,
+            output,
+            input_price,
+            output_price,
+        ));
+    }
     intern_models(&mut models);
     models
 }
@@ -282,7 +570,7 @@ struct ProviderCatalog {
     headers: BTreeMap<String, String>,
 }
 
-fn supported_providers() -> [ProviderCatalog; 2] {
+fn supported_providers() -> [ProviderCatalog; 4] {
     [
         ProviderCatalog {
             provider_id: "opencode-go",
@@ -298,6 +586,18 @@ fn supported_providers() -> [ProviderCatalog; 2] {
                 ("HTTP-Referer".into(), "https://opencode.ai/".into()),
                 ("X-Title".into(), "opencode".into()),
             ]),
+        },
+        ProviderCatalog {
+            provider_id: "vercel",
+            package: VERCEL_PACKAGE,
+            base_url: VERCEL_BASE_URL,
+            headers: BTreeMap::new(),
+        },
+        ProviderCatalog {
+            provider_id: "refuseless",
+            package: REFUSELESS_PACKAGE,
+            base_url: REFUSELESS_BASE_URL,
+            headers: BTreeMap::new(),
         },
     ]
 }
@@ -517,9 +817,12 @@ fn value_into_string(value: Option<Value>) -> Option<String> {
     }
 }
 
-fn raw_model_settings(compatibility: Option<&Value>, base_url: &str) -> Value {
+fn raw_model_settings(compatibility: Option<&Value>, provider: &ProviderCatalog) -> Value {
     let mut settings = Map::new();
-    settings.insert("baseURL".to_owned(), Value::String(base_url.to_owned()));
+    settings.insert("baseURL".to_owned(), Value::String(provider.base_url.to_owned()));
+    if provider.package == "@opencode/ai/providers/openai-compatible" {
+        settings.insert("provider".to_owned(), Value::String(provider.provider_id.to_owned()));
+    }
     if let Some(object) = compatibility.and_then(Value::as_object).filter(|object| !object.is_empty()) {
         settings.insert("compatibility".to_owned(), Value::Object(object.clone()));
     }
@@ -539,6 +842,27 @@ fn route_compatibility_extras(raw: &impl RawFields) -> Map<String, Value> {
     let Some(route) = recommended.and_then(|name| api.get(name)).or_else(|| api.values().next()) else {
         return out;
     };
+    if let Some(field) = route
+        .pointer("/compatibility/reasoning_field")
+        .and_then(Value::as_str)
+        .filter(|field| !field.is_empty())
+    {
+        out.insert("reasoningField".to_owned(), Value::String(field.to_owned()));
+    }
+    if let Some(field) = route
+        .pointer("/compatibility/max_tokens_field")
+        .and_then(Value::as_str)
+        .filter(|field| matches!(*field, "max_tokens" | "max_completion_tokens"))
+    {
+        out.insert("maxTokensField".to_owned(), Value::String(field.to_owned()));
+    }
+    if let Some(field) = route
+        .pointer("/compatibility/media_input")
+        .and_then(Value::as_str)
+        .filter(|field| !field.is_empty())
+    {
+        out.insert("mediaInput".to_owned(), Value::String(field.to_owned()));
+    }
     if route.pointer("/capabilities/effort_updates").and_then(Value::as_bool) == Some(true) {
         out.insert("supportsEffortUpdates".to_owned(), Value::Bool(true));
     }
@@ -590,7 +914,7 @@ fn to_model_info_owned(provider: &ProviderCatalog, key: Option<&str>, mut raw: R
         compatibility.insert(key, value);
     }
     let compatibility = (!compatibility.is_empty()).then_some(Value::Object(compatibility));
-    let settings = raw_model_settings(compatibility.as_ref(), provider.base_url);
+    let settings = raw_model_settings(compatibility.as_ref(), provider);
     Some(ModelInfo {
         id: id.clone(),
         model_id: id,
@@ -642,7 +966,7 @@ fn to_model_info(provider: &ProviderCatalog, key: Option<&str>, raw: &impl RawFi
             .map(|s| s.to_owned()),
         name,
         package: Some(provider.package.to_owned()),
-        settings: raw_model_settings(model_compatibility(raw).as_ref(), provider.base_url).into(),
+        settings: raw_model_settings(model_compatibility(raw).as_ref(), provider).into(),
         headers: provider.headers.clone().into(),
         capabilities: capabilities_for(raw).into(),
         variants: variants_for(raw, provider.package),
@@ -653,10 +977,10 @@ fn to_model_info(provider: &ProviderCatalog, key: Option<&str>, raw: &impl RawFi
     })
 }
 
-/// Parse a models.dev payload, keeping only the `opencode-go` and
-/// `openrouter` providers. Missing fields are tolerated: the model id
-/// falls back to the map key, the name falls back to the id, and
-/// `family`/`cost`/`limit` become `None` when absent.
+/// Parse a models.dev payload, keeping only the supported providers.
+/// Missing fields are tolerated: the model id falls back to the map key,
+/// the name falls back to the id, and `family`/`cost`/`limit` become
+/// `None` when absent.
 ///
 /// Live refreshes use the streaming [`parse_models_dev_bytes`] path; this
 /// `Value` entry point is retained as the reference parser and test oracle.
@@ -701,9 +1025,9 @@ struct ParsedModelsDev {
 }
 
 /// Parse a models.dev payload without materializing a [`Value`] tree for
-/// the ~328 unneeded providers.
+/// the unneeded providers.
 ///
-/// The top-level visitor matches the two supported chat provider ids and
+/// The top-level visitor matches the supported chat provider ids and
 /// hands their `models` object/array to the same [`to_model_info`]
 /// synthesis as [`parse_models_dev`]; the four voice provider ids are
 /// scanned for realtime speech/tool models (see [`VoiceInfo`]); every
@@ -2092,9 +2416,9 @@ fn refresh_with_existing(existing: &[ModelInfo], refreshed: Option<Vec<ModelInfo
     refreshed.filter(|models| !models.is_empty()).unwrap_or_else(|| existing.to_vec())
 }
 
-/// Fetch the live catalog from models.dev, filtered to `opencode-go` and
-/// `openrouter`. On any failure (request error, error status, malformed
-/// JSON, or no supported models) returns `existing` unchanged instead of
+/// Fetch the live catalog from models.dev, filtered to the supported
+/// providers. On any failure (request error, error status, malformed JSON,
+/// or no supported models) returns `existing` unchanged instead of
 /// replacing it with the fallback catalog.
 #[allow(dead_code)]
 pub async fn refresh(existing: &[ModelInfo]) -> Vec<ModelInfo> {
@@ -2116,7 +2440,7 @@ pub async fn refresh(existing: &[ModelInfo]) -> Vec<ModelInfo> {
 #[must_use]
 pub fn activation_for(provider_id: &str) -> &'static str {
     match provider_id {
-        "openrouter" => "auto",
+        "openrouter" | "vercel" | "refuseless" => "auto",
         "opencode-go" => "enabled",
         _ => "active",
     }
@@ -2523,6 +2847,99 @@ mod tests {
     }
 
     #[test]
+    fn fallback_models_include_vercel_token_pass_and_refuseless() {
+        let models = fallback_models();
+        for id in [
+            "zai/glm-5.3",
+            "zai/glm-5.3-flash",
+            "zai/glm-5.4",
+            "moonshotai/kimi-k3",
+            "moonshotai/kimi-k3.1-pro",
+            "deepseek/deepseek-v4.1-flash",
+            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
+            "amazon/ergo-1.0",
+        ] {
+            let model = find(&models, id);
+            assert_eq!(model.provider_id, "vercel", "vercel model {id}");
+            assert_eq!(model.package.as_deref(), Some(VERCEL_PACKAGE));
+            assert_eq!(model.settings["baseURL"], json!(VERCEL_BASE_URL));
+        }
+        for id in [
+            "glm-5.3-abliterated",
+            "glm-5.3-flash-abliterated",
+            "deepseek-v4.1-flash-fast",
+            "minimax-m3.1-flash",
+            "deepseek-v4.1-flash-abliterated",
+        ] {
+            let model = find(&models, id);
+            assert_eq!(model.provider_id, "refuseless", "refuseless model {id}");
+            assert_eq!(model.package.as_deref(), Some(REFUSELESS_PACKAGE));
+            assert_eq!(model.settings["baseURL"], json!(REFUSELESS_BASE_URL));
+            assert_eq!(model.settings["provider"], json!("refuseless"));
+            assert_eq!(model.settings["compatibility"]["reasoningField"], json!("reasoning_content"));
+            assert_eq!(model.settings["compatibility"]["maxTokensField"], json!("max_tokens"));
+        }
+    }
+
+    #[test]
+    fn live_parse_includes_vercel_and_refuseless_route_compatibility() {
+        let payload = json!({
+            "vercel": {"models": {
+                "zai/glm-5.3": {
+                    "id": "zai/glm-5.3",
+                    "name": "GLM 5.3",
+                    "type": "chat",
+                    "api": {
+                        "chat-completions": {
+                            "base_url": "https://ai-gateway.vercel.sh/v1",
+                            "compatibility": {"reasoning_field": "reasoning"}
+                        }
+                    },
+                    "recommended_api": "chat-completions"
+                }
+            }},
+            "refuseless": {"models": {
+                "glm-5.3-abliterated": {
+                    "id": "glm-5.3-abliterated",
+                    "name": "GLM 5.3 Abliterated",
+                    "type": "chat",
+                    "api": {
+                        "chat-completions": {
+                            "base_url": "https://api.refuseless.com/v1",
+                            "compatibility": {
+                                "reasoning_field": "reasoning_content",
+                                "max_tokens_field": "max_tokens"
+                            }
+                        }
+                    },
+                    "recommended_api": "chat-completions"
+                }
+            }}
+        });
+        let models = parse_models_dev(&payload);
+        let vercel = find(&models, "zai/glm-5.3");
+        assert_eq!(vercel.provider_id, "vercel");
+        assert_eq!(vercel.package.as_deref(), Some(VERCEL_PACKAGE));
+        assert_eq!(vercel.settings["baseURL"], json!(VERCEL_BASE_URL));
+        assert_eq!(vercel.settings["compatibility"]["reasoningField"], json!("reasoning"));
+        let refuseless = find(&models, "glm-5.3-abliterated");
+        assert_eq!(refuseless.provider_id, "refuseless");
+        assert_eq!(refuseless.package.as_deref(), Some(REFUSELESS_PACKAGE));
+        assert_eq!(refuseless.settings["baseURL"], json!(REFUSELESS_BASE_URL));
+        assert_eq!(refuseless.settings["provider"], json!("refuseless"));
+        assert_eq!(
+            refuseless.settings["compatibility"],
+            json!({
+                "reasoningField": "reasoning_content",
+                "maxTokensField": "max_tokens"
+            })
+        );
+        let body = serde_json::to_vec(&payload).expect("serialize");
+        assert_eq!(parse_models_dev_bytes(&body).expect("streaming parse"), models);
+    }
+
+    #[test]
     fn effort_variants_interned_synthesis_is_byte_stable() {
         // Synthesis-side dedup: repeated builds of the same efforts
         // serialize byte-identically and match the canonical shape.
@@ -2681,6 +3098,8 @@ mod tests {
     #[test]
     fn activation_for_maps_catalog_modes_not_key_presence() {
         assert_eq!(activation_for("openrouter"), "auto");
+        assert_eq!(activation_for("vercel"), "auto");
+        assert_eq!(activation_for("refuseless"), "auto");
         assert_eq!(activation_for("opencode-go"), "enabled");
         assert_eq!(activation_for("anthropic"), "active");
         assert_eq!(activation_for("custom"), "active");
@@ -3055,9 +3474,9 @@ pub fn voices_cache_path() -> std::path::PathBuf {
     cache_home().join("opencode-rust").join("voices.json")
 }
 
-/// Whether `provider_id` is one of the two supported catalog providers.
+/// Whether `provider_id` is one of the supported catalog providers.
 fn is_supported_provider(provider_id: &str) -> bool {
-    matches!(provider_id, "opencode-go" | "openrouter")
+    supported_providers().iter().any(|provider| provider.provider_id == provider_id)
 }
 
 /// Load cached models from `path` (see [`load_cached_from`]).
@@ -3070,8 +3489,8 @@ pub fn load_cached_models() -> Vec<ModelInfo> {
 ///
 /// The cache stores our own serialized `Vec<ModelInfo>` as a JSON array
 /// (not the `parse_models_dev` shape). A missing/unreadable file or
-/// malformed JSON yields an empty vec. Entries whose `provider_id` is
-/// neither `opencode-go` nor `openrouter` are dropped.
+/// malformed JSON yields an empty vec. Entries whose `provider_id` is not
+/// one of the supported catalog providers are dropped.
 #[must_use]
 pub fn load_cached_from(path: &std::path::Path) -> Vec<ModelInfo> {
     let Ok(contents) = std::fs::read_to_string(path) else {

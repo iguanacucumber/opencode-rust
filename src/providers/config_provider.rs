@@ -152,6 +152,12 @@ pub const GOOGLE_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis
 /// `settings.apiVersion` (matches the upstream Azure provider default).
 pub const AZURE_DEFAULT_API_VERSION: &str = "v1";
 
+/// Vercel AI Gateway endpoint used by the `vercel` provider.
+pub const VERCEL_GATEWAY_BASE_URL: &str = "https://ai-gateway.vercel.sh/v1";
+
+/// Refuseless API endpoint used by the `refuseless` provider.
+pub const REFUSELESS_BASE_URL: &str = "https://api.refuseless.com/v1";
+
 /// Default Google Cloud Vertex AI location when neither config nor env names one.
 pub const VERTEX_DEFAULT_LOCATION: &str = "us-central1";
 
@@ -215,6 +221,11 @@ pub enum Transport {
     /// AWS Bedrock Mantle `OpenAI`-compatible chat completions (`POST
     /// {baseURL}/chat/completions`, Bedrock API key bearer or SigV4).
     BedrockMantle,
+    /// Vercel AI Gateway, choosing chat completions, Anthropic Messages, or
+    /// Responses per model id.
+    VercelGateway,
+    /// `OpenAI` Responses API (`POST {baseURL}/responses`).
+    OpenAiResponses,
 }
 
 impl Transport {
@@ -226,7 +237,9 @@ impl Transport {
             return Some(Self::ChatCompletions);
         };
         let package = package.to_ascii_lowercase();
-        if package.contains("vertex") {
+        if package.contains("vercel-ai-gateway") || package.contains("@ai-sdk/gateway") {
+            Some(Self::VercelGateway)
+        } else if package.contains("vertex") {
             Some(Self::GoogleVertex)
         } else if package.contains("mantle") {
             Some(Self::BedrockMantle)
@@ -255,12 +268,30 @@ impl Transport {
     fn default_base_url(self) -> Option<&'static str> {
         match self {
             Self::GoogleGenerateContent => Some(GOOGLE_DEFAULT_BASE_URL),
+            Self::VercelGateway => Some(VERCEL_GATEWAY_BASE_URL),
             _ => None,
         }
     }
 
     fn is_aws_bedrock(self) -> bool {
         matches!(self, Self::Bedrock | Self::BedrockMantle)
+    }
+
+    /// Resolve the wire transport for one model. Vercel AI Gateway exposes
+    /// multiple protocol surfaces and picks them by model family (matching
+    /// upstream `vercelGateway` protocol selection).
+    fn for_model(self, model: &ModelInfo) -> Self {
+        if self != Self::VercelGateway {
+            return self;
+        }
+        let id = model.model_id.as_str();
+        if id.starts_with("openai/gpt-") || id.starts_with("spacexai/grok-") {
+            Self::OpenAiResponses
+        } else if id.starts_with("anthropic/") {
+            Self::AnthropicMessages
+        } else {
+            Self::ChatCompletions
+        }
     }
 }
 
@@ -276,6 +307,45 @@ fn is_bedrock_mantle_provider_id(id: &str) -> bool {
 fn is_google_vertex_provider_id(id: &str) -> bool {
     let id = id.to_ascii_lowercase();
     id == "google-vertex" || id == "google-vertex-anthropic" || id == "vertex" || id == "google-vertex-ai"
+}
+
+fn is_vercel_provider_id(id: &str) -> bool {
+    id.eq_ignore_ascii_case("vercel") || id.eq_ignore_ascii_case("vercel-ai-gateway")
+}
+
+fn is_refuseless_provider_id(id: &str) -> bool {
+    id.eq_ignore_ascii_case("refuseless")
+}
+
+fn builtin_package_for_id(id: &str) -> Option<&'static str> {
+    if is_vercel_provider_id(id) {
+        Some("@opencode/ai/providers/vercel-ai-gateway")
+    } else if is_refuseless_provider_id(id) {
+        Some("@opencode/ai/providers/openai-compatible")
+    } else {
+        None
+    }
+}
+
+fn builtin_env_api_key(id: &str) -> Option<String> {
+    let names: &[&str] = if is_vercel_provider_id(id) {
+        &["AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN"]
+    } else if is_refuseless_provider_id(id) {
+        &["REFUSELESS_API_KEY"]
+    } else {
+        return None;
+    };
+    names.iter().find_map(|name| env_nonempty(name))
+}
+
+fn builtin_base_url_env(id: &str) -> Option<String> {
+    if is_vercel_provider_id(id) {
+        credential_env_base(&["AI_GATEWAY_BASE_URL", "VERCEL_AI_GATEWAY_BASE_URL", "VERCEL_BASE_URL"])
+    } else if is_refuseless_provider_id(id) {
+        credential_env_base(&["REFUSELESS_BASE_URL"])
+    } else {
+        None
+    }
 }
 
 fn is_mantle_endpoint_setting(raw: &Value, settings: &Map<String, Value>) -> bool {
@@ -1715,9 +1785,12 @@ impl ConfigProvider {
             return None;
         }
         let settings = entry_settings(raw);
-        let package = configured_package(raw, &settings);
+        let builtin_vercel = is_vercel_provider_id(id);
+        let builtin_refuseless = is_refuseless_provider_id(id);
+        let package = configured_package(raw, &settings).or_else(|| builtin_package_for_id(id).map(str::to_owned));
         let mut transport = match package.as_deref() {
             Some(package) => Transport::from_package(Some(package))?,
+            None if builtin_vercel => Transport::VercelGateway,
             None if is_bedrock_mantle_provider_id(id) => Transport::BedrockMantle,
             None if is_google_vertex_provider_id(id) => Transport::GoogleVertex,
             None if is_bedrock_provider_id(id) => Transport::Bedrock,
@@ -1747,7 +1820,9 @@ impl ConfigProvider {
                     .then(|| credential_env_base(&["AWS_BEDROCK_BASE_URL", "BEDROCK_MANTLE_API_BASE", "BEDROCK_MANTLE_BASE_URL"]))
                     .flatten()
             })
+            .or_else(|| builtin_base_url_env(id))
             .or_else(|| transport.default_base_url().map(ToOwned::to_owned))
+            .or_else(|| builtin_refuseless.then(|| REFUSELESS_BASE_URL.to_owned()))
             .or_else(|| vertex.as_ref().map(|vertex| vertex_default_base_url(&vertex.location)))
             .or_else(|| is_mantle.then(|| mantle_default_base_url(&region)))
             .or_else(|| is_bedrock.then(|| bedrock_default_base_url(&region)))?;
@@ -1768,7 +1843,7 @@ impl ConfigProvider {
         let api_key = if is_aws {
             configured_bedrock_api_key(raw, &settings)
         } else {
-            configured_api_key(raw, &settings)
+            configured_api_key(raw, &settings).or_else(|| builtin_env_api_key(id))
         };
         let mut provider = Self::new(id, base_url, api_key, configured_headers(raw, &settings)).with_transport(transport);
         provider.integration_id = raw
@@ -1783,7 +1858,9 @@ impl ConfigProvider {
                     .map(str::trim)
                     .filter(|id| !id.is_empty())
                     .map(ToOwned::to_owned)
-            });
+            })
+            .or_else(|| builtin_vercel.then(|| "vercel".to_owned()))
+            .or_else(|| builtin_refuseless.then(|| "refuseless".to_owned()));
         provider.registry_credentials = true;
         provider.timeout = timeout;
         provider.api_version = api_version;
@@ -1917,8 +1994,9 @@ fn discovery_target(id: &str, raw: &Value) -> Option<DiscoveryTarget> {
     // Bedrock Converse has no `GET /models` endpoint on the runtime host;
     // configured models are catalogued from config definitions instead.
     // Bedrock Mantle exposes an OpenAI-compatible `/models` route and is a
-    // discovery target.
-    if provider.transport == Transport::Bedrock {
+    // discovery target. Built-in Vercel and Refuseless catalogs come from the
+    // bundled/live model catalog, so skip config-time `/models` discovery.
+    if provider.transport == Transport::Bedrock || is_vercel_provider_id(id) || is_refuseless_provider_id(id) {
         return None;
     }
     Some(DiscoveryTarget {
@@ -2844,6 +2922,19 @@ fn openai_chat_compatibility_bool(model: &ModelInfo, key: &str) -> Option<bool> 
         .and_then(|(_, value)| value.as_bool())
 }
 
+fn openai_chat_compatibility_string(model: &ModelInfo, key: &str) -> Option<String> {
+    let settings = model.settings.as_object()?;
+    let compatibility = settings
+        .iter()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case("compatibility"))
+        .and_then(|(_, value)| value.as_object())?;
+    compatibility
+        .iter()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        .and_then(|(_, value)| value.as_str())
+        .map(str::to_owned)
+}
+
 fn openai_chat_requires_assistant_after_tool(model: &ModelInfo) -> bool {
     if let Some(value) = openai_chat_compatibility_bool(model, "requireAssistantAfterTool") {
         return value;
@@ -3176,7 +3267,9 @@ fn openai_chat_body_with_messages(
     let mut body = Map::new();
     if let Some(settings) = model.settings.as_object() {
         for (key, value) in settings {
-            if RESERVED_BODY_KEYS.iter().any(|reserved| reserved.eq_ignore_ascii_case(key)) {
+            if RESERVED_BODY_KEYS.iter().any(|reserved| reserved.eq_ignore_ascii_case(key))
+                || (key.eq_ignore_ascii_case("provider") && value.is_string())
+            {
                 continue;
             }
             body.insert(key.clone(), value.clone());
@@ -3195,7 +3288,10 @@ fn openai_chat_body_with_messages(
             .filter(|output| *output > 0)
             .unwrap_or(32_000)
             .min(256_000);
-        body.insert("max_completion_tokens".into(), json!(output));
+        let max_tokens_field = openai_chat_compatibility_string(model, "maxTokensField")
+            .filter(|field| matches!(field.as_str(), "max_tokens" | "max_completion_tokens"))
+            .unwrap_or_else(|| "max_completion_tokens".to_owned());
+        body.insert(max_tokens_field, json!(output));
     }
     if tools.is_empty() {
         body.remove("tools");
@@ -5888,30 +5984,44 @@ async fn response_stream(
     let is_sse = content_type.contains("text/event-stream");
     if is_sse {
         return match transport {
-            Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::BedrockMantle => assemble_tool_calls(
-                crate::providers::sse_openai_stream_with_custom(response.bytes_stream(), custom_fields),
-            ),
+            Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::BedrockMantle | Transport::VercelGateway => {
+                assemble_tool_calls(crate::providers::sse_openai_stream_with_custom(
+                    response.bytes_stream(),
+                    custom_fields,
+                ))
+            }
+            Transport::OpenAiResponses => super::openrouter::responses_sse_stream(response.bytes_stream(), custom_fields),
             Transport::AnthropicMessages => assemble_tool_calls(sse_anthropic_stream(response.bytes_stream())),
             Transport::GoogleGenerateContent | Transport::GoogleVertex => sse_google_stream(response.bytes_stream()),
             Transport::Bedrock => unreachable!("bedrock handled above"),
+        };
+    }
+    if transport == Transport::OpenAiResponses {
+        return match response.text().await {
+            Ok(text) => Box::pin(futures_util::stream::iter(super::openrouter::responses_stream_from_bytes(
+                text.as_bytes(),
+            ))),
+            Err(error) => Box::pin(futures_util::stream::iter(vec![Err(error.into())])),
         };
     }
     match response.text().await {
         Ok(text) => {
             let events: Vec<anyhow::Result<StreamEvent>> = if text.trim_start().starts_with("data:") {
                 match transport {
-                    Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::BedrockMantle => {
+                    Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::BedrockMantle | Transport::VercelGateway => {
                         crate::providers::parse_sse_text_with_custom(&text, custom_fields)
                     }
+                    Transport::OpenAiResponses => unreachable!("handled above"),
                     Transport::AnthropicMessages => super::go::parse_anthropic_sse_line(&text),
                     Transport::GoogleGenerateContent | Transport::GoogleVertex => parse_google_sse_text(&text),
                     Transport::Bedrock => unreachable!("bedrock handled above"),
                 }
             } else {
                 match transport {
-                    Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::BedrockMantle => {
+                    Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::BedrockMantle | Transport::VercelGateway => {
                         non_stream_events_with_custom(&text, &custom_fields)
                     }
+                    Transport::OpenAiResponses => unreachable!("handled above"),
                     Transport::AnthropicMessages => anthropic_non_stream_events(&text),
                     Transport::GoogleGenerateContent | Transport::GoogleVertex => google_non_stream_events(&text),
                     Transport::Bedrock => unreachable!("bedrock handled above"),
@@ -5919,9 +6029,12 @@ async fn response_stream(
             };
             let stream = Box::pin(futures_util::stream::iter(events));
             match transport {
-                Transport::ChatCompletions | Transport::AzureChatCompletions | Transport::AnthropicMessages | Transport::BedrockMantle => {
-                    assemble_tool_calls(stream)
-                }
+                Transport::ChatCompletions
+                | Transport::AzureChatCompletions
+                | Transport::AnthropicMessages
+                | Transport::BedrockMantle
+                | Transport::VercelGateway => assemble_tool_calls(stream),
+                Transport::OpenAiResponses => stream,
                 Transport::GoogleGenerateContent | Transport::GoogleVertex => stream,
                 Transport::Bedrock => unreachable!("bedrock handled above"),
             }
@@ -6100,8 +6213,9 @@ impl ConfigProvider {
                 }
             };
             let mut anthropic_betas: Vec<&'static str> = Vec::new();
-            let (request_body, url) = match self.transport {
-                Transport::ChatCompletions => (
+            let route = self.transport.for_model(model);
+            let (request_body, url) = match route {
+                Transport::ChatCompletions | Transport::VercelGateway => (
                     build_chat_body(messages.take().unwrap_or_default())?,
                     join_base_path(&self.base_url, CHAT_COMPLETIONS_PATH),
                 ),
@@ -6110,6 +6224,41 @@ impl ConfigProvider {
                         .with_context(|| format!("build config anthropic request body for model {}", model.model_id))?;
                     anthropic_betas = crate::providers::required_anthropic_betas(&body);
                     (serialize(body)?, anthropic_messages_url(&self.base_url))
+                }
+                Transport::OpenAiResponses => {
+                    let owned: Vec<ChatMessage> = messages
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|message| (**message).clone())
+                        .collect();
+                    let mut response_model = model.clone();
+                    let mut cleaned_settings = (*model.settings).clone();
+                    if let Some(settings) = cleaned_settings.as_object_mut() {
+                        for key in [
+                            "baseURL",
+                            "baseUrl",
+                            "base_url",
+                            "apiKey",
+                            "api_key",
+                            "headers",
+                            "package",
+                            "npm",
+                            "api",
+                            "env",
+                            "options",
+                            "compatibility",
+                            "body",
+                            "timeout",
+                            "provider",
+                        ] {
+                            settings.remove(key);
+                        }
+                    }
+                    response_model.settings = cleaned_settings.into();
+                    let body = super::openrouter::build_responses_body(&response_model, &owned, tools)
+                        .with_context(|| format!("build config responses request body for model {}", model.model_id))?;
+                    (serialize(body)?, join_base_path(&self.base_url, "/responses"))
                 }
                 Transport::GoogleGenerateContent => {
                     let body = build_google_body(model, messages.as_deref().unwrap_or(&[]), tools)
@@ -6173,7 +6322,7 @@ impl ConfigProvider {
                     }
                 }
             }
-            if self.transport == Transport::AnthropicMessages && !anthropic_betas.is_empty() {
+            if route == Transport::AnthropicMessages && !anthropic_betas.is_empty() {
                 crate::providers::merge_beta_header(&mut headers, &anthropic_betas);
             }
             for (name, value) in [
@@ -6194,8 +6343,16 @@ impl ConfigProvider {
                 }
             }
             let api_key = self.resolved_api_key();
-            match self.transport {
-                Transport::ChatCompletions => {
+            let vercel_bearer = matches!(self.transport, Transport::VercelGateway | Transport::OpenAiResponses);
+            match route {
+                Transport::ChatCompletions | Transport::VercelGateway => {
+                    if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty())
+                        && !has_header(&headers, "Authorization")
+                    {
+                        push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
+                    }
+                }
+                Transport::OpenAiResponses => {
                     if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty())
                         && !has_header(&headers, "Authorization")
                     {
@@ -6203,7 +6360,13 @@ impl ConfigProvider {
                     }
                 }
                 Transport::AnthropicMessages => {
-                    if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty())
+                    if vercel_bearer {
+                        if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty())
+                            && !has_header(&headers, "Authorization")
+                        {
+                            push_header(&mut headers, "Authorization", &format!("Bearer {key}"));
+                        }
+                    } else if let Some(key) = api_key.as_deref().filter(|key| !key.is_empty())
                         && !has_header(&headers, "x-api-key")
                     {
                         push_header(&mut headers, "x-api-key", key);
@@ -6314,7 +6477,7 @@ impl ConfigProvider {
                     &format!("config provider {}", self.id),
                 ));
             }
-            Ok(response_stream(response, self.transport, custom_fields).await)
+            Ok(response_stream(response, route, custom_fields).await)
         })
     }
 }
@@ -10711,5 +10874,106 @@ mod tests {
             content_type.starts_with("multipart/form-data; boundary="),
             "content-type: {content_type}"
         );
+    }
+}
+
+#[cfg(test)]
+mod new_provider_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn model(provider: &str, id: &str, settings: Value) -> ModelInfo {
+        ModelInfo {
+            id: id.into(),
+            model_id: id.into(),
+            provider_id: provider.into(),
+            model_type: "chat".into(),
+            family: None,
+            name: id.into(),
+            package: None,
+            settings: settings.into(),
+            headers: BTreeMap::new().into(),
+            capabilities: json!({"tools": true}).into(),
+            variants: Arc::from([]),
+            cost: None,
+            limit: Some(json!({"output": 4096}).into()),
+            enabled: true,
+            status: None,
+        }
+    }
+
+    #[test]
+    fn builtin_vercel_and_refuseless_providers_default_to_gateway_endpoints() {
+        let vercel = ConfigProvider::from_config("vercel", &json!({})).expect("vercel provider");
+        assert_eq!(vercel.id, "vercel");
+        assert_eq!(vercel.transport, Transport::VercelGateway);
+        assert_eq!(vercel.base_url, VERCEL_GATEWAY_BASE_URL);
+        assert_eq!(vercel.integration_id(), "vercel");
+
+        let refuseless = ConfigProvider::from_config("refuseless", &json!({})).expect("refuseless provider");
+        assert_eq!(refuseless.id, "refuseless");
+        assert_eq!(refuseless.transport, Transport::ChatCompletions);
+        assert_eq!(refuseless.base_url, REFUSELESS_BASE_URL);
+        assert_eq!(refuseless.integration_id(), "refuseless");
+    }
+
+    #[test]
+    fn vercel_legacy_config_uses_gateway_transport_and_preserves_base_url() {
+        let provider = ConfigProvider::from_config(
+            "vercel",
+            &json!({
+                "npm": "@ai-sdk/gateway",
+                "options": {"apiKey": "vck_test", "baseURL": "http://127.0.0.1:9/v1"}
+            }),
+        )
+        .expect("vercel config provider");
+        assert_eq!(provider.transport, Transport::VercelGateway);
+        assert_eq!(provider.base_url, "http://127.0.0.1:9/v1");
+        assert_eq!(provider.api_key.as_deref(), Some("vck_test"));
+        assert_eq!(provider.integration_id(), "vercel");
+    }
+
+    #[test]
+    fn vercel_gateway_model_families_select_matching_protocols() {
+        let transport = Transport::VercelGateway;
+        assert_eq!(
+            transport.for_model(&model("vercel", "zai/glm-5.3", json!({}))),
+            Transport::ChatCompletions
+        );
+        assert_eq!(
+            transport.for_model(&model("vercel", "anthropic/claude-sonnet-5", json!({}))),
+            Transport::AnthropicMessages
+        );
+        assert_eq!(
+            transport.for_model(&model("vercel", "openai/gpt-5.4", json!({}))),
+            Transport::OpenAiResponses
+        );
+        assert_eq!(
+            transport.for_model(&model("vercel", "spacexai/grok-4", json!({}))),
+            Transport::OpenAiResponses
+        );
+    }
+
+    #[test]
+    fn refuseless_chat_body_uses_max_tokens_and_drops_internal_settings() {
+        let model = model(
+            "refuseless",
+            "glm-5.3-abliterated",
+            json!({
+                "baseURL": REFUSELESS_BASE_URL,
+                "provider": "refuseless",
+                "compatibility": {
+                    "reasoningField": "reasoning_content",
+                    "maxTokensField": "max_tokens"
+                }
+            }),
+        );
+        let body = build_body(&model, &[ChatMessage::text("user", "hi")], &[]).expect("body");
+        assert_eq!(body["max_tokens"], json!(4096));
+        assert!(body.get("max_completion_tokens").is_none());
+        for dropped in ["baseURL", "provider", "compatibility"] {
+            assert!(body.get(dropped).is_none(), "{dropped} leaked into the body: {body}");
+        }
     }
 }

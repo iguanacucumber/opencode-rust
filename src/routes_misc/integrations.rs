@@ -15,6 +15,14 @@ pub(crate) fn known_integration(id: &str) -> Option<(&'static str, Value)> {
             "OpenRouter",
             json!([{"type": "key"}, {"type": "env", "names": ["OPENROUTER_API_KEY"]}]),
         )),
+        "vercel" => Some((
+            "Vercel AI Gateway",
+            json!([{"type": "key"}, {"type": "env", "names": ["AI_GATEWAY_API_KEY"]}]),
+        )),
+        "refuseless" => Some((
+            "Refuseless",
+            json!([{"type": "key"}, {"type": "env", "names": ["REFUSELESS_API_KEY"]}]),
+        )),
         "opencode" => Some((
             "OpenCode",
             json!([{"id": "oauth", "type": "oauth", "label": "Sign in to OpenCode"}, {"type": "key"}]),
@@ -116,6 +124,24 @@ pub(crate) fn integration_info(db: &crate::storage::Db, directory: &str, id: &st
         })
         .collect();
     if let Some((name, methods)) = known_integration(id) {
+        let mut connections = connections;
+        if let Some(items) = methods.as_array() {
+            for method in items
+                .iter()
+                .filter(|method| method.get("type").and_then(Value::as_str) == Some("env"))
+            {
+                if let Some(names) = method.get("names").and_then(Value::as_array) {
+                    for env_name in names.iter().filter_map(Value::as_str) {
+                        if std::env::var(env_name).ok().is_some_and(|value| !value.trim().is_empty()) {
+                            let connection = json!({"type": "env", "name": env_name});
+                            if !connections.contains(&connection) {
+                                connections.push(connection);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return Some(json!({"id": id, "name": name, "methods": methods, "connections": connections}));
     }
     let (_, name) = mcp_integrations_for(directory).into_iter().find(|(mid, _)| mid == id)?;
@@ -195,6 +221,8 @@ pub(crate) async fn integration_list(
     let mut data: Vec<Value> = [
         "openrouter",
         "opencode",
+        "vercel",
+        "refuseless",
         "openai",
         "exa",
         "firecrawl",
@@ -3711,5 +3739,21 @@ pub(crate) async fn vcs_init(
             crate::types::err_body("UnknownError", &format!("git init unavailable: {e}"), Vec::new()),
         )
         .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod new_provider_integration_tests {
+    use super::*;
+
+    #[test]
+    fn known_integrations_include_vercel_and_refuseless() {
+        let (name, methods) = known_integration("vercel").expect("vercel integration");
+        assert_eq!(name, "Vercel AI Gateway");
+        assert_eq!(methods, json!([{"type": "key"}, {"type": "env", "names": ["AI_GATEWAY_API_KEY"]}]));
+
+        let (name, methods) = known_integration("refuseless").expect("refuseless integration");
+        assert_eq!(name, "Refuseless");
+        assert_eq!(methods, json!([{"type": "key"}, {"type": "env", "names": ["REFUSELESS_API_KEY"]}]));
     }
 }

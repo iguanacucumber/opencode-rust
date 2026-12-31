@@ -2469,7 +2469,7 @@ pub fn parse_responses_sse(data: &str) -> Vec<anyhow::Result<StreamEvent>> {
 /// fed to one long-lived [`ResponsesSseParser`] (so the preceding `event:`
 /// line and function-call tracking survive chunk boundaries), and any
 /// unterminated tail is flushed at end of stream.
-fn responses_sse_stream<S>(stream: S, custom_fields: std::collections::HashMap<String, String>) -> BoxStream
+pub(crate) fn responses_sse_stream<S>(stream: S, custom_fields: std::collections::HashMap<String, String>) -> BoxStream
 where
     S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
 {

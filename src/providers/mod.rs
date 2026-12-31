@@ -532,9 +532,9 @@ pub(crate) fn add_provider_identity(provider_id: &str, package: &str, settings: 
     }
 }
 
-pub fn provider_infos() -> Vec<ProviderInfo> {
-    vec![
-        ProviderInfo {
+pub(crate) fn builtin_provider_info(id: &str) -> Option<ProviderInfo> {
+    match id {
+        "openrouter" => Some(ProviderInfo {
             id: "openrouter".into(),
             integration_id: Some("openrouter".into()),
             name: "OpenRouter".into(),
@@ -545,8 +545,8 @@ pub fn provider_infos() -> Vec<ProviderInfo> {
                 ("HTTP-Referer".into(), "https://opencode.ai/".into()),
                 ("X-Title".into(), "opencode".into()),
             ]),
-        },
-        ProviderInfo {
+        }),
+        "opencode-go" => Some(ProviderInfo {
             id: "opencode-go".into(),
             integration_id: Some("opencode".into()),
             name: "OpenCode Go".into(),
@@ -554,8 +554,34 @@ pub fn provider_infos() -> Vec<ProviderInfo> {
             package: Some("@opencode/ai/providers/openai-compatible".into()),
             settings: serde_json::json!({"baseURL":"https://opencode.ai/inference/go/openai/v1"}),
             headers: BTreeMap::new(),
-        },
-    ]
+        }),
+        "vercel" => Some(ProviderInfo {
+            id: "vercel".into(),
+            integration_id: Some("vercel".into()),
+            name: "Vercel AI Gateway".into(),
+            activation: Some(crate::catalog::activation_for("vercel").into()),
+            package: Some("@opencode/ai/providers/vercel-ai-gateway".into()),
+            settings: serde_json::json!({"baseURL":"https://ai-gateway.vercel.sh/v1"}),
+            headers: BTreeMap::new(),
+        }),
+        "refuseless" => Some(ProviderInfo {
+            id: "refuseless".into(),
+            integration_id: Some("refuseless".into()),
+            name: "Refuseless".into(),
+            activation: Some(crate::catalog::activation_for("refuseless").into()),
+            package: Some("@opencode/ai/providers/openai-compatible".into()),
+            settings: serde_json::json!({"baseURL":"https://api.refuseless.com/v1"}),
+            headers: BTreeMap::new(),
+        }),
+        _ => None,
+    }
+}
+
+pub fn provider_infos() -> Vec<ProviderInfo> {
+    ["openrouter", "opencode-go", "vercel", "refuseless"]
+        .into_iter()
+        .filter_map(builtin_provider_info)
+        .collect()
 }
 
 /// Provider infos defined in a merged `opencode.json` config value
@@ -574,6 +600,7 @@ pub fn config_provider_infos(cfg: &Value) -> Vec<ProviderInfo> {
             if id.is_empty() || !provider.is_object() {
                 continue;
             }
+            let builtin = builtin_provider_info(id);
             let mut headers = BTreeMap::new();
             if let Some(map) = provider.get("headers").and_then(Value::as_object) {
                 for (key, value) in map {
@@ -582,80 +609,77 @@ pub fn config_provider_infos(cfg: &Value) -> Vec<ProviderInfo> {
                     }
                 }
             }
-            let settings = provider
-                .get("settings")
-                .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
-                .cloned()
-                .or_else(|| {
-                    provider
-                        .get("baseURL")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(|base_url| serde_json::json!({"baseURL": base_url}))
-                })
-                .unwrap_or_else(|| serde_json::json!({}));
-            let package = provider
+            let mut settings_map = serde_json::Map::new();
+            if let Some(options) = provider.get("options").and_then(Value::as_object) {
+                for (key, value) in options {
+                    if !key.eq_ignore_ascii_case("headers") && !key.eq_ignore_ascii_case("body") {
+                        settings_map.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            if let Some(settings) = provider.get("settings").and_then(Value::as_object) {
+                for (key, value) in settings {
+                    settings_map.insert(key.clone(), value.clone());
+                }
+            }
+            if !settings_map
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("baseURL") || key.eq_ignore_ascii_case("base_url"))
+                && let Some(base_url) = provider
+                    .get("baseURL")
+                    .or_else(|| provider.get("base_url"))
+                    .or_else(|| provider.get("api"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                settings_map.insert("baseURL".to_owned(), Value::String(base_url.to_owned()));
+            }
+            if let Some(builtin) = &builtin
+                && let Some(builtin_settings) = builtin.settings.as_object()
+            {
+                for (key, value) in builtin_settings {
+                    if !settings_map.keys().any(|existing| existing.eq_ignore_ascii_case(key)) {
+                        settings_map.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            let mut settings = Value::Object(settings_map);
+            let explicit_package = provider
                 .get("package")
+                .or_else(|| provider.get("npm"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(normalize_package_name);
+            let package = explicit_package.or_else(|| builtin.as_ref().and_then(|info| info.package.clone()));
             if let Some(package) = package.as_deref() {
-                let mut settings = settings;
                 add_provider_identity(id, package, &mut settings);
-                let info = ProviderInfo {
-                    id: id.clone(),
-                    integration_id: provider
-                        .get("integrationID")
-                        .or_else(|| provider.get("integrationId"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_owned()),
-                    name: provider
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map_or_else(|| id.clone(), |s| s.to_owned()),
-                    activation: Some(
-                        provider
-                            .get("activation")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("enabled")
-                            .to_owned(),
-                    ),
-                    package: Some(package.to_owned()),
-                    settings,
-                    headers,
-                };
-                if let Some(existing) = infos.iter_mut().find(|existing: &&mut ProviderInfo| existing.id == info.id) {
-                    *existing = info;
-                } else {
-                    infos.push(info);
-                }
-                continue;
             }
+            let integration_id = provider
+                .get("integrationID")
+                .or_else(|| provider.get("integrationId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_owned())
+                .or_else(|| builtin.as_ref().and_then(|info| info.integration_id.clone()));
+            let name = provider
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_owned())
+                .or_else(|| builtin.as_ref().map(|info| info.name.clone()))
+                .unwrap_or_else(|| id.clone());
+            let activation = provider
+                .get("activation")
+                .and_then(|value| value.as_str().or_else(|| value.get("activation").and_then(Value::as_str)))
+                .filter(|s| !s.is_empty())
+                .unwrap_or("enabled")
+                .to_owned();
             let info = ProviderInfo {
                 id: id.clone(),
-                integration_id: provider
-                    .get("integrationID")
-                    .or_else(|| provider.get("integrationId"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_owned()),
-                name: provider
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map_or_else(|| id.clone(), |s| s.to_owned()),
-                activation: Some(
-                    provider
-                        .get("activation")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("enabled")
-                        .to_owned(),
-                ),
-                package: None,
+                integration_id,
+                name,
+                activation: Some(activation),
+                package,
                 settings,
                 headers,
             };
@@ -995,6 +1019,11 @@ pub fn build_registry() -> Registry {
     // env-presence decides live providers; always register so /api/model lists them
     providers.push(Arc::new(openrouter::OpenRouterProvider::from_env()));
     providers.push(Arc::new(go::GoProvider::from_env()));
+    for id in ["vercel", "refuseless"] {
+        if let Some(provider) = config_provider::ConfigProvider::from_config(id, &serde_json::json!({})) {
+            providers.push(Arc::new(provider.with_registry_credentials()));
+        }
+    }
     Registry {
         providers,
         infos: provider_infos(),
@@ -6200,5 +6229,94 @@ mod json_body_tests {
         let small = serialize_json_chunks(json!({})).expect("empty object");
         assert_eq!(small.len(), 2);
         assert_eq!(small.concat(), b"{}");
+    }
+}
+
+#[cfg(test)]
+mod new_provider_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn builtin_provider_infos_include_vercel_and_refuseless() {
+        let infos = provider_infos();
+        let vercel = infos.iter().find(|info| info.id == "vercel").expect("vercel provider info");
+        assert_eq!(vercel.name, "Vercel AI Gateway");
+        assert_eq!(vercel.integration_id.as_deref(), Some("vercel"));
+        assert_eq!(vercel.activation.as_deref(), Some("auto"));
+        assert_eq!(vercel.package.as_deref(), Some("@opencode/ai/providers/vercel-ai-gateway"));
+        assert_eq!(vercel.settings["baseURL"], json!("https://ai-gateway.vercel.sh/v1"));
+
+        let refuseless = infos.iter().find(|info| info.id == "refuseless").expect("refuseless provider info");
+        assert_eq!(refuseless.name, "Refuseless");
+        assert_eq!(refuseless.integration_id.as_deref(), Some("refuseless"));
+        assert_eq!(refuseless.activation.as_deref(), Some("auto"));
+        assert_eq!(refuseless.package.as_deref(), Some("@opencode/ai/providers/openai-compatible"));
+        assert_eq!(refuseless.settings["baseURL"], json!("https://api.refuseless.com/v1"));
+    }
+
+    #[test]
+    fn legacy_vercel_config_info_matches_native_provider_shape() {
+        let infos = config_provider_infos(&json!({
+            "provider": {
+                "vercel": {
+                    "npm": "@ai-sdk/gateway",
+                    "options": {"apiKey": "vck_test"}
+                }
+            }
+        }));
+        assert_eq!(infos.len(), 1);
+        let info = &infos[0];
+        assert_eq!(info.id, "vercel");
+        assert_eq!(info.name, "Vercel AI Gateway");
+        assert_eq!(info.integration_id.as_deref(), Some("vercel"));
+        assert_eq!(info.activation.as_deref(), Some("enabled"));
+        assert_eq!(info.package.as_deref(), Some("@opencode/ai/providers/vercel-ai-gateway"));
+        assert_eq!(
+            info.settings,
+            json!({
+                "apiKey": "vck_test",
+                "baseURL": "https://ai-gateway.vercel.sh/v1"
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_refuseless_config_info_merges_builtin_defaults() {
+        let infos = config_provider_infos(&json!({
+            "provider": {
+                "refuseless": {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "options": {
+                        "apiKey": "ref_test",
+                        "baseURL": "http://127.0.0.1:9/v1"
+                    }
+                }
+            }
+        }));
+        assert_eq!(infos.len(), 1);
+        let info = &infos[0];
+        assert_eq!(info.id, "refuseless");
+        assert_eq!(info.name, "Refuseless");
+        assert_eq!(info.integration_id.as_deref(), Some("refuseless"));
+        assert_eq!(info.activation.as_deref(), Some("enabled"));
+        assert_eq!(info.package.as_deref(), Some("@opencode/ai/providers/openai-compatible"));
+        assert_eq!(
+            info.settings,
+            json!({
+                "apiKey": "ref_test",
+                "baseURL": "http://127.0.0.1:9/v1",
+                "provider": "refuseless"
+            })
+        );
+    }
+
+    #[test]
+    fn build_registry_registers_vercel_and_refuseless_dispatch() {
+        let registry = build_registry();
+        assert!(registry.get("vercel").is_some(), "vercel provider registered");
+        assert!(registry.get("refuseless").is_some(), "refuseless provider registered");
+        assert!(registry.model("vercel", "zai/glm-5.3").is_some());
+        assert!(registry.model("refuseless", "glm-5.3-abliterated").is_some());
     }
 }
