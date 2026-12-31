@@ -195,6 +195,8 @@ Provider keys come from the environment (or the credential API):
 
   export OPENCODE_API_KEY=...       # OpenCode Go
   export OPENROUTER_API_KEY=...     # OpenRouter
+  export AI_GATEWAY_API_KEY=...     # Vercel AI Gateway / Token Pass
+  export REFUSELESS_API_KEY=...     # Refuseless AI
 
 CLI client (same binary, talks to a running server)
 ---------------------------------------------------
