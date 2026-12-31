@@ -10,6 +10,7 @@
 #        the repo root; with --skip-build this is the dry-run hook)
 #      DIST_DIR      parent dir for the package dir (default
 #        <repo>/dist; relative paths resolve against the repo root)
+#      RELEASE_VERSION package label override (default Cargo.toml version)
 #      TARGET_TRIPLE target triple for the package dir name (default:
 #        rustc host triple; labels the dir only, it does not select a
 #        different build/target directory -- point BIN at the binary
@@ -84,7 +85,7 @@ if [ "$CREATE_TAR" = 1 ]; then
 fi
 
 # Version from Cargo.toml: the [package] version key (first match there).
-VERSION="$(awk '
+CARGO_VERSION="$(awk '
 	/^\[package\]/ { inpkg=1; next }
 	/^\[/ { inpkg=0 }
 	inpkg && /^version[ \t]*=/ {
@@ -95,10 +96,11 @@ VERSION="$(awk '
 		exit
 	}
 ' "$ROOT/Cargo.toml")"
-if [ -z "$VERSION" ]; then
+if [ -z "$CARGO_VERSION" ]; then
 	printf 'package-release: could not parse [package] version from %s/Cargo.toml\n' "$ROOT" >&2
 	exit 1
 fi
+VERSION="${RELEASE_VERSION:-$CARGO_VERSION}"
 
 # Target triple: TARGET_TRIPLE override, else rustc host (`rustc -vV`).
 TRIPLE="${TARGET_TRIPLE:-}"
@@ -215,7 +217,7 @@ Environment variables: server (OPENCODE_RUST_*)
   OPENCODE_RUST_PASSWORD    require Basic opencode:<password> on /api/*
                             (server also accepts OPENCODE_SERVER_PASSWORD,
                             OPENCODE_PASSWORD as fallbacks)
-  OPENCODE_RUST_VERSION     /api/info version override (default $VERSION)
+  OPENCODE_RUST_VERSION     /api/info version override (default $CARGO_VERSION)
   OPENCODE_RUST_CHANNEL     dev/latest flag-default channel (unset by default)
   OPENCODE_RUST_MAX_STEPS   max provider/tool-loop iterations (default 50)
 
