@@ -17,7 +17,7 @@ pub(crate) fn known_integration(id: &str) -> Option<(&'static str, Value)> {
         )),
         "vercel" => Some((
             "Vercel AI Gateway",
-            json!([{"type": "key"}, {"type": "env", "names": ["AI_GATEWAY_API_KEY"]}]),
+            json!([{"type": "key"}, {"type": "env", "names": ["AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN"]}]),
         )),
         "refuseless" => Some((
             "Refuseless",
@@ -3750,7 +3750,10 @@ mod new_provider_integration_tests {
     fn known_integrations_include_vercel_and_refuseless() {
         let (name, methods) = known_integration("vercel").expect("vercel integration");
         assert_eq!(name, "Vercel AI Gateway");
-        assert_eq!(methods, json!([{"type": "key"}, {"type": "env", "names": ["AI_GATEWAY_API_KEY"]}]));
+        assert_eq!(
+            methods,
+            json!([{"type": "key"}, {"type": "env", "names": ["AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN"]}])
+        );
 
         let (name, methods) = known_integration("refuseless").expect("refuseless integration");
         assert_eq!(name, "Refuseless");

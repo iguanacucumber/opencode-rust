@@ -4202,7 +4202,7 @@ pub fn build_anthropic_body<M: Borrow<ChatMessage>>(model: &ModelInfo, messages:
     if let Some(settings) = model.settings.as_object() {
         for (key, value) in settings {
             let managed = ANTHROPIC_MANAGED_BODY_KEYS.iter().any(|managed| managed.eq_ignore_ascii_case(key));
-            if !managed && !is_provider_setting_key(key) {
+            if !managed && !is_provider_setting_key(key) && !crate::providers::is_anthropic_reasoning_setting_key(key) {
                 body.insert(key.clone(), value.clone());
             }
         }
@@ -4229,6 +4229,7 @@ pub fn build_anthropic_body<M: Borrow<ChatMessage>>(model: &ModelInfo, messages:
             .collect();
         body.insert("tools".into(), Value::Array(tools));
     }
+    crate::providers::apply_anthropic_reasoning_settings(model, &mut body);
     crate::providers::apply_anthropic_thinking_default(model, &mut body);
     Ok(Value::Object(body))
 }
@@ -5998,8 +5999,9 @@ async fn response_stream(
     }
     if transport == Transport::OpenAiResponses {
         return match response.text().await {
-            Ok(text) => Box::pin(futures_util::stream::iter(super::openrouter::responses_stream_from_bytes(
-                text.as_bytes(),
+            Ok(text) => Box::pin(futures_util::stream::iter(super::openrouter::responses_non_stream_events(
+                &text,
+                &custom_fields,
             ))),
             Err(error) => Box::pin(futures_util::stream::iter(vec![Err(error.into())])),
         };
@@ -6235,25 +6237,10 @@ impl ConfigProvider {
                     let mut response_model = model.clone();
                     let mut cleaned_settings = (*model.settings).clone();
                     if let Some(settings) = cleaned_settings.as_object_mut() {
-                        for key in [
-                            "baseURL",
-                            "baseUrl",
-                            "base_url",
-                            "apiKey",
-                            "api_key",
-                            "headers",
-                            "package",
-                            "npm",
-                            "api",
-                            "env",
-                            "options",
-                            "compatibility",
-                            "body",
-                            "timeout",
-                            "provider",
-                        ] {
-                            settings.remove(key);
-                        }
+                        settings.retain(|key, _| {
+                            !RESERVED_BODY_KEYS.iter().any(|reserved| reserved.eq_ignore_ascii_case(key))
+                                && !key.eq_ignore_ascii_case("provider")
+                        });
                     }
                     response_model.settings = cleaned_settings.into();
                     let body = super::openrouter::build_responses_body(&response_model, &owned, tools)
@@ -7638,6 +7625,125 @@ mod tests {
             "",
         ]
         .join("\n")
+    }
+
+    fn vercel_test_model(provider: &str, id: &str, settings: Value) -> ModelInfo {
+        ModelInfo {
+            id: id.into(),
+            model_id: id.into(),
+            provider_id: provider.into(),
+            model_type: "chat".into(),
+            family: None,
+            name: id.into(),
+            package: None,
+            settings: settings.into(),
+            headers: BTreeMap::new().into(),
+            capabilities: json!({"tools": true}).into(),
+            variants: Arc::from([]),
+            cost: None,
+            limit: Some(json!({"output": 4096}).into()),
+            enabled: true,
+            status: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn vercel_responses_non_stream_reply_emits_text_and_tool_calls() {
+        let reply = json!({
+            "id": "resp_1",
+            "status": "completed",
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Hello from Vercel"}]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "lookup",
+                    "arguments": "{\"q\":\"x\"}"
+                }
+            ],
+            "usage": {"input_tokens": 3, "output_tokens": 2}
+        });
+        let server = spawn_fake_server(200, "OK", "application/json", reply.to_string());
+        let provider = ConfigProvider::from_config(
+            "vercel",
+            &json!({"options": {"apiKey": "vck_test", "baseURL": server.base_url.clone()}}),
+        )
+        .expect("vercel provider");
+        let model = vercel_test_model(
+            "vercel",
+            "openai/gpt-5.4",
+            json!({"baseURL": server.base_url, "fetchModels": false}),
+        );
+        let messages = [ChatMessage::text("user", "hello")];
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-vercel", &[])
+            .await
+            .expect("stream_chat succeeds");
+        let events = collect(stream).await;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::TextDelta(text) if text == "Hello from Vercel")),
+            "non-stream reply text must surface: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                StreamEvent::ToolCallDelta { id: Some(id), name: Some(name), args_delta, .. }
+                    if id == "call_1" && name == "lookup" && args_delta == "{\"q\":\"x\"}"
+            )),
+            "non-stream reply tool call must surface: {events:?}"
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::Done { finish_reason: Some(reason) } if reason == "tool_calls"
+        )));
+        assert!(events.iter().any(|event| matches!(event, StreamEvent::Usage(_))));
+        let captured = server.captured_body();
+        assert_eq!(captured["stream"], json!(true));
+        assert!(
+            captured.get("fetchModels").is_none(),
+            "provider config keys must not leak into responses body: {captured}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vercel_responses_body_drops_all_provider_setting_keys() {
+        let server = spawn_fake_server(200, "OK", "application/json", "{}".into());
+        let provider = ConfigProvider::from_config(
+            "vercel",
+            &json!({"options": {"apiKey": "vck_test", "baseURL": server.base_url.clone()}}),
+        )
+        .expect("vercel provider");
+        let mut model = vercel_test_model(
+            "vercel",
+            "openai/gpt-5.4",
+            json!({
+                "baseURL": server.base_url,
+                "fetchModels": false,
+                "apiVersion": "v1",
+                "region": "us-east-1",
+                "endpoint": "https://example.test",
+                "project": "proj",
+                "provider": "vercel"
+            }),
+        );
+        model.limit = Some(json!({"output": 4096}).into());
+        let messages = [ChatMessage::text("user", "hello")];
+        let stream = provider
+            .stream_chat(&model, &messages, &[], "session-vercel", &[])
+            .await
+            .expect("stream_chat succeeds");
+        let _ = collect(stream).await;
+        let captured = server.captured_body();
+        for dropped in ["baseURL", "fetchModels", "apiVersion", "region", "endpoint", "project", "provider"] {
+            assert!(captured.get(dropped).is_none(), "{dropped} leaked into responses body: {captured}");
+        }
+        assert_eq!(captured["model"], json!("openai/gpt-5.4"));
     }
 
     async fn collect_results(stream: BoxStream) -> Vec<anyhow::Result<StreamEvent>> {

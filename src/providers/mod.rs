@@ -533,7 +533,8 @@ pub(crate) fn add_provider_identity(provider_id: &str, package: &str, settings: 
 }
 
 pub(crate) fn builtin_provider_info(id: &str) -> Option<ProviderInfo> {
-    match id {
+    let lower = id.to_ascii_lowercase();
+    match lower.as_str() {
         "openrouter" => Some(ProviderInfo {
             id: "openrouter".into(),
             integration_id: Some("openrouter".into()),
@@ -555,8 +556,8 @@ pub(crate) fn builtin_provider_info(id: &str) -> Option<ProviderInfo> {
             settings: serde_json::json!({"baseURL":"https://opencode.ai/inference/go/openai/v1"}),
             headers: BTreeMap::new(),
         }),
-        "vercel" => Some(ProviderInfo {
-            id: "vercel".into(),
+        "vercel" | "vercel-ai-gateway" => Some(ProviderInfo {
+            id: id.to_owned(),
             integration_id: Some("vercel".into()),
             name: "Vercel AI Gateway".into(),
             activation: Some(crate::catalog::activation_for("vercel").into()),
@@ -565,7 +566,7 @@ pub(crate) fn builtin_provider_info(id: &str) -> Option<ProviderInfo> {
             headers: BTreeMap::new(),
         }),
         "refuseless" => Some(ProviderInfo {
-            id: "refuseless".into(),
+            id: id.to_owned(),
             integration_id: Some("refuseless".into()),
             name: "Refuseless".into(),
             activation: Some(crate::catalog::activation_for("refuseless").into()),
@@ -1379,6 +1380,23 @@ fn media_modality(mime: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether one `capabilities.input` entry covers a media modality. Catalog
+/// entries may be bare modality names (`image`, `pdf`) or concrete MIME types
+/// (`image/jpeg`, `application/pdf`).
+fn input_modality_matches(item: &str, modality: &str) -> bool {
+    let item = item.to_ascii_lowercase();
+    if item.starts_with(modality) {
+        return true;
+    }
+    match modality {
+        "image" => item.starts_with("image/"),
+        "audio" => item.starts_with("audio/"),
+        "video" => item.starts_with("video/"),
+        "pdf" => item == "application/pdf",
+        _ => false,
+    }
+}
+
 fn model_supports_media(model: &ModelInfo, mime: &str, modality: &str) -> bool {
     let capabilities = model.capabilities.as_ref();
     let inputs = capabilities
@@ -1388,7 +1406,7 @@ fn model_supports_media(model: &ModelInfo, mime: &str, modality: &str) -> bool {
     let supported = match inputs {
         Some(items) => items
             .iter()
-            .any(|item| item.as_str().is_some_and(|value| value.to_ascii_lowercase().starts_with(modality))),
+            .any(|item| item.as_str().is_some_and(|value| input_modality_matches(value, modality))),
         None => matches!(modality, "image" | "text"),
     };
     if !supported {
@@ -1907,6 +1925,91 @@ pub(crate) fn supports_thinking_block_binding(model: &ModelInfo) -> bool {
 
 fn thinking_off(thinking: &Value) -> bool {
     matches!(thinking.get("type").and_then(Value::as_str), Some("disabled" | "between_tools"))
+}
+
+/// OpenAI/OpenRouter-style reasoning settings that are consumed during
+/// lowering and must never be copied verbatim into an Anthropic Messages body
+/// (Anthropic rejects top-level `reasoning`/`reasoning_effort` fields).
+pub(crate) fn is_anthropic_reasoning_setting_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "reasoning"
+            | "reasoning_effort"
+            | "reasoningeffort"
+            | "reasoning_budget"
+            | "reasoningbudget"
+            | "budget_tokens"
+            | "budgettokens"
+            | "effort"
+    )
+}
+
+fn anthropic_reasoning_effort(settings: &Map<String, Value>) -> Option<String> {
+    let lookup = |key: &str| {
+        settings
+            .iter()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value)
+    };
+    if let Some(value) = lookup("reasoning") {
+        if let Some(text) = value.as_str().filter(|text| !text.is_empty()) {
+            return Some(text.to_owned());
+        }
+        if let Some(effort) = value.get("effort").and_then(Value::as_str).filter(|effort| !effort.is_empty()) {
+            return Some(effort.to_owned());
+        }
+    }
+    for key in ["reasoning_effort", "reasoningEffort", "effort"] {
+        if let Some(effort) = lookup(key).and_then(Value::as_str).filter(|effort| !effort.is_empty()) {
+            return Some(effort.to_owned());
+        }
+    }
+    None
+}
+
+fn anthropic_reasoning_budget(settings: &Map<String, Value>) -> Option<u64> {
+    let lookup = |key: &str| {
+        settings
+            .iter()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value)
+    };
+    let from_reasoning = lookup("reasoning").and_then(|reasoning| {
+        ["budget_tokens", "budgetTokens", "max_tokens"]
+            .iter()
+            .find_map(|key| reasoning.get(*key).and_then(Value::as_u64))
+    });
+    from_reasoning.or_else(|| {
+        ["budget_tokens", "budgetTokens"]
+            .iter()
+            .find_map(|key| lookup(key).and_then(Value::as_u64))
+    })
+}
+
+/// Translate normalized reasoning/effort settings into the Anthropic Messages
+/// fields (`thinking` for a token budget, `output_config.effort` for an effort
+/// level). Explicit `thinking`/`output_config` settings win.
+pub(crate) fn apply_anthropic_reasoning_settings(model: &ModelInfo, body: &mut Map<String, Value>) {
+    let Some(settings) = model.settings.as_object() else {
+        return;
+    };
+    if body.contains_key("thinking") {
+        return;
+    }
+    if let Some(budget) = anthropic_reasoning_budget(settings).filter(|budget| *budget > 0) {
+        body.insert("thinking".to_owned(), json!({"type": "enabled", "budget_tokens": budget}));
+        return;
+    }
+    if body.contains_key("output_config") {
+        return;
+    }
+    if let Some(effort) = anthropic_reasoning_effort(settings) {
+        let effort = effort.to_ascii_lowercase();
+        if !matches!(effort.as_str(), "none" | "disabled" | "off") {
+            let normalized = if effort == "xhigh" { "max" } else { effort.as_str() };
+            body.insert("output_config".to_owned(), json!({"effort": normalized}));
+        }
+    }
 }
 
 /// Apply Anthropic Messages / Bedrock Converse's default thinking block binding to a
@@ -6309,6 +6412,96 @@ mod new_provider_tests {
                 "provider": "refuseless"
             })
         );
+    }
+
+    #[test]
+    fn builtin_provider_info_matches_case_insensitively_and_aliases() {
+        let upper = builtin_provider_info("Vercel").expect("vercel uppercase");
+        assert_eq!(upper.id, "Vercel");
+        assert_eq!(upper.name, "Vercel AI Gateway");
+        assert_eq!(upper.integration_id.as_deref(), Some("vercel"));
+        let alias = builtin_provider_info("vercel-ai-gateway").expect("vercel alias");
+        assert_eq!(alias.name, "Vercel AI Gateway");
+        assert_eq!(alias.package.as_deref(), Some("@opencode/ai/providers/vercel-ai-gateway"));
+        let mixed = builtin_provider_info("Refuseless").expect("refuseless mixed case");
+        assert_eq!(mixed.name, "Refuseless");
+        assert_eq!(mixed.integration_id.as_deref(), Some("refuseless"));
+    }
+
+    #[test]
+    fn pdf_mime_modality_matches_application_pdf_capabilities() {
+        let mut model = ModelInfo {
+            id: "pdf-model".into(),
+            model_id: "pdf-model".into(),
+            provider_id: "custom".into(),
+            model_type: "chat".into(),
+            family: None,
+            name: "PDF Model".into(),
+            package: None,
+            settings: json!({}).into(),
+            headers: std::collections::BTreeMap::new().into(),
+            capabilities: json!({"tools": true, "input": ["text", "application/pdf"]}).into(),
+            variants: Arc::from([]),
+            cost: None,
+            limit: None,
+            enabled: true,
+            status: None,
+        };
+        let mut messages = vec![ChatMessage {
+            role: "user".into(),
+            content: Some(json!([{
+                "type": "file",
+                "uri": "data:application/pdf;base64,JVBERi0xLjc=",
+                "mime": "application/pdf",
+                "name": "brief.pdf"
+            }])),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }];
+        filter_unsupported_media(&mut messages, &model);
+        let part = &messages[0].content.as_ref().unwrap()[0];
+        assert_eq!(part["type"], "file", "supported PDF must not be replaced: {part}");
+        assert!(model_supports_media(&model, "application/pdf", "pdf"));
+        assert!(!model_supports_media(&model, "image/png", "image"));
+        model.capabilities = json!({"tools": true, "input": ["text", "image"]}).into();
+        assert!(!model_supports_media(&model, "application/pdf", "pdf"));
+        assert!(model_supports_media(&model, "image/jpeg", "image"));
+    }
+
+    #[test]
+    fn anthropic_body_translates_reasoning_effort_and_budget() {
+        let mut model = ModelInfo {
+            id: "claude".into(),
+            model_id: "claude-sonnet-5".into(),
+            provider_id: "custom".into(),
+            model_type: "chat".into(),
+            family: None,
+            name: "Claude".into(),
+            package: None,
+            settings: json!({"reasoning": {"effort": "high"}, "reasoning_effort": "high"}).into(),
+            headers: std::collections::BTreeMap::new().into(),
+            capabilities: json!({"tools": true}).into(),
+            variants: Arc::from([]),
+            cost: None,
+            limit: Some(json!({"output": 4096}).into()),
+            enabled: true,
+            status: None,
+        };
+        let messages = [ChatMessage::text("user", "hi")];
+        let body = config_provider::build_anthropic_body(&model, &messages, &[]).expect("body");
+        assert!(body.get("reasoning").is_none(), "reasoning must not leak: {body}");
+        assert!(body.get("reasoning_effort").is_none(), "reasoning_effort must not leak: {body}");
+        assert_eq!(body["output_config"], json!({"effort": "high"}));
+        model.settings = json!({"reasoning": {"effort": "max", "budget_tokens": 2048}}).into();
+        let body = config_provider::build_anthropic_body(&model, &messages, &[]).expect("body");
+        assert_eq!(body["thinking"], json!({"type": "enabled", "budget_tokens": 2048}));
+        assert!(body.get("output_config").is_none());
+        assert!(body.get("reasoning").is_none());
+        model.settings = json!({"reasoning": {"effort": "none"}}).into();
+        let body = config_provider::build_anthropic_body(&model, &messages, &[]).expect("body");
+        assert!(body.get("output_config").is_none());
+        assert!(body.get("reasoning").is_none());
     }
 
     #[test]

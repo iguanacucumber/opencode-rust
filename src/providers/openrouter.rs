@@ -2529,6 +2529,102 @@ pub fn responses_stream_from_bytes(bytes: &[u8]) -> Vec<anyhow::Result<StreamEve
     parse_responses_sse(&String::from_utf8_lossy(bytes))
 }
 
+/// Translate a complete, non-SSE Responses API JSON reply into normalized
+/// events. The buffered fallback for servers that ignore `stream: true`:
+/// plain Responses payloads carry no `data:` frames, so the SSE parser would
+/// silently yield nothing. Falls back to SSE parsing when the body is not a
+/// JSON object.
+pub(crate) fn responses_non_stream_events(
+    text: &str,
+    custom_fields: &std::collections::HashMap<String, String>,
+) -> Vec<anyhow::Result<StreamEvent>> {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return parse_responses_sse(text);
+    };
+    let Some(object) = value.as_object() else {
+        return parse_responses_sse(text);
+    };
+    if object
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.starts_with("response."))
+    {
+        return parse_responses_sse(text);
+    }
+    let mut events = Vec::new();
+    let container = value.get("response").unwrap_or(&value);
+    if value.get("error").is_some_and(|error| !error.is_null())
+        || container.get("error").is_some_and(|error| !error.is_null())
+        || value.get("status").and_then(Value::as_str) == Some("failed")
+        || container.get("status").and_then(Value::as_str) == Some("failed")
+    {
+        events.push(responses_error(&value));
+        return events;
+    }
+    if let Some(usage) = responses_usage(&value) {
+        events.push(Ok(StreamEvent::Usage(usage)));
+    }
+    for (index, item) in container.get("output").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        match item.get("type").and_then(Value::as_str) {
+            Some("message") => {
+                for part in item.get("content").and_then(Value::as_array).into_iter().flatten() {
+                    if matches!(part.get("type").and_then(Value::as_str), Some("output_text" | "text")) {
+                        if let Some(text) = part.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+                            events.push(Ok(StreamEvent::TextDelta(text.to_owned())));
+                        }
+                    }
+                }
+            }
+            Some("reasoning") => {
+                for list in ["summary", "content"] {
+                    for part in item.get(list).and_then(Value::as_array).into_iter().flatten() {
+                        if let Some(text) = part
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .or_else(|| part.as_str())
+                            .filter(|text| !text.is_empty())
+                        {
+                            events.push(Ok(StreamEvent::ReasoningDelta(text.to_owned())));
+                        }
+                    }
+                }
+            }
+            Some("function_call") => {
+                let id = responses_nonempty_str(item, "call_id").or_else(|| responses_nonempty_str(item, "id"));
+                let name = responses_nonempty_str(item, "name");
+                let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or_default().to_owned();
+                events.push(Ok(StreamEvent::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    args_delta: arguments,
+                }));
+            }
+            Some("custom_tool_call") => {
+                let id = responses_nonempty_str(item, "call_id").or_else(|| responses_nonempty_str(item, "id"));
+                let name = responses_nonempty_str(item, "name");
+                let raw = item.get("input").and_then(Value::as_str).unwrap_or_default();
+                let field = name
+                    .as_deref()
+                    .and_then(|name| custom_fields.get(name).map(String::as_str))
+                    .unwrap_or("input");
+                events.push(Ok(StreamEvent::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    args_delta: crate::providers::freeform::full_arguments(field, raw),
+                }));
+            }
+            _ => {}
+        }
+    }
+    let finish_reason = responses_finish_reason(&value);
+    events.push(Ok(StreamEvent::Done {
+        finish_reason: Some(finish_reason),
+    }));
+    events
+}
+
 #[cfg(test)]
 mod responses_sse_tests {
     use super::*;
@@ -2699,6 +2795,36 @@ mod responses_sse_tests {
             .expect("one result")
             .expect_err("failed response must fail");
         assert!(format!("{error:#}").contains("upstream exploded"));
+    }
+
+    #[test]
+    fn responses_non_stream_events_maps_output_items() {
+        let payload = json!({
+            "id": "resp_1",
+            "status": "completed",
+            "output": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thought"}]},
+                {"type": "message", "content": [{"type": "output_text", "text": "Hi"}]},
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{\"q\":1}"}
+            ],
+            "usage": {"input_tokens": 1, "output_tokens": 2}
+        })
+        .to_string();
+        let events: Vec<StreamEvent> = responses_non_stream_events(&payload, &std::collections::HashMap::new())
+            .into_iter()
+            .map(|result| result.expect("event"))
+            .collect();
+        assert!(matches!(&events[0], StreamEvent::Usage(_)));
+        assert!(matches!(&events[1], StreamEvent::ReasoningDelta(text) if text == "thought"));
+        assert!(matches!(&events[2], StreamEvent::TextDelta(text) if text == "Hi"));
+        assert!(matches!(
+            &events[3],
+            StreamEvent::ToolCallDelta { index: 2, id: Some(id), name: Some(name), args_delta }
+                if id == "call_1" && name == "lookup" && args_delta == "{\"q\":1}"
+        ));
+        assert!(matches!(&events[4], StreamEvent::Done { finish_reason: Some(reason) } if reason == "tool_calls"));
+        let failed = responses_non_stream_events(&json!({"error": {"message": "boom"}}).to_string(), &Default::default());
+        assert!(failed.len() == 1 && failed[0].is_err());
     }
 
     #[test]

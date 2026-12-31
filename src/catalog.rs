@@ -248,7 +248,9 @@ fn fallback_chat_model(
         variants: effort_variants(efforts),
         cost: Some(
             serde_json::json!({
-                "text": {"input": {"price": input_price}, "output": {"price": output_price}}
+                "input": input_price,
+                "output": output_price,
+                "cache": {"read": 0, "write": 0}
             })
             .into(),
         ),
@@ -339,7 +341,7 @@ pub fn fallback_models() -> Vec<ModelInfo> {
             &["text", "image/jpeg", "image/png"],
             &["low", "high", "max"],
             1_000_000,
-            131_000,
+            131_072,
             0.15,
             0.5,
         ),
@@ -2849,6 +2851,11 @@ mod tests {
     #[test]
     fn fallback_models_include_vercel_token_pass_and_refuseless() {
         let models = fallback_models();
+        let priced = find(&models, "zai/glm-5.3");
+        assert_eq!(
+            priced.cost,
+            Some(json!({"input": 1.4, "output": 4.4, "cache": {"read": 0, "write": 0}}).into())
+        );
         for id in [
             "zai/glm-5.3",
             "zai/glm-5.3-flash",

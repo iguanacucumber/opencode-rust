@@ -487,7 +487,7 @@ pub fn build_anthropic_body(model: &ModelInfo, messages: &[ChatMessage], tools: 
             ]
             .iter()
             .any(|managed| managed.eq_ignore_ascii_case(key));
-            if !managed && !is_provider_setting_key(key) {
+            if !managed && !is_provider_setting_key(key) && !crate::providers::is_anthropic_reasoning_setting_key(key) {
                 body.insert(key.clone(), value.clone());
             }
         }
@@ -508,6 +508,7 @@ pub fn build_anthropic_body(model: &ModelInfo, messages: &[ChatMessage], tools: 
             .collect();
         body.insert("tools".to_owned(), Value::Array(tools));
     }
+    crate::providers::apply_anthropic_reasoning_settings(model, &mut body);
     crate::providers::apply_anthropic_thinking_default(model, &mut body);
     Ok(Value::Object(body))
 }
