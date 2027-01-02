@@ -43,7 +43,7 @@ sha2 = "0.10"
 # Machine-link Noise transport cipher state (compile-time identical to the
 # AES-GCM implementation snow already pulls in): exported/resumable transport
 # keys for workerd cold-boot resume (docs/r87-*.md).
-aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
 # Vertex AI service-account JWT assertions: RS256 signing via ring (already in
 # the rustls dependency tree) and base64url for JWT segments/form bodies.
 # 0.23 is already in the lock graph (reqwest 0.13/hyper-util) and exposes the
