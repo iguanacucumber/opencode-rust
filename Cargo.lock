@@ -2330,7 +2330,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 name = "opencode-rust"
 version = "2.7.0"
 dependencies = [
- "aes-gcm 0.10.3",
+ "aes-gcm 0.11.1",
  "alacritty_terminal",
  "allocator-trim",
  "anyhow",
